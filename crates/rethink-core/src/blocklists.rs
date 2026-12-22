@@ -1,0 +1,539 @@
+//! Blocklists: built-in categories, custom URL lists and per-domain overrides.
+//!
+//! Formats understood: hosts, plain domains, dnsmasq and Adblock-style
+//! `||domain^` rules. Matching walks from the full name up to the TLD.
+
+use crate::config::CustomList;
+use crate::http_client;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Category {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub default: bool,
+    pub format: &'static str,
+    pub source: &'static str,
+}
+
+pub const CATEGORIES: &[Category] = &[
+    Category {
+        id: "ads",
+        name: "Ads",
+        default: true,
+        format: "hosts",
+        source: "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+    },
+    Category {
+        id: "malware",
+        name: "Malware & phishing",
+        default: true,
+        format: "domains",
+        source: "https://raw.githubusercontent.com/Spam404/lists/master/main-blacklist.txt",
+    },
+    Category {
+        id: "tracking",
+        name: "Trackers & telemetry",
+        default: true,
+        format: "adblock",
+        source: "https://raw.githubusercontent.com/AdguardTeam/AdguardFilters/master/SpywareFilter/sections/tracking_servers.txt",
+    },
+    Category {
+        id: "social",
+        name: "Social media",
+        default: false,
+        format: "hosts",
+        source: "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/social-only/hosts",
+    },
+    Category {
+        id: "gambling",
+        name: "Gambling",
+        default: false,
+        format: "hosts",
+        source: "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/gambling-only/hosts",
+    },
+    Category {
+        id: "adult",
+        name: "Adult content",
+        default: false,
+        format: "hosts",
+        source: "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/porn-only/hosts",
+    },
+    Category {
+        id: "crypto",
+        name: "Crypto miners",
+        default: false,
+        format: "adblock",
+        source: "https://raw.githubusercontent.com/AdguardTeam/AdguardFilters/master/BaseFilter/sections/cryptominers.txt",
+    },
+];
+
+pub const BUILTIN: &[&str] = &[
+    "doubleclick.net",
+    "googleadservices.com",
+    "googlesyndication.com",
+    "google-analytics.com",
+    "adservice.google.com",
+    "pagead2.googlesyndication.com",
+    "adnxs.com",
+    "scorecardresearch.com",
+    "quantserve.com",
+    "criteo.com",
+    "criteo.net",
+    "moatads.com",
+    "amazon-adsystem.com",
+    "taboola.com",
+    "outbrain.com",
+    "connect.facebook.net",
+    "bat.bing.com",
+    "hotjar.com",
+    "mixpanel.com",
+    "amplitude.com",
+    "segment.io",
+    "branch.io",
+    "appsflyer.com",
+    "adjust.com",
+    "app-measurement.com",
+    "crashlytics.com",
+    "sentry.io",
+    "telemetry.microsoft.com",
+    "data.microsoft.com",
+    "arc.msn.com",
+    "v10.events.data.microsoft.com",
+    "telemetry.mozilla.org",
+    "telemetry.reddit.com",
+    "ads.yahoo.com",
+    "advertising.com",
+    "openx.net",
+    "pubmatic.com",
+    "rubiconproject.com",
+    "casalemedia.com",
+    "smartadserver.com",
+    "yandex.ru",
+    "mc.yandex.ru",
+];
+
+const HOST_ALIASES: &[&str] = &[
+    "localhost",
+    "localhost.localdomain",
+    "local",
+    "broadcasthost",
+    "ip6-localhost",
+    "ip6-loopback",
+    "ip6-localnet",
+    "ip6-mcastprefix",
+    "ip6-allnodes",
+    "ip6-allrouters",
+    "ip6-allhosts",
+    "0.0.0.0",
+];
+
+fn looks_ip(token: &str) -> bool {
+    if token.matches('.').count() == 3 {
+        return token.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+    }
+    // IPv6 literal, including compressed forms such as `::1` and `::`.
+    if token.contains(':') {
+        return token
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
+    }
+    false
+}
+
+pub fn normalise(domain: &str) -> Option<String> {
+    let mut d = domain.trim().to_ascii_lowercase();
+    if d.is_empty()
+        || d.starts_with('#')
+        || d.starts_with('!')
+        || d.starts_with('[')
+        || d.starts_with('/')
+    {
+        return None;
+    }
+    if d.contains(' ') || d.contains('\t') {
+        let parts: Vec<&str> = d.split_whitespace().collect();
+        d = if parts.len() > 1 && looks_ip(parts[0]) {
+            parts[1].to_string()
+        } else {
+            parts[0].to_string()
+        };
+    }
+    d = d.trim_matches('.').to_string();
+    for prefix in ["||", "*.", "address=/", "server=/", "0.0.0.0 ", "127.0.0.1 "] {
+        if let Some(rest) = d.strip_prefix(prefix) {
+            d = rest.to_string();
+        }
+    }
+    d = d.trim_end_matches('^').trim_end_matches('/').to_string();
+    d = d.split('$').next().unwrap_or("").split('|').next().unwrap_or("").trim_matches('.').to_string();
+    if d.is_empty()
+        || d.len() > 253
+        || d.contains('/')
+        || d.contains('=')
+        || d.contains('*')
+        || d.contains("..")
+        || !d.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
+    {
+        return None;
+    }
+    Some(d)
+}
+
+pub fn parse_list(text: &str, fmt: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') || line.starts_with('[') {
+            continue;
+        }
+        if line.starts_with("@@") {
+            continue;
+        }
+        let domain: Option<&str> = if fmt == "hosts" {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 && looks_ip(parts[0]) {
+                Some(parts[1])
+            } else if parts.len() == 1 {
+                Some(parts[0])
+            } else {
+                None
+            }
+        } else if fmt == "adblock" {
+            if let Some(rest) = line.strip_prefix("||") {
+                rest.find('^').map(|i| &rest[..i])
+            } else if line.contains('.') && !line.contains('|') {
+                Some(line)
+            } else {
+                None
+            }
+        } else if fmt == "dnsmasq" {
+            for prefix in ["server=/", "address=/"] {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    if let Some(i) = rest.find('/') {
+                        return_domain(&mut out, &rest[..i]);
+                    }
+                }
+            }
+            None
+        } else {
+            Some(line)
+        };
+        if let Some(domain) = domain {
+            if let Some(norm) = normalise(domain) {
+                if !HOST_ALIASES.contains(&norm.as_str()) {
+                    out.insert(norm);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn return_domain(out: &mut HashSet<String>, domain: &str) {
+    if let Some(norm) = normalise(domain) {
+        if !HOST_ALIASES.contains(&norm.as_str()) {
+            out.insert(norm);
+        }
+    }
+}
+
+fn walk_hit(name: &str, table: &HashSet<String>) -> bool {
+    if table.is_empty() {
+        return false;
+    }
+    if table.contains(name) {
+        return true;
+    }
+    let parts: Vec<&str> = name.split('.').collect();
+    for i in 1..parts.len() {
+        if table.contains(&parts[i..].join(".")) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct Meta {
+    count: usize,
+    last_error: Option<String>,
+    url: String,
+}
+
+struct Inner {
+    categories: HashMap<String, HashSet<String>>,
+    custom: HashMap<String, HashSet<String>>,
+    meta: HashMap<String, Meta>,
+    enabled_categories: HashSet<String>,
+    enabled_custom: HashSet<String>,
+    domain_block: HashSet<String>,
+    domain_allow: HashSet<String>,
+    builtin: HashSet<String>,
+}
+
+pub struct BlocklistManager {
+    cache_dir: PathBuf,
+    inner: Mutex<Inner>,
+}
+
+impl BlocklistManager {
+    pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
+        let cache_dir = cache_dir.into();
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let inner = Inner {
+            categories: HashMap::new(),
+            custom: HashMap::new(),
+            meta: HashMap::new(),
+            enabled_categories: HashSet::new(),
+            enabled_custom: HashSet::new(),
+            domain_block: HashSet::new(),
+            domain_allow: HashSet::new(),
+            builtin: BUILTIN.iter().map(|s| s.to_string()).collect(),
+        };
+        Self {
+            cache_dir,
+            inner: Mutex::new(inner),
+        }
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    pub fn load_cache(&self) {
+        let mut g = self.inner.lock().unwrap();
+        for cat in CATEGORIES {
+            let path = self.cache_dir.join(format!("{}.txt", cat.id));
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let domains = parse_list(&text, cat.format);
+                let count = domains.len();
+                g.categories.insert(cat.id.to_string(), domains);
+                g.meta.insert(
+                    cat.id.to_string(),
+                    Meta {
+                        count,
+                        last_error: None,
+                        url: cat.source.to_string(),
+                    },
+                );
+            }
+        }
+        let mut custom_ids = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&self.cache_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(rest) = name.strip_prefix("custom-") {
+                    if let Some(id) = rest.strip_suffix(".txt") {
+                        custom_ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+        for cid in custom_ids {
+            let path = self.cache_dir.join(format!("custom-{cid}.txt"));
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let domains = parse_list(&text, "domains");
+                let count = domains.len();
+                g.custom.insert(cid.clone(), domains);
+                g.meta.entry(cid).or_default().count = count;
+            }
+        }
+    }
+
+    pub fn configure(
+        &self,
+        categories: &BTreeMap<String, bool>,
+        custom: &[CustomList],
+        domain_block: &[String],
+        domain_allow: &[String],
+    ) {
+        let mut g = self.inner.lock().unwrap();
+        g.enabled_categories = categories
+            .iter()
+            .filter(|(_, v)| **v)
+            .map(|(k, _)| k.clone())
+            .collect();
+        g.enabled_custom = custom.iter().filter(|c| c.enabled).map(|c| c.id.clone()).collect();
+        for entry in custom {
+            let meta = g.meta.entry(entry.id.clone()).or_default();
+            meta.url = entry.url.clone();
+        }
+        g.domain_block = domain_block.iter().filter_map(|d| normalise(d)).collect();
+        g.domain_allow = domain_allow.iter().filter_map(|d| normalise(d)).collect();
+    }
+
+    pub fn set_enabled(&self, id: &str, enabled: bool) {
+        let mut g = self.inner.lock().unwrap();
+        if CATEGORIES.iter().any(|c| c.id == id) {
+            if enabled {
+                g.enabled_categories.insert(id.to_string());
+            } else {
+                g.enabled_categories.remove(id);
+            }
+        } else if enabled {
+            g.enabled_custom.insert(id.to_string());
+        } else {
+            g.enabled_custom.remove(id);
+        }
+    }
+
+    pub fn refresh_category(&self, cat_id: &str) -> Result<Value, String> {
+        let cat = CATEGORIES
+            .iter()
+            .find(|c| c.id == cat_id)
+            .ok_or_else(|| format!("unknown category: {cat_id}"))?;
+        let mut result = json!({"id": cat_id, "count": 0, "last_error": null});
+        match http_client::fetch(cat.source, "rethinkd/0.2", Duration::from_secs(25), 32 * 1024 * 1024) {
+            Ok(raw) => {
+                let text = String::from_utf8_lossy(&raw).to_string();
+                let domains = parse_list(&text, cat.format);
+                let _ = std::fs::write(self.cache_dir.join(format!("{cat_id}.txt")), &text);
+                let mut g = self.inner.lock().unwrap();
+                g.meta.insert(
+                    cat_id.to_string(),
+                    Meta {
+                        count: domains.len(),
+                        last_error: None,
+                        url: cat.source.to_string(),
+                    },
+                );
+                g.categories.insert(cat_id.to_string(), domains.clone());
+                result["count"] = json!(domains.len());
+            }
+            Err(err) => {
+                let mut g = self.inner.lock().unwrap();
+                let meta = g.meta.entry(cat_id.to_string()).or_default();
+                meta.url = cat.source.to_string();
+                meta.last_error = Some(err.clone());
+                result["last_error"] = json!(err);
+                result["count"] = json!(meta.count);
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn refresh_custom(&self, cid: &str, url: &str) -> Value {
+        let mut result = json!({"id": cid, "count": 0, "last_error": null});
+        match http_client::fetch(url, "rethinkd/0.2", Duration::from_secs(25), 32 * 1024 * 1024) {
+            Ok(raw) => {
+                let text = String::from_utf8_lossy(&raw).to_string();
+                let domains = parse_list(&text, "domains");
+                let _ = std::fs::write(self.cache_dir.join(format!("custom-{cid}.txt")), &text);
+                let mut g = self.inner.lock().unwrap();
+                g.meta.insert(
+                    cid.to_string(),
+                    Meta {
+                        count: domains.len(),
+                        last_error: None,
+                        url: url.to_string(),
+                    },
+                );
+                g.custom.insert(cid.to_string(), domains.clone());
+                result["count"] = json!(domains.len());
+            }
+            Err(err) => {
+                let mut g = self.inner.lock().unwrap();
+                let meta = g.meta.entry(cid.to_string()).or_default();
+                meta.url = url.to_string();
+                meta.last_error = Some(err.clone());
+                result["last_error"] = json!(err);
+                result["count"] = json!(meta.count);
+            }
+        }
+        result
+    }
+
+    pub fn remove_custom(&self, cid: &str) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.custom.remove(cid);
+            g.meta.remove(cid);
+            g.enabled_custom.remove(cid);
+        }
+        let _ = std::fs::remove_file(self.cache_dir.join(format!("custom-{cid}.txt")));
+    }
+
+    pub fn check(&self, name: &str) -> Option<String> {
+        let d = normalise(name)?;
+        let g = self.inner.lock().unwrap();
+        if walk_hit(&d, &g.domain_allow) {
+            return None;
+        }
+        if walk_hit(&d, &g.domain_block) {
+            return Some("domain:block".into());
+        }
+        if walk_hit(&d, &g.builtin) {
+            return Some("builtin".into());
+        }
+        for cid in &g.enabled_categories {
+            if let Some(set) = g.categories.get(cid) {
+                if walk_hit(&d, set) {
+                    return Some(format!("category:{cid}"));
+                }
+            }
+        }
+        for cid in &g.enabled_custom {
+            if let Some(set) = g.custom.get(cid) {
+                if walk_hit(&d, set) {
+                    let url = g.meta.get(cid).map(|m| m.url.clone()).unwrap_or_else(|| cid.clone());
+                    return Some(format!("custom:{url}"));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn stats(&self) -> Value {
+        let g = self.inner.lock().unwrap();
+        let mut categories = Vec::new();
+        for cat in CATEGORIES {
+            let meta = g.meta.get(cat.id);
+            let count = meta
+                .map(|m| m.count)
+                .unwrap_or_else(|| g.categories.get(cat.id).map(|s| s.len()).unwrap_or(0));
+            categories.push(json!({
+                "id": cat.id, "name": cat.name, "source": cat.source,
+                "enabled": g.enabled_categories.contains(cat.id),
+                "domains": count,
+                "last_error": meta.and_then(|m| m.last_error.clone()),
+                "builtin": true
+            }));
+        }
+        let mut custom_ids: Vec<String> = g.custom.keys().chain(g.enabled_custom.iter()).cloned().collect();
+        custom_ids.sort();
+        custom_ids.dedup();
+        let custom: Vec<Value> = custom_ids
+            .iter()
+            .map(|cid| {
+                let meta = g.meta.get(cid);
+                json!({
+                    "id": cid,
+                    "url": meta.map(|m| m.url.clone()).unwrap_or_default(),
+                    "enabled": g.enabled_custom.contains(cid),
+                    "domains": meta.map(|m| m.count).unwrap_or_else(|| g.custom.get(cid).map(|s| s.len()).unwrap_or(0)),
+                    "last_error": meta.and_then(|m| m.last_error.clone())
+                })
+            })
+            .collect();
+        let mut total = g.builtin.len();
+        for cid in &g.enabled_categories {
+            total += g.categories.get(cid).map(|s| s.len()).unwrap_or(0);
+        }
+        for cid in &g.enabled_custom {
+            total += g.custom.get(cid).map(|s| s.len()).unwrap_or(0);
+        }
+        json!({
+            "categories": categories,
+            "custom": custom,
+            "totals": {
+                "domains": total,
+                "enabled": g.enabled_categories.len() + g.enabled_custom.len() + 1
+            }
+        })
+    }
+}

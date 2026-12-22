@@ -1,43 +1,44 @@
 #!/usr/bin/env bash
-# Build the .deb, the source tarball and a SHA256SUMS for the GitHub release.
+# Build the Rust release binaries, the .deb, the source tarball and SHA256SUMS.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="$(cat VERSION)"
+VERSION="$(tr -d '[:space:]' < VERSION)"
 ARCH=amd64
 PKG=rethinkd
 OUT=dist
 STAGE="$OUT/stage"
 
 command -v dpkg-deb >/dev/null || { echo "dpkg-deb is required" >&2; exit 1; }
+command -v cargo >/dev/null || { echo "cargo is required to build the Rust binaries" >&2; exit 1; }
 
-PYV="$(sed -n 's/.*__version__ = "\([^"]*\)".*/\1/p' src/rethinkd/__init__.py)"
-[ "$PYV" = "$VERSION" ] || { echo "version mismatch: VERSION=$VERSION __init__=$PYV" >&2; exit 1; }
+CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+[ "$CARGO_VERSION" = "$VERSION" ] || { echo "version mismatch: VERSION=$VERSION Cargo.toml=$CARGO_VERSION" >&2; exit 1; }
+
+cargo build --release -p rethinkd -p rethinkctl -p rethink-app
 
 rm -rf "$OUT/stage" "$OUT/rethinkd_${VERSION}_${ARCH}.deb"
 mkdir -p \
-  "$STAGE/usr/lib/rethinkd" \
   "$STAGE/usr/bin" \
   "$STAGE/usr/lib/systemd/system" \
   "$STAGE/usr/share/applications" \
+  "$STAGE/usr/share/metainfo" \
   "$STAGE/usr/share/icons/hicolor/scalable/apps" \
+  "$STAGE/usr/share/doc/rethinkd" \
   "$STAGE/DEBIAN"
 
-cp -r src/rethinkd "$STAGE/usr/lib/rethinkd/rethinkd"
-cp -r src/rethinkapp "$STAGE/usr/lib/rethinkd/rethinkapp"
-find "$STAGE/usr/lib/rethinkd" -name '__pycache__' -type d -prune -exec rm -rf {} +
-find "$STAGE/usr/lib/rethinkd" -name '*.pyc' -delete
+install -m 0755 target/release/rethinkd "$STAGE/usr/bin/rethinkd"
+install -m 0755 target/release/rethinkctl "$STAGE/usr/bin/rethinkctl"
+install -m 0755 target/release/rethink-app "$STAGE/usr/bin/rethink-app"
+install -m 0755 packaging/rethink-root-ui "$STAGE/usr/bin/rethink-root-ui"
 
-# rethinkctl / rethinkapp find the package through /usr/lib/rethinkd
-cp bin/rethinkctl "$STAGE/usr/bin/rethinkctl"
-cp packaging/rethink-root-ui "$STAGE/usr/bin/rethink-root-ui"
-cp packaging/rethink-app "$STAGE/usr/bin/rethink-app"
-chmod 0755 "$STAGE/usr/bin/rethinkctl" "$STAGE/usr/bin/rethink-root-ui" "$STAGE/usr/bin/rethink-app"
-
-cp systemd/rethinkd.service "$STAGE/usr/lib/systemd/system/rethinkd.service"
-cp packaging/rethinkd.desktop "$STAGE/usr/share/applications/rethinkd.desktop"
-cp packaging/rethinkd-web.desktop "$STAGE/usr/share/applications/rethinkd-web.desktop"
-cp src/rethinkd/ui/icon.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/rethink-root.svg"
+install -m 0644 systemd/rethinkd.service "$STAGE/usr/lib/systemd/system/rethinkd.service"
+install -m 0644 packaging/io.github.kusal630.RethinkRoot.desktop "$STAGE/usr/share/applications/io.github.kusal630.RethinkRoot.desktop"
+install -m 0644 packaging/rethinkd-web.desktop "$STAGE/usr/share/applications/rethinkd-web.desktop"
+install -m 0644 packaging/io.github.kusal630.RethinkRoot.metainfo.xml "$STAGE/usr/share/metainfo/io.github.kusal630.RethinkRoot.metainfo.xml"
+install -m 0644 packaging/icons/io.github.kusal630.RethinkRoot.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/io.github.kusal630.RethinkRoot.svg"
+install -m 0644 docs/api.md "$STAGE/usr/share/doc/rethinkd/api.md"
+install -m 0644 docs/research-fortinet-bypass.md "$STAGE/usr/share/doc/rethinkd/research-fortinet-bypass.md"
 
 SIZE=$(du -sk "$STAGE" | cut -f1)
 cat > "$STAGE/DEBIAN/control" <<EOF
@@ -46,19 +47,19 @@ Version: $VERSION
 Section: net
 Priority: optional
 Architecture: $ARCH
-Depends: python3 (>= 3.9), iptables
-Recommends: python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1
+Depends: libc6 (>= 2.34), libgcc-s1, iptables
+Recommends: xdg-utils
 Installed-Size: $SIZE
 Maintainer: Rethink Root <rethink-root@users.noreply.github.com>
 Homepage: https://github.com/kusal630/rethink-root-linux
 Description: system-wide DNS firewall, per-app blocker and proxy for Linux
  Rethink Root runs at the root level of your machine: it filters DNS for the
  whole system, blocks selected apps from talking to the network, and can send
- outbound traffic through your own HTTP/SOCKS5 proxy. A native GTK4/libadwaita
- app ("Rethink Root" in your app grid), a local web UI and the rethinkctl
- command drive every feature; the daemon itself is a single dependency-free
- Python process. Without the GTK bindings the launcher falls back to the web
- UI.
+ outbound traffic through your own HTTP/SOCKS5 or TLS-wrapped proxy. A native
+ Rust app ("Rethink Root" in your app grid), a local web UI and the rethinkctl
+ command drive every feature, including encrypted-DNS bypass for restrictive
+ Fortinet-style networks. The daemon is a small Rust binary with no Python
+ runtime dependency.
 EOF
 
 cat > "$STAGE/DEBIAN/postinst" <<'EOF'
@@ -94,6 +95,10 @@ case "$1" in
     fi
     command -v update-desktop-database >/dev/null 2>&1 && \
       update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+    command -v update-mime-database >/dev/null 2>&1 && \
+      update-mime-database /usr/share/mime >/dev/null 2>&1 || true
+    command -v appstreamcli >/dev/null 2>&1 && \
+      appstreamcli refresh --force >/dev/null 2>&1 || true
     ;;
 esac
 exit 0
@@ -129,26 +134,26 @@ chmod 0755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm" "$STAGE/DEBIAN/postrm"
 
 dpkg-deb --build --root-owner-group "$STAGE" "$OUT/rethinkd_${VERSION}_${ARCH}.deb" >/dev/null
 
-# source tarball for people who prefer to run from git
+# source tarball for people who prefer to build from git
 TARBALL="$OUT/rethinkd_${VERSION}_linux_${ARCH}.tar.gz"
 tar -czf "$TARBALL" \
   --exclude='__pycache__' --exclude='*.pyc' --exclude='dist' --exclude='.git' \
+  --exclude='.firecrawl' --exclude='target' \
   -C .. \
   "$(basename "$PWD")/LICENSE" \
   "$(basename "$PWD")/VERSION" \
   "$(basename "$PWD")/README.md" \
-  "$(basename "$PWD")/src" \
-  "$(basename "$PWD")/bin" \
-  "$(basename "$PWD")/systemd" \
-  "$(basename "$PWD")/packaging" \
+  "$(basename "$PWD")/Cargo.toml" \
+  "$(basename "$PWD")/Cargo.lock" \
+  "$(basename "$PWD")/crates" \
+  "$(basename "$PWD")/src/rethinkd/ui" \
   "$(basename "$PWD")/docs" \
-  "$(basename "$PWD")/tests" \
-  "$(basename "$PWD")/Makefile" 2>/dev/null || tar -czf "$TARBALL" \
-  --exclude='__pycache__' --exclude='*.pyc' \
-  LICENSE VERSION README.md src bin systemd packaging docs tests Makefile
+  "$(basename "$PWD")/packaging" \
+  "$(basename "$PWD")/systemd" \
+  "$(basename "$PWD")/Makefile"
 
 dpkg-deb --info "$OUT/rethinkd_${VERSION}_${ARCH}.deb" | head -20
-(cd "$OUT" && sha256sum rethinkd_${VERSION}_${ARCH}.deb rethinkd_${VERSION}_linux_${ARCH}.tar.gz > SHA256SUMS.txt)
+(cd "$OUT" && sha256sum "rethinkd_${VERSION}_${ARCH}.deb" "rethinkd_${VERSION}_linux_${ARCH}.tar.gz" > SHA256SUMS.txt)
 echo
 echo "built:"
 cat "$OUT/SHA256SUMS.txt"

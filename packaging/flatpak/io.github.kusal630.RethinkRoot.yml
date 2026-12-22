@@ -1,0 +1,43 @@
+app-id: io.github.kusal630.RethinkRoot
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: rethink-root-flatpak
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+finish-args:
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=~/.config/rethinkd-flatpak:create
+  - --talk-name=org.freedesktop.Notifications
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/rethink-root/cargo
+modules:
+  - name: rethink-root
+    buildsystem: simple
+    build-options:
+      build-args:
+        - --share=network
+    build-commands:
+      - cargo build --release --locked -p rethinkd -p rethinkctl -p rethink-app
+      - install -Dm755 target/release/rethinkd /app/bin/rethinkd
+      - install -Dm755 target/release/rethinkctl /app/bin/rethinkctl
+      - install -Dm755 target/release/rethink-app /app/bin/rethink-app
+      - install -Dm755 packaging/flatpak/rethink-root-flatpak /app/bin/rethink-root-flatpak
+      - install -Dm644 packaging/io.github.kusal630.RethinkRoot.desktop /app/share/applications/io.github.kusal630.RethinkRoot.desktop
+      - install -Dm644 packaging/io.github.kusal630.RethinkRoot.metainfo.xml /app/share/metainfo/io.github.kusal630.RethinkRoot.metainfo.xml
+      - install -Dm644 packaging/icons/io.github.kusal630.RethinkRoot.svg /app/share/icons/hicolor/scalable/apps/io.github.kusal630.RethinkRoot.svg
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - .git
+          - target
+          - dist
+          - src
+          - tests
+          - bin

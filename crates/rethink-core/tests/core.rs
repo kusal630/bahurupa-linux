@@ -1,0 +1,613 @@
+//! Unit/integration tests for rethink-core public behaviour.
+
+use rethink_core::activity::Activity;
+use rethink_core::blocklists::{normalise, parse_list, BlocklistManager, BUILTIN, CATEGORIES};
+use rethink_core::bypass::{candidates, BypassManager};
+use rethink_core::config::{BypassConfig, ConfigStore, CustomList};
+use rethink_core::dns::wire::{
+    answer_ips, build_query, build_reply, parse_query, qtype_id, qtype_name, rcode_of,
+};
+use rethink_core::firewall::{
+    app_rules, dns_rules, family_of, is_lan_ip, listen_port, proxy_rules, Firewall,
+};
+use rethink_core::proxy::{domain_matches, parse_proxies, peek_sni, verify_tunnel};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "rethink-core-test-{tag}-{}-{}-{n}",
+        std::process::id(),
+        rethink_core::config::now_secs()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn config_defaults_seed_categories_and_save_atomically() {
+    let dir = temp_dir("cfg");
+    let path = dir.join("config.json");
+    let store = ConfigStore::new(&path, None);
+    let snap = store.snapshot();
+    assert!(snap.protected);
+    assert_eq!(snap.firewall.policy, "allow");
+    assert_eq!(snap.settings.listen, "127.0.0.1:8777");
+    assert!(snap.dns.hijack);
+    for cat in CATEGORIES {
+        assert_eq!(snap.blocklists.categories.get(cat.id).copied(), Some(cat.default));
+    }
+    assert!(store.update(|c| c.firewall.policy = "block".into()).is_ok());
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(raw["firewall"]["policy"], "block");
+    assert!(!path.with_extension("tmp").exists());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn config_token_created_stable_rotated_and_group_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("tok");
+    let store = ConfigStore::new(dir.join("config.json"), None);
+    let token = store.token();
+    assert!(token.len() > 16);
+    assert_eq!(store.token(), token);
+    let mode = std::fs::metadata(store.token_path()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640);
+    let rotated = store.rotate_token();
+    assert_ne!(rotated, token);
+    assert_eq!(store.token(), rotated);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn config_corrupt_file_falls_back_to_defaults() {
+    let dir = temp_dir("corrupt");
+    let path = dir.join("config.json");
+    std::fs::write(&path, "{not json").unwrap();
+    let store = ConfigStore::new(&path, None);
+    assert_eq!(store.snapshot().firewall.policy, "allow");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn config_export_omits_token_and_import_validates() {
+    let dir = temp_dir("import");
+    let store = ConfigStore::new(dir.join("config.json"), None);
+    store.update(|c| c.settings.listen = "127.0.0.1:19999".into()).unwrap();
+    store.update(|c| c.settings.theme = "light".into()).unwrap();
+    let exported = store.export_value();
+    assert!(exported.get("token").is_none());
+    assert!(exported.get("bypass").is_some());
+    assert!(!exported.to_string().contains(&store.token()));
+
+    // Unknown top-level key and non-object section are rejected.
+    assert!(store.import_value(&json!({"nope": 1})).is_err());
+    assert!(store.import_value(&json!({"proxy": "socks"})).is_err());
+    assert!(store.import_value(&json!({"protected": "yes"})).is_err());
+
+    // Import applies values, ignores settings.listen, clamps block_mode.
+    store
+        .import_value(&json!({
+            "domains": {"block": ["via-import.test"], "allow": []},
+            "dns": {"block_mode": "explode"},
+            "settings": {"theme": "true-black", "listen": "0.0.0.0:1"}
+        }))
+        .unwrap();
+    let snap = store.snapshot();
+    assert_eq!(snap.domains.block, vec!["via-import.test".to_string()]);
+    assert_eq!(snap.dns.block_mode, "sinkhole");
+    assert_eq!(snap.settings.theme, "true-black");
+    assert_eq!(snap.settings.listen, "127.0.0.1:19999");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn activity_log_caps_and_counts() {
+    let act = Activity::new(3);
+    for i in 0..5 {
+        act.dns_query(
+            &format!("domain{i}.test"),
+            "A",
+            "127.0.0.1:53",
+            i % 2 == 0,
+            if i % 2 == 0 { Some("builtin") } else { None },
+        );
+    }
+    assert_eq!(act.log(10).len(), 3);
+    let stats = act.dns_stats();
+    assert_eq!(stats["queries"], 5);
+    assert_eq!(stats["blocked"], 3);
+    assert!((stats["block_rate"].as_f64().unwrap() - 60.0).abs() < 0.001);
+    assert_eq!(stats["series"].as_array().unwrap().len(), 60);
+    assert_eq!(stats["hourly"].as_array().unwrap().len(), 24);
+}
+
+#[test]
+fn dns_wire_query_and_block_replies() {
+    let q = build_query(0x2222, "blocked.test", 1);
+    let parsed = parse_query(&q).unwrap();
+    assert_eq!(parsed.id, 0x2222);
+    assert_eq!(parsed.questions[0].0, "blocked.test");
+    assert_eq!(parsed.questions[0].1, 1);
+    assert_eq!(qtype_name(1), "A");
+    assert_eq!(qtype_id("AAAA"), Some(28));
+
+    let sink = build_reply(&q, "sinkhole").unwrap();
+    assert_eq!(rcode_of(&sink), 0);
+    assert_eq!(answer_ips(&sink), vec!["0.0.0.0".to_string()]);
+
+    let q6 = build_query(1, "v6.test", 28);
+    let sink6 = build_reply(&q6, "sinkhole").unwrap();
+    assert_eq!(answer_ips(&sink6), vec!["::".to_string()]);
+
+    for (mode, rcode) in [("nxdomain", 3), ("servfail", 2), ("refused", 5)] {
+        let reply = build_reply(&q, mode).unwrap();
+        assert_eq!(rcode_of(&reply), rcode, "mode {mode}");
+        assert!(answer_ips(&reply).is_empty());
+    }
+    // Malformed input is rejected.
+    assert!(parse_query(&[0u8; 4]).is_err());
+    assert!(build_reply(&[0u8; 4], "sinkhole").is_err());
+}
+
+#[test]
+fn blocklists_normalise_parse_and_match() {
+    assert_eq!(normalise("  Example.COM. "), Some("example.com".into()));
+    assert_eq!(normalise("0.0.0.0 ads.example.com"), Some("ads.example.com".into()));
+    assert_eq!(normalise("||ads.example.com^"), Some("ads.example.com".into()));
+    assert_eq!(normalise("address=/ads.example.com/"), Some("ads.example.com".into()));
+    assert_eq!(normalise("# comment"), None);
+    assert_eq!(normalise(""), None);
+    assert_eq!(normalise("bad..domain"), None);
+
+    let hosts = parse_list("0.0.0.0 ads.test\n127.0.0.1 tracker.test\n::1 v6.test\n", "hosts");
+    assert!(hosts.contains("ads.test"));
+    assert!(hosts.contains("tracker.test"));
+    assert!(hosts.contains("v6.test"));
+    assert!(!hosts.contains("0.0.0.0"));
+    let domains = parse_list("one.test\ntwo.test\n", "domains");
+    assert!(domains.contains("one.test") && domains.contains("two.test"));
+    let adblock = parse_list("||ad.example^$third-party\n@@good.example\n", "adblock");
+    assert!(adblock.contains("ad.example"));
+    assert!(!adblock.contains("good.example"));
+
+    let dir = temp_dir("bl");
+    let mgr = BlocklistManager::new(dir.join("cache"));
+    let mut cats = BTreeMap::new();
+    for cat in CATEGORIES {
+        cats.insert(cat.id.to_string(), cat.default);
+    }
+    let block = vec!["blocked.test".to_string()];
+    let allow = vec!["allowed.test".to_string(), "sub.blocked.test".to_string()];
+    mgr.configure(&cats, &[CustomList { id: "c1".into(), url: "https://x/list".into(), enabled: true }], &block, &allow);
+    assert!(BUILTIN.contains(&"doubleclick.net"));
+    assert_eq!(mgr.check("doubleclick.net").as_deref(), Some("builtin"));
+    assert_eq!(mgr.check("x.doubleclick.net").as_deref(), Some("builtin"));
+    assert_eq!(mgr.check("blocked.test").as_deref(), Some("domain:block"));
+    assert_eq!(mgr.check("sub.blocked.test"), None);
+    assert_eq!(mgr.check("allowed.test"), None);
+    assert_eq!(mgr.check("example.com"), None);
+    let stats = mgr.stats();
+    assert!(stats["categories"].as_array().unwrap().len() >= 7);
+    assert!(stats["totals"]["domains"].as_u64().unwrap() >= BUILTIN.len() as u64);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn firewall_rule_generation_separates_families_and_dry_run() {
+    assert_eq!(family_of("/usr/sbin/iptables"), 4);
+    assert_eq!(family_of("/usr/sbin/ip6tables"), 6);
+    assert_eq!(listen_port(&["127.0.0.42:5300".into()], 53), 5300);
+    assert_eq!(listen_port(&[], 53), 53);
+    assert!(is_lan_ip("192.168.1.20"));
+    assert!(is_lan_ip("10.0.0.5"));
+    assert!(is_lan_ip("127.0.0.1"));
+    assert!(is_lan_ip("::1"));
+    assert!(!is_lan_ip("1.1.1.1"));
+
+    let mut apps = BTreeMap::new();
+    apps.insert("1000".to_string(), "block".to_string());
+    apps.insert("1001".to_string(), "allow".to_string());
+    let allow_policy = app_rules("allow", &apps, 0);
+    assert!(allow_policy.iter().any(|r| r.contains(&"DROP".to_string())
+        && r.contains(&"1000".to_string())));
+    assert!(!allow_policy.iter().any(|r| r.contains(&"1001".to_string())));
+    // Own UID is always exempted first.
+    assert!(allow_policy[0].contains(&"0".to_string()));
+
+    let block_policy = app_rules("block", &apps, 0);
+    assert!(block_policy.iter().any(|r| r.contains(&"1001".to_string())
+        && r.contains(&"RETURN".to_string())));
+    let last = block_policy.last().unwrap();
+    assert!(last.contains(&"DROP".to_string()));
+    assert!(last.iter().any(|x| x == "rethink-default"));
+
+    let dns4 = dns_rules(5300, 0, 4);
+    assert!(dns4.iter().any(|r| r.contains(&"127.0.0.0/8".to_string())));
+    assert!(dns4.iter().filter(|r| r.contains(&"--to-ports".to_string())).count() == 2);
+    let dns6 = dns_rules(5300, 0, 6);
+    assert!(dns6.iter().any(|r| r.contains(&"::1/128".to_string())));
+    assert!(!dns6.iter().any(|r| r.contains(&"127.0.0.0/8".to_string())));
+
+    let proxy4 = proxy_rules(8080, 0, true, 4);
+    assert!(proxy4.iter().any(|r| r.contains(&"192.168.0.0/16".to_string())));
+    assert!(proxy4.iter().any(|r| r.contains(&"8080".to_string())));
+    let proxy6 = proxy_rules(8080, 0, true, 6);
+    assert!(proxy6.iter().any(|r| r.contains(&"fc00::/7".to_string())));
+    assert!(!proxy6.iter().any(|r| r.contains(&"192.168.".to_string())));
+
+    // Dry-run firewall never executes iptables yet reports success.
+    let dir = temp_dir("fw");
+    let store = std::sync::Arc::new(ConfigStore::new(dir.join("config.json"), None));
+    let fw = Firewall::new(store, true);
+    let rules = fw.apply().unwrap();
+    assert!(!rules.is_empty());
+    assert_eq!(fw.last_error(), None);
+    assert_eq!(fw.status()["dry_run"], serde_json::json!(true));
+    fw.clear().unwrap();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn proxy_sni_and_domain_matching() {
+    fn hello(host: &str) -> Vec<u8> {
+        let name = host.as_bytes();
+        let mut body = Vec::new();
+        body.push(0x01); // client_hello
+        body.extend_from_slice(&[0, 0, 0]); // length placeholder
+        body.extend_from_slice(&[0x03, 0x03]); // legacy version
+        body.extend_from_slice(&[0u8; 32]); // random
+        body.push(0); // session id len
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        let mut ext = Vec::new();
+        // server_name extension (type 0)
+        ext.extend_from_slice(&0u16.to_be_bytes());
+        let entry_len = (name.len() + 3) as u16;
+        ext.extend_from_slice(&(entry_len + 2).to_be_bytes());
+        ext.extend_from_slice(&(entry_len).to_be_bytes());
+        ext.push(0); // host_name
+        ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        ext.extend_from_slice(name);
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+        let handshake_len = body.len() - 4;
+        body[1] = ((handshake_len >> 16) & 0xff) as u8;
+        body[2] = ((handshake_len >> 8) & 0xff) as u8;
+        body[3] = (handshake_len & 0xff) as u8;
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        record.extend_from_slice(&body);
+        record
+    }
+    assert_eq!(peek_sni(&hello("Example.COM")).as_deref(), Some("example.com"));
+    assert_eq!(peek_sni(&[0u8; 3]), None);
+    assert_eq!(peek_sni(b"GET / HTTP/1.1\r\n"), None);
+
+    let patterns = vec!["*.local".to_string(), "bank.example".to_string(), ".internal".to_string()];
+    assert!(domain_matches("printer.local", &patterns));
+    assert!(domain_matches("bank.example", &patterns));
+    assert!(domain_matches("svc.internal", &patterns));
+    assert!(!domain_matches("example.com", &patterns));
+    assert!(!domain_matches("notlocal", &patterns));
+}
+
+#[test]
+fn proxy_import_parses_supported_formats() {
+    let text = "\
+# comment line
+http://alice:s%40cret@proxy.example:8080#Office%20HTTP
+socks5://bob:pw@10.0.0.2:1080
+https://secure.example:443
+socks5s://[2001:db8::1]:9443
+plain.example:3128
+user:pass@1.2.3.4:8888
+ftp://unsupported.example:21
+not a proxy
+http://alice:s%40cret@proxy.example:8080#dup
+";
+    let parsed = parse_proxies(text);
+    assert_eq!(parsed.len(), 6, "{parsed:?}");
+    assert_eq!(parsed[0].kind, "http");
+    assert_eq!(parsed[0].host, "proxy.example");
+    assert_eq!(parsed[0].port, 8080);
+    assert_eq!(parsed[0].username, "alice");
+    assert_eq!(parsed[0].password, "s@cret");
+    assert_eq!(parsed[0].name, "Office HTTP");
+    assert_eq!(parsed[1].kind, "socks5");
+    assert_eq!(parsed[1].host, "10.0.0.2");
+    assert_eq!(parsed[2].kind, "https");
+    assert_eq!(parsed[3].kind, "socks5s");
+    assert_eq!(parsed[3].host, "2001:db8::1");
+    assert_eq!(parsed[3].port, 9443);
+    assert_eq!(parsed[4].kind, "http");
+    assert_eq!(parsed[4].host, "plain.example");
+    assert_eq!(parsed[5].username, "user");
+    assert_eq!(parsed[5].password, "pass");
+
+    // Comma / semicolon separated list.
+    let list = parse_proxies("http://a.example:1, socks5://b.example:2; c.example:3");
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[1].kind, "socks5");
+    assert_eq!(list[2].kind, "http");
+
+    // JSON array + config object + base64 subscription.
+    let arr = parse_proxies(
+        r#"[{"name":"One","type":"socks5","host":"s1.example","port":1080,"username":"u","password":"p"},
+            {"type":"https","host":"h.example","port":"8443"}]"#,
+    );
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0].name, "One");
+    assert_eq!(arr[1].kind, "https");
+    assert_eq!(arr[1].port, 8443);
+    let cfg = parse_proxies(r#"{"proxy":{"type":"http","host":"c.example","port":8080}}"#);
+    assert_eq!(cfg.len(), 1);
+    assert_eq!(cfg[0].host, "c.example");
+    let b64 = "aHR0cDovL3U6cEBiLmV4YW1wbGU6ODA4MApzb2NrczU6Ly9zLmV4YW1wbGU6MTA4MA==";
+    let decoded = parse_proxies(b64);
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].username, "u");
+    assert_eq!(decoded[0].password, "p");
+    assert_eq!(decoded[1].kind, "socks5");
+    assert!(parse_proxies("nothing useful").is_empty());
+}
+
+fn spawn_echo_server() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut s = stream;
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = s.read(&mut buf) {
+                    if n == 0 || s.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+fn relay_streams(a: TcpStream, b: TcpStream) {
+    let (mut ar, mut aw) = (a.try_clone().unwrap(), a);
+    let (mut br, mut bw) = (b.try_clone().unwrap(), b);
+    let t = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut ar, &mut bw);
+        let _ = bw.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut br, &mut aw);
+    let _ = aw.shutdown(std::net::Shutdown::Write);
+    let _ = t.join();
+}
+
+fn spawn_http_connect_proxy(require_auth: Option<(&'static str, &'static str)>) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let require = require_auth;
+            std::thread::spawn(move || {
+                let mut client = stream;
+                let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while head.len() < 16384 {
+                    match client.read(&mut byte) {
+                        Ok(0) => return,
+                        Ok(_) => {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let text = String::from_utf8_lossy(&head).to_string();
+                if let Some((user, pass)) = require {
+                    // base64("user:pass") for the test credentials.
+                    let expected = format!(
+                        "Proxy-Authorization: Basic {}",
+                        rethink_core::proxy::base64_encode(format!("{user}:{pass}").as_bytes())
+                    );
+                    if !text.to_ascii_lowercase().contains(&expected.to_ascii_lowercase()) {
+                        let _ = client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
+                        return;
+                    }
+                }
+                let first = text.lines().next().unwrap_or("");
+                let target = first.split_whitespace().nth(1).unwrap_or("");
+                if let Ok(upstream) = TcpStream::connect(target) {
+                    let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                    relay_streams(client, upstream);
+                } else {
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                }
+            });
+        }
+    });
+    port
+}
+
+fn spawn_socks5_proxy(require_auth: Option<(&'static str, &'static str)>) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let require = require_auth;
+            std::thread::spawn(move || {
+                let mut client = stream;
+                let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut greeting = [0u8; 2];
+                if client.read_exact(&mut greeting).is_err() || greeting[0] != 5 {
+                    return;
+                }
+                let mut methods = vec![0u8; greeting[1] as usize];
+                if client.read_exact(&mut methods).is_err() {
+                    return;
+                }
+                if let Some((user, pass)) = require {
+                    if !methods.contains(&2) {
+                        let _ = client.write_all(&[5, 0xff]);
+                        return;
+                    }
+                    let _ = client.write_all(&[5, 2]);
+                    let mut ver = [0u8; 1];
+                    if client.read_exact(&mut ver).is_err() || ver[0] != 1 {
+                        return;
+                    }
+                    let mut ulen = [0u8; 1];
+                    let _ = client.read_exact(&mut ulen);
+                    let mut uname = vec![0u8; ulen[0] as usize];
+                    let _ = client.read_exact(&mut uname);
+                    let mut plen = [0u8; 1];
+                    let _ = client.read_exact(&mut plen);
+                    let mut passwd = vec![0u8; plen[0] as usize];
+                    let _ = client.read_exact(&mut passwd);
+                    if uname != user.as_bytes() || passwd != pass.as_bytes() {
+                        let _ = client.write_all(&[1, 1]);
+                        return;
+                    }
+                    let _ = client.write_all(&[1, 0]);
+                } else {
+                    let _ = client.write_all(&[5, 0]);
+                }
+                let mut req = [0u8; 4];
+                if client.read_exact(&mut req).is_err() || req[0] != 5 || req[1] != 1 {
+                    return;
+                }
+                let host = match req[3] {
+                    1 => {
+                        let mut b = [0u8; 4];
+                        let _ = client.read_exact(&mut b);
+                        std::net::Ipv4Addr::from(b).to_string()
+                    }
+                    4 => {
+                        let mut b = [0u8; 16];
+                        let _ = client.read_exact(&mut b);
+                        std::net::Ipv6Addr::from(b).to_string()
+                    }
+                    3 => {
+                        let mut l = [0u8; 1];
+                        let _ = client.read_exact(&mut l);
+                        let mut b = vec![0u8; l[0] as usize];
+                        let _ = client.read_exact(&mut b);
+                        String::from_utf8_lossy(&b).to_string()
+                    }
+                    _ => return,
+                };
+                let mut port_b = [0u8; 2];
+                let _ = client.read_exact(&mut port_b);
+                let port = u16::from_be_bytes(port_b);
+                let target = format!("{}:{}", host, port);
+                if let Ok(upstream) = TcpStream::connect(&target) {
+                    let _ = client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]);
+                    relay_streams(client, upstream);
+                } else {
+                    let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
+                }
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn proxy_tunnels_verify_http_socks5_and_auth() {
+    let echo = spawn_echo_server();
+    let timeout = Duration::from_secs(4);
+    let http_port = spawn_http_connect_proxy(Some(("alice", "s3cret")));
+    let (ms, detail) = verify_tunnel(
+        "http", "127.0.0.1", http_port, "alice", "s3cret", "127.0.0.1", echo, timeout,
+    )
+    .expect("HTTP CONNECT tunnel should work");
+    assert!(detail.contains("verified"), "{detail}: {ms} ms");
+    // Wrong credentials must be rejected by the proxy handshake.
+    assert!(verify_tunnel(
+        "http", "127.0.0.1", http_port, "alice", "wrong", "127.0.0.1", echo, timeout
+    )
+    .is_err());
+
+    let socks_port = spawn_socks5_proxy(Some(("bob", "hunter2")));
+    let (_ms, detail) = verify_tunnel(
+        "socks5", "127.0.0.1", socks_port, "bob", "hunter2", "127.0.0.1", echo, timeout,
+    )
+    .expect("SOCKS5 tunnel should work");
+    assert!(detail.contains("verified"), "{detail}");
+    assert!(verify_tunnel(
+        "socks5", "127.0.0.1", socks_port, "bob", "nope", "127.0.0.1", echo, timeout
+    )
+    .is_err());
+
+    let open_socks = spawn_socks5_proxy(None);
+    let (_ms, detail) = verify_tunnel(
+        "socks5", "127.0.0.1", open_socks, "", "", "127.0.0.1", echo, timeout,
+    )
+    .expect("no-auth SOCKS5 tunnel should work");
+    assert!(detail.contains("verified"), "{detail}");
+
+    // A closed target causes the proxy handshake to fail honestly.
+    let unused = {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        l.local_addr().unwrap().port()
+    };
+    assert!(verify_tunnel(
+        "http", "127.0.0.1", spawn_http_connect_proxy(None), "", "", "127.0.0.1", unused, timeout
+    )
+    .is_err());
+}
+
+#[test]
+fn bypass_candidates_preferences_and_status() {
+    let cfg = BypassConfig::default();
+    let cands = candidates(&cfg);
+    let doh_count = cands.iter().filter(|e| e.kind == "doh").count();
+    assert_eq!(doh_count, 4);
+    assert!(cands.first().unwrap().kind == "doh");
+    assert!(cands.first().unwrap().url.contains("cloudflare-dns.com"));
+
+    let mut custom = BypassConfig::default();
+    custom.provider = "custom".into();
+    custom.custom_doh = "https://resolver.example/dns-query".into();
+    let cands = candidates(&custom);
+    assert_eq!(cands[0].provider, "custom");
+    assert_eq!(cands[0].url, "https://resolver.example/dns-query");
+
+    let mut dot = BypassConfig::default();
+    dot.prefer = "dot".into();
+    dot.provider = "quad9".into();
+    let cands = candidates(&dot);
+    assert_eq!(cands[0].kind, "dot");
+    assert_eq!(cands[0].provider, "quad9");
+
+    let mut plain = BypassConfig::default();
+    plain.prefer = "plain".into();
+    let cands = candidates(&plain);
+    assert!(cands.iter().any(|e| e.kind == "plain"));
+
+    let mgr = BypassManager::new();
+    let status = mgr.status(&cfg);
+    assert_eq!(status["config"]["prefer"], "doh");
+    assert_eq!(status["providers"].as_array().unwrap().len(), 4);
+    assert!(status["techniques"].as_array().unwrap().len() >= 4);
+    assert!(status["limitations"].as_array().unwrap().len() >= 3);
+    // Honest capability statements: ECH / deep-inspection limitations are listed.
+    let text = status["limitations"].to_string();
+    assert!(text.contains("deep inspection"));
+    assert!(text.contains("ECH"));
+}

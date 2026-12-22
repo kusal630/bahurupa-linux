@@ -1,0 +1,527 @@
+//! Root firewall: per-app filter, DNS hijack and proxy redirect via iptables.
+//!
+//! All rules live in three dedicated chains (`RETHINK_APPS`, `RETHINK_DNS`,
+//! `RETHINK_PROXY`) jumped to from `OUTPUT`. Rule generation is pure and
+//! unit-testable without root; dry-run mode never executes iptables.
+
+use crate::config::ConfigStore;
+use crate::util::{euid, has_capability};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Mutex;
+
+pub const CHAIN_APPS: &str = "RETHINK_APPS";
+pub const CHAIN_DNS: &str = "RETHINK_DNS";
+pub const CHAIN_PROXY: &str = "RETHINK_PROXY";
+pub const JUMP_COMMENT: &str = "rethink-root";
+
+pub const PRIVATE_V4: &[&str] = &[
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "127.0.0.0/8",
+    "224.0.0.0/4",
+];
+pub const PRIVATE_V6: &[&str] = &["fc00::/7", "fe80::/10", "::1/128", "ff00::/8"];
+
+pub fn app_rules(policy: &str, apps: &BTreeMap<String, String>, exempt_uid: u32) -> Vec<Vec<String>> {
+    let mut rules: Vec<Vec<String>> = vec![vec![
+        "-m".into(), "comment".into(), "--comment".into(), "rethink-exempt".into(),
+        "-m".into(), "owner".into(), "--uid-owner".into(), exempt_uid.to_string(),
+        "-j".into(), "RETURN".into(),
+    ]];
+    if policy == "block" {
+        for (uid, action) in apps {
+            if action == "allow" {
+                rules.push(vec![
+                    "-m".into(), "comment".into(), "--comment".into(), format!("rethink-app:{uid}"),
+                    "-m".into(), "owner".into(), "--uid-owner".into(), uid.clone(),
+                    "-j".into(), "RETURN".into(),
+                ]);
+            }
+        }
+        rules.push(vec![
+            "-m".into(), "comment".into(), "--comment".into(), "rethink-default".into(),
+            "-j".into(), "DROP".into(),
+        ]);
+    } else {
+        for (uid, action) in apps {
+            if action == "block" {
+                rules.push(vec![
+                    "-m".into(), "comment".into(), "--comment".into(), format!("rethink-app:{uid}"),
+                    "-m".into(), "owner".into(), "--uid-owner".into(), uid.clone(),
+                    "-j".into(), "DROP".into(),
+                ]);
+            }
+        }
+    }
+    rules
+}
+
+fn loopback(family: u8) -> &'static str {
+    if family == 6 { "::1/128" } else { "127.0.0.0/8" }
+}
+
+pub fn dns_rules(port: u16, exempt_uid: u32, family: u8) -> Vec<Vec<String>> {
+    vec![
+        vec![
+            "-m".into(), "owner".into(), "--uid-owner".into(), exempt_uid.to_string(),
+            "-j".into(), "RETURN".into(),
+        ],
+        vec!["-d".into(), loopback(family).into(), "-j".into(), "RETURN".into()],
+        vec![
+            "-p".into(), "udp".into(), "--dport".into(), "53".into(),
+            "-j".into(), "REDIRECT".into(), "--to-ports".into(), port.to_string(),
+        ],
+        vec![
+            "-p".into(), "tcp".into(), "--dport".into(), "53".into(),
+            "-j".into(), "REDIRECT".into(), "--to-ports".into(), port.to_string(),
+        ],
+    ]
+}
+
+pub fn proxy_rules(port: u16, exempt_uid: u32, bypass_lan: bool, family: u8) -> Vec<Vec<String>> {
+    let mut rules: Vec<Vec<String>> = vec![
+        vec![
+            "-m".into(), "owner".into(), "--uid-owner".into(), exempt_uid.to_string(),
+            "-j".into(), "RETURN".into(),
+        ],
+        vec!["-o".into(), "lo".into(), "-j".into(), "RETURN".into()],
+    ];
+    if bypass_lan {
+        for net in if family == 6 { PRIVATE_V6 } else { PRIVATE_V4 } {
+            rules.push(vec!["-d".into(), (*net).into(), "-j".into(), "RETURN".into()]);
+        }
+    }
+    rules.push(vec![
+        "-p".into(), "tcp".into(), "-j".into(), "REDIRECT".into(),
+        "--to-ports".into(), port.to_string(),
+    ]);
+    rules
+}
+
+pub fn family_of(binary: &str) -> u8 {
+    if Path::new(binary)
+        .file_name()
+        .map(|n| n.to_string_lossy().starts_with("ip6"))
+        .unwrap_or(false)
+    {
+        6
+    } else {
+        4
+    }
+}
+
+pub fn listen_port(listen: &[String], default: u16) -> u16 {
+    for endpoint in listen {
+        if let Some((_, p)) = endpoint.rsplit_once(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                return port;
+            }
+        }
+    }
+    default
+}
+
+fn find_binary(name: &str) -> String {
+    let path = std::env::var("PATH").unwrap_or_default();
+    for dir in path.split(':') {
+        let p = Path::new(dir).join(name);
+        if p.exists() {
+            return p.to_string_lossy().to_string();
+        }
+    }
+    for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
+        let p = Path::new(dir).join(name);
+        if p.exists() {
+            return p.to_string_lossy().to_string();
+        }
+    }
+    name.to_string()
+}
+
+pub fn uid_guess(uid: u32) -> String {
+    if let Ok(text) = std::fs::read_to_string("/etc/passwd") {
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split(':').collect();
+            if parts.len() > 2 && parts[2] == uid.to_string() {
+                return parts[0].to_string();
+            }
+        }
+    }
+    format!("uid {uid}")
+}
+
+pub fn discover_apps(policy: &str, explicit: &BTreeMap<String, String>) -> Vec<Value> {
+    let mut procs: HashMap<u32, (HashMap<String, u32>, u32, String)> = HashMap::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(pid) = name.parse::<u32>() else { continue };
+            let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { continue };
+            let mut comm = String::new();
+            let mut uid: Option<u32> = None;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Name:") {
+                    comm = rest.trim().to_string();
+                } else if let Some(rest) = line.strip_prefix("Uid:") {
+                    uid = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+                }
+                if uid.is_some() && !comm.is_empty() {
+                    break;
+                }
+            }
+            let Some(uid) = uid else { continue };
+            let info = procs.entry(uid).or_insert_with(|| (HashMap::new(), 0, String::new()));
+            *info.0.entry(comm).or_insert(0) += 1;
+            info.1 += 1;
+            if info.2.is_empty() {
+                if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+                    info.2 = exe.to_string_lossy().to_string();
+                }
+            }
+        }
+    }
+    let mut sockets: HashMap<u32, u64> = HashMap::new();
+    for table in ["tcp", "tcp6", "udp", "udp6"] {
+        if let Ok(text) = std::fs::read_to_string(format!("/proc/net/{table}")) {
+            for line in text.lines().skip(1) {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() > 8 && parts[3] != "07" {
+                    if let Ok(uid) = parts[7].parse::<u32>() {
+                        *sockets.entry(uid).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut uids: Vec<u32> = procs.keys().chain(sockets.keys()).copied().collect();
+    for uid in explicit.keys() {
+        if let Ok(u) = uid.parse::<u32>() {
+            uids.push(u);
+        }
+    }
+    uids.sort_unstable();
+    uids.dedup();
+    uids.retain(|u| *u != 0 && *u != 65534);
+    let mut apps = Vec::new();
+    for uid in uids {
+        let (name, exe, pids) = if let Some((comms, pids, exe)) = procs.get(&uid) {
+            let name = comms
+                .iter()
+                .max_by_key(|(_, c)| **c)
+                .map(|(k, _)| k.clone())
+                .unwrap_or_else(|| uid_guess(uid));
+            (name, exe.clone(), *pids)
+        } else {
+            (uid_guess(uid), String::new(), 0)
+        };
+        let key = uid.to_string();
+        let action = explicit.get(&key).cloned().unwrap_or_else(|| policy.to_string());
+        apps.push((
+            sockets.get(&uid).copied().unwrap_or(0),
+            pids,
+            uid,
+            json!({
+                "uid": uid, "name": name, "exe": exe, "processes": pids,
+                "conns": sockets.get(&uid).copied().unwrap_or(0),
+                "action": action, "explicit": explicit.contains_key(&key)
+            }),
+        ));
+    }
+    apps.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    apps.into_iter().map(|(_, _, _, v)| v).collect()
+}
+
+pub struct Firewall {
+    cfg: std::sync::Arc<ConfigStore>,
+    dry_run: bool,
+    lock: Mutex<()>,
+    last_error: Mutex<Option<String>>,
+    applied: Mutex<bool>,
+    iptables: String,
+    ip6tables: String,
+}
+
+impl Firewall {
+    pub fn new(cfg: std::sync::Arc<ConfigStore>, dry_run: bool) -> Self {
+        Self {
+            cfg,
+            dry_run,
+            lock: Mutex::new(()),
+            last_error: Mutex::new(None),
+            applied: Mutex::new(false),
+            iptables: find_binary("iptables"),
+            ip6tables: find_binary("ip6tables"),
+        }
+    }
+
+    pub fn available() -> bool {
+        euid() == 0 || has_capability(12)
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().unwrap().clone()
+    }
+
+    pub fn applied(&self) -> bool {
+        *self.applied.lock().unwrap()
+    }
+
+    fn run(&self, argv: &[String]) -> (i32, String, String) {
+        if self.dry_run {
+            return (0, String::new(), String::new());
+        }
+        match Command::new(&argv[0]).args(&argv[1..]).output() {
+            Ok(out) => (
+                out.status.code().unwrap_or(1),
+                String::from_utf8_lossy(&out.stdout).to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            ),
+            Err(e) => (127, String::new(), e.to_string()),
+        }
+    }
+
+    fn run_all(&self, argvs: Vec<Vec<String>>) -> Result<Vec<Vec<String>>, String> {
+        let mut executed = Vec::new();
+        for argv in argvs {
+            let (code, stdout, stderr) = self.run(&argv);
+            executed.push(argv.clone());
+            if code != 0 && !ignorable(&argv, &stderr) {
+                let msg = if stderr.trim().is_empty() { stdout.trim().to_string() } else { stderr.trim().to_string() };
+                *self.last_error.lock().unwrap() = Some(msg.clone());
+                return Err(format!("{}: {msg}", argv.join(" ")));
+            }
+        }
+        *self.last_error.lock().unwrap() = None;
+        Ok(executed)
+    }
+
+    fn chain_argv(binary: &str, table: &str) -> Vec<Vec<String>> {
+        let chains: &[&str] = if table == "filter" { &[CHAIN_APPS] } else { &[CHAIN_DNS, CHAIN_PROXY] };
+        let mut out = Vec::new();
+        for chain in chains {
+            out.push(vec![binary.into(), "-w".into(), "-t".into(), table.into(), "-N".into(), (*chain).into()]);
+            out.push(vec![binary.into(), "-w".into(), "-t".into(), table.into(), "-F".into(), (*chain).into()]);
+        }
+        out
+    }
+
+    fn jump_check(binary: &str, table: &str, chain: &str) -> Vec<String> {
+        vec![
+            binary.into(), "-w".into(), "-t".into(), table.into(), "-C".into(), "OUTPUT".into(),
+            "-m".into(), "comment".into(), "--comment".into(), JUMP_COMMENT.into(),
+            "-j".into(), chain.into(),
+        ]
+    }
+
+    fn jump_change(binary: &str, table: &str, chain: &str, op: &str) -> Vec<String> {
+        vec![
+            binary.into(), "-w".into(), "-t".into(), table.into(), op.into(), "OUTPUT".into(),
+            "-m".into(), "comment".into(), "--comment".into(), JUMP_COMMENT.into(),
+            "-j".into(), chain.into(),
+        ]
+    }
+
+    fn set_jump(&self, binary: &str, table: &str, chain: &str, on: bool) -> Result<Vec<Vec<String>>, String> {
+        let mut executed = Vec::new();
+        if on {
+            if self.run(&Self::jump_check(binary, table, chain)).0 == 0 {
+                return Ok(executed);
+            }
+            executed.extend(self.run_all(vec![Self::jump_change(binary, table, chain, "-A")])?);
+            return Ok(executed);
+        }
+        for _ in 0..4 {
+            if self.run(&Self::jump_check(binary, table, chain)).0 != 0 {
+                break;
+            }
+            executed.extend(self.run_all(vec![Self::jump_change(binary, table, chain, "-D")])?);
+        }
+        Ok(executed)
+    }
+
+    fn remove_jumps(&self) -> Result<Vec<Vec<String>>, String> {
+        let mut executed = Vec::new();
+        for binary in [&self.iptables, &self.ip6tables] {
+            for (table, chain) in [("filter", CHAIN_APPS), ("nat", CHAIN_DNS), ("nat", CHAIN_PROXY)] {
+                executed.extend(self.set_jump(binary, table, chain, false)?);
+            }
+        }
+        Ok(executed)
+    }
+
+    pub fn apply(&self) -> Result<Vec<Vec<String>>, String> {
+        let _guard = self.lock.lock().unwrap();
+        let mut executed = Vec::new();
+        let own_uid = euid();
+        let conf = self.cfg.snapshot();
+
+        for binary in [&self.iptables, &self.ip6tables] {
+            executed.extend(self.run_all(Self::chain_argv(binary, "filter"))?);
+            executed.extend(self.run_all(Self::chain_argv(binary, "nat"))?);
+        }
+
+        if !conf.protected {
+            executed.extend(self.remove_jumps()?);
+            *self.applied.lock().unwrap() = false;
+            return Ok(executed);
+        }
+
+        if conf.firewall.enabled {
+            let rules = app_rules(&conf.firewall.policy, &conf.firewall.apps, own_uid);
+            for binary in [&self.iptables, &self.ip6tables] {
+                for rule in &rules {
+                    let mut argv: Vec<String> = vec![
+                        binary.clone(), "-w".into(), "-t".into(), "filter".into(),
+                        "-A".into(), CHAIN_APPS.into(),
+                    ];
+                    argv.extend(rule.clone());
+                    executed.extend(self.run_all(vec![argv])?);
+                }
+                executed.extend(self.set_jump(binary, "filter", CHAIN_APPS, true)?);
+            }
+        } else {
+            for binary in [&self.iptables, &self.ip6tables] {
+                executed.extend(self.set_jump(binary, "filter", CHAIN_APPS, false)?);
+            }
+        }
+
+        let dns_port = listen_port(&conf.dns.listen, 5300);
+        let hijack = conf.dns.hijack && conf.dns.enabled;
+        for binary in [&self.iptables, &self.ip6tables] {
+            let family = family_of(binary);
+            if hijack {
+                for rule in dns_rules(dns_port, own_uid, family) {
+                    let mut argv: Vec<String> = vec![
+                        binary.clone(), "-w".into(), "-t".into(), "nat".into(),
+                        "-A".into(), CHAIN_DNS.into(),
+                    ];
+                    argv.extend(rule);
+                    executed.extend(self.run_all(vec![argv])?);
+                }
+                executed.extend(self.set_jump(binary, "nat", CHAIN_DNS, true)?);
+            } else {
+                executed.extend(self.set_jump(binary, "nat", CHAIN_DNS, false)?);
+            }
+
+            if conf.proxy.enabled && conf.proxy.listen_port() != 0 {
+                for rule in proxy_rules(conf.proxy.listen_port(), own_uid, conf.proxy.bypass_lan, family) {
+                    let mut argv: Vec<String> = vec![
+                        binary.clone(), "-w".into(), "-t".into(), "nat".into(),
+                        "-A".into(), CHAIN_PROXY.into(),
+                    ];
+                    argv.extend(rule);
+                    executed.extend(self.run_all(vec![argv])?);
+                }
+                executed.extend(self.set_jump(binary, "nat", CHAIN_PROXY, true)?);
+            } else {
+                executed.extend(self.set_jump(binary, "nat", CHAIN_PROXY, false)?);
+            }
+        }
+        *self.applied.lock().unwrap() = true;
+        Ok(executed)
+    }
+
+    pub fn clear(&self) -> Result<Vec<Vec<String>>, String> {
+        let _guard = self.lock.lock().unwrap();
+        let mut executed = self.remove_jumps()?;
+        for binary in [&self.iptables, &self.ip6tables] {
+            for (table, chain) in [("filter", CHAIN_APPS), ("nat", CHAIN_DNS), ("nat", CHAIN_PROXY)] {
+                let argv = vec![
+                    binary.clone(), "-w".into(), "-t".into(), table.into(), "-F".into(), chain.into(),
+                ];
+                // ignore missing chains
+                let _ = self.run_all(vec![argv]);
+                executed.push(vec![]);
+            }
+        }
+        *self.applied.lock().unwrap() = false;
+        Ok(executed)
+    }
+
+    pub fn counters(&self) -> HashMap<u32, (u64, u64)> {
+        let mut out = HashMap::new();
+        if self.dry_run {
+            return out;
+        }
+        let argv = vec![
+            self.iptables.clone(), "-w".into(), "-t".into(), "filter".into(),
+            "-L".into(), CHAIN_APPS.into(), "-vnx".into(),
+        ];
+        let (code, stdout, _) = self.run(&argv);
+        if code != 0 {
+            return out;
+        }
+        for line in stdout.lines() {
+            if let Some(pos) = line.find("rethink-app:") {
+                let rest = &line[pos + "rethink-app:".len()..];
+                let uid_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let Ok(uid) = uid_str.parse::<u32>() else { continue };
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    let pkts = parts[0].parse::<u64>().unwrap_or(0);
+                    let bytes = parts[1].parse::<u64>().unwrap_or(0);
+                    out.insert(uid, (pkts, bytes));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn status(&self) -> Value {
+        json!({
+            "enabled": self.applied(),
+            "error": self.last_error(),
+            "dry_run": self.dry_run
+        })
+    }
+}
+
+fn ignorable(argv: &[String], stderr: &str) -> bool {
+    let text = stderr.to_ascii_lowercase();
+    let has = |flag: &str| argv.iter().any(|a| a == flag);
+    if has("-N") && text.contains("chain already exists") {
+        return true;
+    }
+    if has("-d") && (text.contains("does a jump to chain") || text.contains("no such file")) {
+        return true;
+    }
+    if has("-C") && (text.contains("bad rule") || text.contains("no such file")) {
+        return true;
+    }
+    if has("-D") && (text.contains("no such file") || text.contains("bad rule") || text.contains("not found")) {
+        return true;
+    }
+    if has("-F") && text.contains("no chain") {
+        return true;
+    }
+    false
+}
+
+/// True for RFC1918 / loopback / link-local destinations.
+pub fn is_lan_ip(ip: &str) -> bool {
+    if ip == "::1" || ip == "localhost" {
+        return true;
+    }
+    if ip.contains(':') {
+        return ip.starts_with("fe80") || ip.starts_with("fc") || ip.starts_with("fd") || ip.starts_with("ff");
+    }
+    let Ok(addr) = ip.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let o = addr.octets();
+    let a = o[0];
+    let b = o[1];
+    a == 10
+        || a == 127
+        || a == 0
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254)
+        || a >= 224
+}

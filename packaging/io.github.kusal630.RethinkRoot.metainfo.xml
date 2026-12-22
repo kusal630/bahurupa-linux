@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.kusal630.RethinkRoot</id>
+  <name>Rethink Root</name>
+  <summary>System-wide DNS firewall, per-app blocker and encrypted-DNS bypass</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer id="io.github.kusal630">
+    <name>Rethink Root contributors</name>
+  </developer>
+  <description>
+    <p>
+      Rethink Root is a native Linux DNS firewall and per-app network blocker.
+      One small daemon filters DNS for the whole system, applies per-application
+      firewall policy with dedicated iptables chains, and can route outbound TCP
+      through an HTTP, SOCKS5 or TLS-wrapped proxy.
+    </p>
+    <p>
+      It supports ad, tracker, malware, social, gambling, adult and cryptominer
+      blocklists, per-domain allow/block rules, sinkhole/NXDOMAIN/SERVFAIL/REFUSED
+      replies, DNS-over-HTTPS and DNS-over-TLS with bootstrap IPs, live query and
+      activity logs, and GeoIP country/ASN statistics.
+    </p>
+    <p>
+      The Fortinet bypass profile probes DoH/DoT endpoints over TCP/443 and TCP/853,
+      selects the first working encrypted resolver, and enables encrypted DNS plus
+      DNS hijack. This is standards-based circumvention, not exploit code; it cannot
+      defeat full TLS deep inspection, default-deny egress or ECH blocking.
+    </p>
+    <p>
+      The desktop app is built with Rust and egui and adapts from a 360x320 minimum
+      tile up to full screen, including COSMIC/Pop!_OS tiling layouts. The same
+      features are available from the embedded local web UI and the rethinkctl CLI.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.kusal630.RethinkRoot.desktop</launchable>
+  <url type="homepage">https://github.com/kusal630/rethink-root-linux</url>
+  <url type="bugtracker">https://github.com/kusal630/rethink-root-linux/issues</url>
+  <url type="vcs-browser">https://github.com/kusal630/rethink-root-linux</url>
+  <categories>
+    <category>Network</category>
+    <category>Security</category>
+    <category>Settings</category>
+  </categories>
+  <keywords>
+    <keyword>firewall</keyword>
+    <keyword>dns</keyword>
+    <keyword>adblock</keyword>
+    <keyword>tracker</keyword>
+    <keyword>privacy</keyword>
+    <keyword>proxy</keyword>
+    <keyword>doh</keyword>
+    <keyword>dot</keyword>
+    <keyword>fortinet</keyword>
+  </keywords>
+  <provides>
+    <binary>rethink-app</binary>
+    <binary>rethinkctl</binary>
+    <binary>rethinkd</binary>
+  </provides>
+  <releases>
+    <release version="0.2.0" date="2026-12-22">
+      <description>
+        <p>Native Rust rewrite: DNS firewall, per-app firewall, transparent proxy, Fortinet bypass, analytics, adaptive egui UI, CLI and embedded web UI.</p>
+        <p>Adds privileged system install with admin prompt, standard-mode fallback, login autostart, responsive tiling down to 360x320, lazy GeoIP loading and release packaging.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

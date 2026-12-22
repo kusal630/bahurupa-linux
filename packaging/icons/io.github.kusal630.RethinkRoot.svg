@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Rethink Root">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0f766e"/>
+      <stop offset="0.55" stop-color="#0e7490"/>
+      <stop offset="1" stop-color="#164e63"/>
+    </linearGradient>
+    <linearGradient id="shield" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="1" stop-color="#22d3ee"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="58" fill="url(#bg)"/>
+  <path d="M128 34 202 62v62c0 46-31 75-74 96-43-21-74-50-74-96V62Z"
+        fill="#ffffff" fill-opacity="0.08" stroke="url(#shield)" stroke-width="7" stroke-linejoin="round"/>
+  <path d="M128 54 183 75v49c0 35-24 58-55 74-31-16-55-39-55-74V75Z"
+        fill="#ffffff" fill-opacity="0.10"/>
+  <g fill="none" stroke="#ecfeff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M97 105 127 128 97 151"/>
+    <path d="M140 151h27"/>
+  </g>
+  <g fill="#5eead4">
+    <circle cx="128" cy="34" r="7"/>
+    <circle cx="202" cy="62" r="7"/>
+    <circle cx="54" cy="62" r="7"/>
+  </g>
+</svg>

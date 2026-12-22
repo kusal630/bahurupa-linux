@@ -1,4 +1,4 @@
-# rethinkd HTTP API contract (v0.1)
+# rethinkd HTTP API contract (v0.2)
 
 Base URL: `http://127.0.0.1:8777` (configurable). All API routes are JSON.
 
@@ -17,34 +17,71 @@ Errors everywhere else: `{"error": "<message>"}` with 4xx/5xx.
 ## Endpoints
 
 ### GET /api/session
-`{"authed": true|false, "version": "0.1.0"}` — no auth required; lets the UI decide
+`{"authed": true|false, "version": "0.2.0"}` — no auth required; lets the UI decide
 whether to show the token screen.
 
 ### GET /api/status
 ```json
 {
-  "authed": true, "version": "0.1.0", "uptime_s": 1234,
-  "protected": true,
-  "running_as": "root (uid 0)",
+  "authed": true, "version": "0.2.0", "uptime_s": 1234,
+  "protected": true, "mode": "both",
+  "privileged": false, "limited": true, "admin_available": false,
+  "dry_run": true, "platform": "linux",
+  "features": {"linux_firewall": false, "dns_hijack": false,
+               "transparent_proxy": false, "encrypted_dns": true,
+               "local_proxy": true},
+  "running_as": "user (uid 1000)",
   "dns": {
-    "listening": ["127.0.0.42:53"], "hijack": true,
+    "enabled": true, "block_mode": "sinkhole",
+    "listening": ["127.0.0.1:5300"], "listen": "127.0.0.1:5300",
+    "redirect": "127.0.0.2:5300", "hijack": true,
     "upstream": "doh", "upstream_url": "https://dns.quad9.net/dns-query",
     "queries": 12345, "blocked": 678, "block_rate": 5.4,
-    "last_hour": {"total": 100, "blocked": 7}
+    "last_hour": {"total": 100, "blocked": 7},
+    "system_nameservers": ["1.1.1.1", "10.0.0.53"]
   },
-  "firewall": {"enabled": true, "policy": "allow", "apps_blocked": 3, "dropped_packets": 1234},
-  "proxy": {"enabled": false, "type": null, "endpoint": null, "active_conns": 0, "relayed": 0},
-  "host": {"kernel": "6.x", "os": "Pop!_OS 26.04", "python": "3.13.15", "uid": 1000}
+  "firewall": {"enabled": true, "policy": "allow", "apps_blocked": 3, "dropped_packets": 1234,
+               "error": null, "dry_run": false, "available": true},
+  "proxy": {"enabled": false, "type": null, "endpoint": null, "active_conns": 0, "relayed": 0,
+            "last_error": null},
+  "bypass": {"enabled": false, "provider": "auto", "prefer": "doh", "last_selected": ""},
+  "host": {"kernel": "6.x", "os": "Pop!_OS 26.04", "rust": "0.2.0", "uid": 1000}
 }
 ```
+`mode`: which modules run — `both` | `dns` | `firewall` (see `POST /api/mode`).
+`privileged` means the daemon can apply firewall rules and bind port 53; `limited`
+is its inverse. `admin_available` reports whether the current process has root or
+the required capabilities, `dry_run` reports the `--dry-run` flag, and `features`
+lists what is actually usable in this process. `dns.listen` is the first configured
+resolver endpoint, `dns.listening` the endpoints that actually bound, and
+`dns.redirect` the loopback address used by the port-53 hijack chain.
+
+The Statistics page fetches `GET /api/stats/countries` only while it is open; the
+GeoIP range table is loaded lazily to keep idle daemon RAM low.
 
 ### GET /api/stats
 ```json
 {"series": [{"t": 1690000000, "total": 10, "blocked": 2}],
+ "hourly": [{"t": 1689993600, "total": 40, "blocked": 7}],
  "top_blocked": [{"domain": "x.ads.com", "count": 12}],
  "by_type": {"A": 40, "AAAA": 10, "HTTPS": 2}}
 ```
-60 one-minute buckets.
+`series`: 60 one-minute buckets. `hourly`: 24 one-hour buckets (the heatmap).
+
+### GET /api/stats/countries
+```json
+{"state": "ready", "loading": false, "error": null, "updated_at": 1690000000,
+ "source": "iptoasn.com", "seen": 152, "rows": 722144,
+ "countries": [{"cc": "DE", "count": 41}],
+ "asns": [{"asn": "AS15169", "name": "Google LLC", "count": 30}]}
+```
+Powers the Stats world map + contacted-provider rows.
+
+* `POST /api/geo/refresh` `{"force":false}` → `{"ok":true,"started":true, …}` re-downloads the
+  IP→ASN database (background thread; `state` goes `downloading` → `ready`).
+
+* `POST /api/protected` `{"on":true}` → `{"ok":true,"protected":true}`
+  (master switch behind the Home power button)
 
 ### GET /api/apps
 ```json
@@ -77,11 +114,12 @@ whether to show the token screen.
 * `POST /api/blocklists/refresh` → `{"ok":true,"categories":n,"domains":n}`
 * `POST /api/blocklists/test` `{"domain":"ads.example.com"}` →
   `{"blocked":true,"reason":"category:ads"}` (reason may be
-  `custom:<url>`, `domain:block`, `domain:allow`, or `null`)
+  `builtin`, `custom:<url>`, `domain:block`, or `null` when allowed / overridden)
 
 ### GET /api/dns
 ```json
 {"upstream": {"type":"doh","url":"https://dns.quad9.net/dns-query"},
+ "enabled": true, "block_mode": "sinkhole",
  "hijack": true, "listen": "127.0.0.42:53",
  "queries": 12345, "blocked": 678,
  "log": [{"t":1690000000,"name":"example.com","type":"A","blocked":false,
@@ -90,20 +128,46 @@ whether to show the token screen.
 ```
 
 * `POST /api/dns/upstream` `{"type":"system"|"doh"|"dot"|"plain","url":"…"}` → `{"ok":true}`
-  (`system`/`plain` ignore `url`; `doh`/`dot` need one)
+  (`system` ignores `url`; `plain` takes comma-separated IPs; `doh` requires `https://…`;
+  `dot` requires `tls://host[:port]`)
 * `POST /api/dns/domain` `{"domain":"example.com","action":"block"|"allow"}` → `{"ok":true}`
 * `DELETE /api/dns/domain/<domain>` → `{"ok":true}`
 * `POST /api/dns/hijack` `{"enabled":true}` → `{"ok":true}`
+* `POST /api/dns/blockmode` `{"mode":"sinkhole"|"nxdomain"|"servfail"|"refused"}` →
+  `{"ok":true,"block_mode":"nxdomain"}` — the reply sent for every blocked domain
+  (`sinkhole` answers 0.0.0.0, `nxdomain` NXDOMAIN, `servfail`/`refused` hide the block).
+  Invalid mode → `400`.
 * `POST /api/dns/clearlog` → `{"ok":true}`
+
+### Filtering mode
+`POST /api/mode` `{"mode":"both"|"dns"|"firewall"}` → `{"ok":true,"mode":"both"}`
+
+Selects which protection modules run: `dns` starts/stops the resolver, `firewall`
+arms/disarms the per-app filter jump, and the port-53 hijack follows **dns enabled**.
+Unknown mode → `400`.
+
+### Config export / import
+* `GET /api/config` → the full persisted configuration as JSON (the API token is
+  **never** included). Safe to write to disk as a backup.
+* `POST /api/config` `<partial config>` → `{"ok":true,"mode":"…"}`.
+  Only known top-level keys (`protected`, `dns`, `blocklists`, `domains`,
+  `firewall`, `proxy`, `bypass`, `settings` — `settings.listen` is ignored) are accepted;
+  anything else or a wrong type → `400`. Applied live: blocklists reload, DNS
+  lifecycle follows the imported `dns.enabled`, proxy/firewall are re-applied,
+  and `dns.block_mode` is clamped to a known value.
 
 ### GET /api/proxy
 ```json
 {"enabled": false, "type": "http", "host": "127.0.0.1", "port": 8080,
- "username": "", "password_set": false, "bypass_lan": true,
- "bypass_domains": ["*.local"], "active": 0, "relayed": 0, "last_error": null}
+ "local_port": 0, "username": "", "password_set": false, "bypass_lan": true,
+ "bypass_domains": ["*.local"], "active": 0, "relayed": 0, "last_error": null,
+ "endpoint": null, "listening_port": 0}
 ```
+* `type`: `http` | `socks5` | `https` | `socks5s` (`https`/`socks5s` wrap the proxy
+  handshake in TLS, useful on port 443). `local_port` 0 reuses `port`; it is the local
+  iptables REDIRECT target port.
 * `POST /api/proxy` same shape (`password` write-only, omitted when empty) → `{"ok":true}`
-* `POST /api/proxy/toggle` `{"enabled":true}` → `{"ok":true}`
+* `POST /api/proxy/toggle` `{"enabled":true}` → `{"ok":true}` (requires host+port set)
 
 ### GET /api/settings
 ```json
@@ -119,6 +183,31 @@ whether to show the token screen.
             "reason":"category:ads","uid":null,"app":null}]}
 ```
 `kind`: `dns` | `firewall` | `proxy`. `app` is a best-effort process name.
+
+### Fortinet / filtered-network bypass
+* `GET /api/bypass` →
+  `{"config": {…BypassConfig…}, "active": false, "dns_upstream": {"type":"system","url":""},
+  "dns_hijack": true, "protected": true, "providers": [{"id":"cloudflare","name":"…","doh":"…","dot":"…"}],
+  "probes": [], "selected": null, "elapsed_ms": 0, "last_probe_at": 0,
+  "techniques": [{"id":"doh","description":"…","implemented":true}],
+  "limitations": ["…"]}`
+* `POST /api/bypass` accepts any of `prefer` (`doh|dot|plain|system`),
+  `provider` (`auto|cloudflare|google|quad9|adguard|custom`), `custom_doh` (`https://…`),
+  `custom_dot` (`tls://host[:port]`), `auto_select`, `probe_on_start`, `enabled`
+  → updated bypass status. Invalid values → `400`.
+* `POST /api/bypass/probe` `{"full":false,"apply":false}` → bypass status plus
+  `ok`, `probes` (kind/provider/url/ok/latency_ms/error), `selected`,
+  `elapsed_ms`, `applied` (and `apply_error` if applying failed). Probes run inline
+  (timeout ~6s per endpoint); `full` tests every candidate, not just until the first success.
+* `POST /api/bypass/activate` → probes if no working selection is cached, applies the
+  selected DoH/DoT/plain endpoint to `dns.upstream`, sets `bypass.enabled`,
+  `last_selected`, `dns.enabled=true`, `dns.hijack=true`, `protected=true`,
+  restarts DNS and re-applies firewall. Returns bypass status; `400` if nothing works.
+* `POST /api/bypass/disable` → sets `bypass.enabled=false` and returns bypass status.
+
+Config `bypass` defaults:
+`{"enabled":false,"auto_select":true,"prefer":"doh","provider":"auto","custom_doh":"",
+"custom_dot":"","probe_on_start":false,"last_selected":"","last_probe_at":0}`.
 
 ## Conventions
 

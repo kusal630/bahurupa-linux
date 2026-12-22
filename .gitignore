@@ -5,3 +5,5 @@ dist/
 *.tar.gz
 .cache/
 *.egg-info/
+target/
+.firecrawl/

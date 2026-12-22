@@ -9,8 +9,8 @@ Type=simple
 User=rethinkd
 Group=rethinkd
 WorkingDirectory=/var/lib/rethinkd
-Environment=PYTHONPATH=/usr/lib/rethinkd
-ExecStart=/usr/bin/python3 -m rethinkd --config /etc/rethinkd/config.json
+Environment=RETHINK_CONFIG=/etc/rethinkd/config.json
+ExecStart=/usr/bin/rethinkd --config /etc/rethinkd/config.json
 Restart=on-failure
 RestartSec=2
 

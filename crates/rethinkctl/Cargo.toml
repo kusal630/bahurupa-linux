@@ -1,0 +1,13 @@
+[package]
+name = "rethinkctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rethinkctl"
+path = "src/main.rs"
+
+[dependencies]
+rethink-core = { path = "../rethink-core" }
+serde_json.workspace = true

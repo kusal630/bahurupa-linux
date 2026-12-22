@@ -1,0 +1,17 @@
+[package]
+name = "rethink-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rethink-app"
+path = "src/main.rs"
+
+[dependencies]
+rethink-core = { path = "../rethink-core" }
+serde_json.workspace = true
+eframe.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { workspace = true, features = ["wayland"] }

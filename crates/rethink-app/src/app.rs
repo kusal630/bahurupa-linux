@@ -1,0 +1,4319 @@
+//! Native egui/eframe desktop UI for rethinkd.
+
+use crate::icons::{self, Icon};
+use crate::state::{handle_shortcut, Snapshot, UiCommand, WorkerMsg};
+use crate::theme::{self, Palette, THEMES};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
+};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+fn pal() -> Palette {
+    theme::pal()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Home,
+    Firewall,
+    Dns,
+    Bypass,
+    Proxy,
+    Logs,
+    Stats,
+    Configure,
+    About,
+}
+
+impl Page {
+    const ALL: [Page; 9] = [
+        Page::Home,
+        Page::Firewall,
+        Page::Dns,
+        Page::Bypass,
+        Page::Proxy,
+        Page::Logs,
+        Page::Stats,
+        Page::Configure,
+        Page::About,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Page::Home => "Home",
+            Page::Firewall => "Firewall",
+            Page::Dns => "DNS & Blocklists",
+            Page::Bypass => "Fortinet Bypass",
+            Page::Proxy => "Proxy",
+            Page::Logs => "Logs & Activity",
+            Page::Stats => "Statistics",
+            Page::Configure => "Configure",
+            Page::About => "About",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Page::Home => "Live overview of DNS filtering, firewall and tunnel state",
+            Page::Firewall => "Per-application network rules enforced with iptables",
+            Page::Dns => "Resolvers, blocked-domain behaviour, rules and blocklists",
+            Page::Bypass => "Probe encrypted resolvers and route around filtered Wi-Fi",
+            Page::Proxy => "Transparent outbound proxy, imported profiles and tunnel tests",
+            Page::Logs => "Recent activity and the live DNS query log",
+            Page::Stats => "Query volume, block rate, top domains and contacted networks",
+            Page::Configure => "Modules, appearance, backups and navigation",
+            Page::About => "Build, runtime environment, CLI and testing",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Page::Home => Icon::Home,
+            Page::Firewall => Icon::Firewall,
+            Page::Dns => Icon::Dns,
+            Page::Bypass => Icon::Bypass,
+            Page::Proxy => Icon::Proxy,
+            Page::Logs => Icon::Logs,
+            Page::Stats => Icon::Stats,
+            Page::Configure => Icon::Configure,
+            Page::About => Icon::About,
+        }
+    }
+
+    fn group(self) -> &'static str {
+        match self {
+            Page::Home => "MONITOR",
+            Page::Firewall | Page::Dns | Page::Bypass | Page::Proxy => "CONTROL",
+            Page::Logs | Page::Stats => "INSIGHTS",
+            Page::Configure | Page::About => "SYSTEM",
+        }
+    }
+}
+
+struct Toast {
+    text: String,
+    ok: bool,
+    at: Instant,
+}
+
+pub struct RethinkApp {
+    page: Page,
+    snapshot: Snapshot,
+    cmd_tx: Sender<UiCommand>,
+    msg_rx: Receiver<WorkerMsg>,
+    toast: Option<Toast>,
+    initialized: bool,
+    applied_theme: String,
+    applied_resolved: String,
+    last_snapshot: Instant,
+    countries_requested_at: Option<Instant>,
+    started_at: Instant,
+    offline_ticks: u32,
+    auto_started: bool,
+    elevating: bool,
+    elevate_tx: Sender<(bool, String)>,
+    elevate_rx: Receiver<(bool, String)>,
+
+    // DNS form
+    dns_dirty: bool,
+    upstream_kind: String,
+    upstream_url: String,
+    domain_input: String,
+    domain_action: String,
+    test_domain: String,
+    test_result: Option<(bool, String)>,
+    custom_url: String,
+
+    // Proxy form
+    proxy_dirty: bool,
+    proxy_enabled: bool,
+    proxy_type: String,
+    proxy_host: String,
+    proxy_port: String,
+    proxy_local_port: String,
+    proxy_username: String,
+    proxy_password: String,
+    proxy_bypass_lan: bool,
+    proxy_bypass_domains: String,
+    proxy_import_text: String,
+    proxy_import_url: String,
+    proxy_import_path: String,
+    proxy_import_activate: bool,
+    proxy_import_replace: bool,
+    proxy_test_target: String,
+
+    // Bypass form
+    bypass_dirty: bool,
+    bypass_prefer: String,
+    bypass_provider: String,
+    bypass_custom_doh: String,
+    bypass_custom_dot: String,
+    bypass_auto_select: bool,
+    bypass_probe_on_start: bool,
+    bypass_full_probe: bool,
+
+    // Settings / configure
+    settings_dirty: bool,
+    settings_theme: String,
+    settings_start_protected: bool,
+    import_text: String,
+
+    // Logs / apps filters
+    app_filter: String,
+    logs_search: String,
+    logs_filter: String,
+    logs_tab: String,
+}
+
+impl RethinkApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_page: &str) -> Self {
+        theme::apply(&cc.egui_ctx, "dark");
+        let page = match initial_page.trim().to_ascii_lowercase().as_str() {
+            "firewall" => Page::Firewall,
+            "dns" => Page::Dns,
+            "bypass" => Page::Bypass,
+            "proxy" => Page::Proxy,
+            "logs" => Page::Logs,
+            "stats" => Page::Stats,
+            "configure" => Page::Configure,
+            "about" => Page::About,
+            _ => Page::Home,
+        };
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let (elevate_tx, elevate_rx) = mpsc::channel();
+        crate::state::spawn_worker(cmd_rx, msg_tx);
+        Self {
+            page,
+            snapshot: Snapshot::default(),
+            cmd_tx,
+            msg_rx,
+            toast: None,
+            initialized: false,
+            applied_theme: "dark".into(),
+            applied_resolved: "dark".into(),
+            last_snapshot: Instant::now(),
+            countries_requested_at: None,
+            started_at: Instant::now(),
+            offline_ticks: 0,
+            auto_started: false,
+            elevating: false,
+            elevate_tx,
+            elevate_rx,
+            dns_dirty: false,
+            upstream_kind: "system".into(),
+            upstream_url: String::new(),
+            domain_input: String::new(),
+            domain_action: "block".into(),
+            test_domain: String::new(),
+            test_result: None,
+            custom_url: String::new(),
+            proxy_dirty: false,
+            proxy_enabled: false,
+            proxy_type: "http".into(),
+            proxy_host: String::new(),
+            proxy_port: String::new(),
+            proxy_local_port: String::new(),
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            proxy_bypass_lan: true,
+            proxy_bypass_domains: String::new(),
+            proxy_import_text: String::new(),
+            proxy_import_url: String::new(),
+            proxy_import_path: String::new(),
+            proxy_import_activate: true,
+            proxy_import_replace: false,
+            proxy_test_target: String::new(),
+            bypass_dirty: false,
+            bypass_prefer: "doh".into(),
+            bypass_provider: "auto".into(),
+            bypass_custom_doh: String::new(),
+            bypass_custom_dot: String::new(),
+            bypass_auto_select: true,
+            bypass_probe_on_start: false,
+            bypass_full_probe: false,
+            settings_dirty: false,
+            settings_theme: "dark".into(),
+            settings_start_protected: true,
+            import_text: String::new(),
+            app_filter: String::new(),
+            logs_search: String::new(),
+            logs_filter: "all".into(),
+            logs_tab: "both".into(),
+        }
+    }
+
+    fn send(&self, method: &'static str, path: impl Into<String>, body: Option<Value>) {
+        let _ = self.cmd_tx.send(UiCommand::Action {
+            method,
+            path: path.into(),
+            body,
+        });
+    }
+
+    fn refresh(&self) {
+        let _ = self.cmd_tx.send(UiCommand::Refresh);
+    }
+
+    fn toast(&mut self, text: impl Into<String>, ok: bool) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            ok,
+            at: Instant::now(),
+        });
+    }
+
+    fn handle_messages(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.msg_rx.try_recv() {
+            match msg {
+                WorkerMsg::Snapshot(snap) => {
+                    let was_connected = self.snapshot.connected;
+                    let previous_countries = self.snapshot.countries.clone();
+                    self.snapshot = *snap;
+                    // GeoIP is fetched separately (only while Statistics is
+                    // open), so keep the last result across routine snapshots.
+                    if self.snapshot.countries.as_object().map_or(true, |o| o.is_empty()) {
+                        self.snapshot.countries = previous_countries;
+                    }
+                    self.last_snapshot = Instant::now();
+                    if self.snapshot.connected {
+                        self.offline_ticks = 0;
+                        if !was_connected && self.elevating {
+                            // Connection arrived while the helper thread is finishing.
+                        }
+                    }
+                    self.sync_forms(ctx);
+                }
+                WorkerMsg::ActionResult { ok, message } => {
+                    if !ok {
+                        self.toast(message, false);
+                    } else if message != "Done" {
+                        self.toast(message, true);
+                    }
+                }
+                WorkerMsg::Countries(value) => {
+                    self.snapshot.countries = value;
+                }
+            }
+        }
+        while let Ok((ok, message)) = self.elevate_rx.try_recv() {
+            self.elevating = false;
+            self.toast(message, ok);
+            self.refresh();
+        }
+        if let Some(t) = &self.toast {
+            if t.at.elapsed() > Duration::from_secs(6) {
+                self.toast = None;
+            }
+        }
+        // Follow OS light/dark switches while the "system" theme is selected.
+        let requested = self.snapshot.settings["theme"].as_str().unwrap_or("dark");
+        if requested == "system" {
+            let resolved = theme::resolve_name(ctx, "system");
+            if resolved != self.applied_resolved {
+                theme::apply(ctx, resolved);
+                self.applied_resolved = resolved.to_string();
+            }
+        }
+    }
+
+    /// Ask the OS for administrator permission (via pkexec/polkit) to install
+    /// and start the root system service. When permission is declined or the
+    /// helper cannot run, a normal user-mode daemon is started instead so the
+    /// app keeps working with the capabilities available to the user.
+    fn request_admin_mode(&mut self, ctx: &egui::Context, auto: bool) {
+        if self.elevating {
+            return;
+        }
+        self.elevating = true;
+        let tx = self.elevate_tx.clone();
+        let ctx = ctx.clone();
+        ctx.request_repaint();
+        if !auto {
+            self.toast("Requesting administrator permission…", true);
+        }
+        std::thread::spawn(move || {
+            let result = elevate_and_start(auto);
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_standard_daemon(&mut self) {
+        match spawn_standard_daemon() {
+            Ok(()) => self.toast("Starting daemon in standard mode…", true),
+            Err(e) => self.toast(format!("Could not start daemon: {e}"), false),
+        }
+    }
+
+    fn maybe_auto_start(&mut self, ctx: &egui::Context) {
+        if self.snapshot.connected || self.auto_started || self.elevating {
+            return;
+        }
+        if std::env::var("RETHINK_NO_AUTOSTART").ok().as_deref() == Some("1") {
+            return;
+        }
+        self.offline_ticks += 1;
+        // Wait for the first background snapshot and a short grace period so a
+        // running daemon is never mistaken for an offline one.
+        if self.started_at.elapsed() >= Duration::from_millis(2500) && self.offline_ticks >= 3 {
+            self.auto_started = true;
+            self.request_admin_mode(ctx, true);
+        }
+    }
+
+    fn sync_forms(&mut self, ctx: &egui::Context) {
+        let snap = &self.snapshot;
+        if !self.dns_dirty {
+            let up = &snap.dns["upstream"];
+            self.upstream_kind = up["type"].as_str().unwrap_or("system").to_string();
+            self.upstream_url = up["url"].as_str().unwrap_or("").to_string();
+        }
+        if !self.proxy_dirty {
+            let p = &snap.proxy;
+            self.proxy_enabled = p["enabled"].as_bool().unwrap_or(false);
+            self.proxy_type = p["type"].as_str().unwrap_or("http").to_string();
+            self.proxy_host = p["host"].as_str().unwrap_or("").to_string();
+            self.proxy_port = match p["port"].as_u64() {
+                Some(0) | None => String::new(),
+                Some(v) => v.to_string(),
+            };
+            self.proxy_local_port = match p["local_port"].as_u64() {
+                Some(0) | None => String::new(),
+                Some(v) => v.to_string(),
+            };
+            self.proxy_username = p["username"].as_str().unwrap_or("").to_string();
+            self.proxy_bypass_lan = p["bypass_lan"].as_bool().unwrap_or(true);
+            self.proxy_bypass_domains = p["bypass_domains"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+        }
+        if !self.bypass_dirty {
+            let c = &snap.bypass["config"];
+            self.bypass_prefer = c["prefer"].as_str().unwrap_or("doh").to_string();
+            self.bypass_provider = c["provider"].as_str().unwrap_or("auto").to_string();
+            self.bypass_custom_doh = c["custom_doh"].as_str().unwrap_or("").to_string();
+            self.bypass_custom_dot = c["custom_dot"].as_str().unwrap_or("").to_string();
+            self.bypass_auto_select = c["auto_select"].as_bool().unwrap_or(true);
+            self.bypass_probe_on_start = c["probe_on_start"].as_bool().unwrap_or(false);
+        }
+        if !self.settings_dirty || !self.initialized {
+            self.settings_theme = snap.settings["theme"].as_str().unwrap_or("dark").to_string();
+            self.settings_start_protected = snap.settings["start_protected"].as_bool().unwrap_or(true);
+        }
+        let requested = snap.settings["theme"].as_str().unwrap_or("dark").to_string();
+        if requested != self.applied_theme || self.applied_resolved.is_empty() {
+            let resolved = theme::resolve_name(ctx, &requested);
+            theme::apply(ctx, resolved);
+            self.applied_theme = requested;
+            self.applied_resolved = resolved.to_string();
+        }
+        self.initialized = true;
+    }
+}
+
+// ---- reusable widgets ------------------------------------------------------
+
+fn alpha(c: Color32, a: u8) -> Color32 {
+    Palette::alpha(c, a)
+}
+
+fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    section_sub(ui, title, None, add);
+}
+
+fn section_sub(ui: &mut Ui, title: &str, subtitle: Option<&str>, add: impl FnOnce(&mut Ui)) {
+    let p = pal();
+    Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(14)
+        .inner_margin(Margin::same(18))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 2],
+            blur: 10,
+            spread: 0,
+            color: p.shadow,
+        })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(egui::vec2(3.0, 16.0), Sense::hover());
+                ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+                ui.label(RichText::new(title).size(15.0).strong().color(p.text));
+            });
+            if let Some(sub) = subtitle {
+                ui.add_space(2.0);
+                ui.label(RichText::new(sub).size(12.0).color(p.dim));
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            add(ui);
+        });
+    ui.add_space(12.0);
+}
+
+fn metric_card(ui: &mut Ui, label: &str, value: &str, sub: &str, color: Color32, spark: Option<&[f32]>) {
+    let p = pal();
+    Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(14)
+        .inner_margin(Margin::same(15))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 2],
+            blur: 10,
+            spread: 0,
+            color: p.shadow,
+        })
+        .show(ui, |ui| {
+            let inner = ui.available_width();
+            ui.set_min_width(inner);
+            ui.set_min_height(74.0);
+            let spark = spark.filter(|values| values.len() > 1);
+            if let Some(values) = spark {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let spark_w = (inner * 0.32).clamp(48.0, 84.0);
+                    let text_w = (inner - spark_w - 8.0).max(60.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(text_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_max_width(text_w);
+                            ui.add(egui::Label::new(RichText::new(label.to_uppercase()).size(10.5).strong().color(p.mute)).wrap());
+                            ui.add_space(1.0);
+                            ui.add(egui::Label::new(RichText::new(value).size(24.0).strong().color(color)).wrap());
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                        sparkline(ui, values, color, spark_w, 30.0);
+                    });
+                });
+            } else {
+                ui.add(egui::Label::new(RichText::new(label.to_uppercase()).size(10.5).strong().color(p.mute)).wrap());
+                ui.add_space(1.0);
+                ui.add(egui::Label::new(RichText::new(value).size(24.0).strong().color(color)).wrap());
+            }
+            if !sub.is_empty() {
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(p.dim)).wrap());
+            }
+        });
+}
+
+fn sparkline(ui: &mut Ui, values: &[f32], color: Color32, width: f32, height: f32) {
+    let p = pal();
+    let (resp, painter) = ui.allocate_painter(egui::vec2(width, height), Sense::hover());
+    let rect = resp.rect;
+    let max = values.iter().cloned().fold(0.0f32, f32::max).max(0.0001);
+    let n = values.len();
+    let dx = rect.width() / (n.saturating_sub(1)).max(1) as f32;
+    let mut pts = Vec::with_capacity(n + 2);
+    pts.push(egui::pos2(rect.left(), rect.bottom()));
+    for (i, v) in values.iter().enumerate() {
+        let x = rect.left() + i as f32 * dx;
+        let y = rect.bottom() - (v.clamp(0.0, max) / max) * (rect.height() - 3.0) - 1.0;
+        pts.push(egui::pos2(x, y));
+    }
+    pts.push(egui::pos2(rect.right(), rect.bottom()));
+    // Translucent area under the line (a thin mesh made of vertical strips).
+    for i in 0..n.saturating_sub(1) {
+        let (x0, y0) = (pts[i + 1].x, pts[i + 1].y);
+        let (x1, y1) = (pts[i + 2].x, pts[i + 2].y);
+        let strip = Rect::from_min_max(egui::pos2(x0, y0.min(y1)), egui::pos2(x1.max(x0 + 0.6), rect.bottom()));
+        painter.rect_filled(strip, CornerRadius::ZERO, alpha(color, 22));
+    }
+    let line: Vec<Pos2> = pts[1..n + 1].to_vec();
+    painter.add(egui::Shape::line(line, Stroke::new(1.6, color)));
+    painter.line_segment(
+        [egui::pos2(rect.left(), rect.bottom()), egui::pos2(rect.right(), rect.bottom())],
+        Stroke::new(1.0, alpha(p.border, 180)),
+    );
+}
+
+// Pills are allocated as a single custom-painted widget so they wrap like
+// ordinary widgets inside `horizontal_wrapped` rows instead of being squeezed.
+fn pill(ui: &mut Ui, text: &str, color: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(11.5), color);
+    let h = (galley.size().y + 7.0).max(21.0).round();
+    let w = galley.size().x + 18.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same((h * 0.5).round().clamp(0.0, 255.0) as u8), alpha(color, 26));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same((h * 0.5).round().clamp(0.0, 255.0) as u8),
+        Stroke::new(1.0, alpha(color, 140)),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        egui::pos2(rect.left() + 9.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+}
+
+fn pill_dot(ui: &mut Ui, text: &str, color: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(11.5), color);
+    let h = (galley.size().y + 7.0).max(21.0).round();
+    let w = galley.size().x + 30.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let radius = CornerRadius::same((h * 0.5).round().clamp(0.0, 255.0) as u8);
+    painter.rect_filled(rect, radius, alpha(color, 22));
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, alpha(color, 110)), StrokeKind::Inside);
+    painter.circle_filled(egui::pos2(rect.left() + 12.0, rect.center().y), 3.2, color);
+    painter.galley(
+        egui::pos2(rect.left() + 20.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+}
+
+fn switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
+    let p = pal();
+    let desired = egui::vec2(40.0, 22.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.13);
+    let radius = CornerRadius::same(11);
+    let track = if *on {
+        p.accent
+    } else if resp.hovered() {
+        p.border_strong
+    } else {
+        p.card3
+    };
+    let painter = ui.painter_at(rect.expand(2.0));
+    painter.rect_filled(rect, radius, track);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, if *on { p.accent } else { p.border_strong }),
+        StrokeKind::Inside,
+    );
+    let r = 7.0;
+    let cx = rect.left() + 4.0 + r + t * (desired.x - 8.0 - 2.0 * r);
+    painter.circle_filled(egui::pos2(cx, rect.center().y), r, if *on { p.accent_fg } else { p.dim });
+    resp
+}
+
+fn primary_button(text: &str) -> egui::Button<'static> {
+    let p = pal();
+    egui::Button::new(RichText::new(text).color(p.accent_fg).strong())
+        .fill(p.accent)
+        .stroke(Stroke::NONE)
+        .corner_radius(9)
+}
+
+fn secondary_button(text: &str) -> egui::Button<'static> {
+    let p = pal();
+    egui::Button::new(RichText::new(text).color(p.text))
+        .fill(p.card2)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(9)
+}
+
+fn danger_button(text: &str) -> egui::Button<'static> {
+    let p = pal();
+    egui::Button::new(RichText::new(text).color(p.bad).strong())
+        .fill(alpha(p.bad, 24))
+        .stroke(Stroke::new(1.0, alpha(p.bad, 170)))
+        .corner_radius(9)
+}
+
+/// Segmented control; returns the newly clicked value, if any.
+fn segmented(ui: &mut Ui, options: &[(&str, &str)], current: &str) -> Option<String> {
+    let p = pal();
+    let mut chosen = None;
+    Frame::new()
+        .fill(p.card2)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(10)
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+                for (value, label) in options {
+                    let active = current.eq_ignore_ascii_case(value);
+                    let b = egui::Button::new(
+                        RichText::new(*label)
+                            .size(12.0)
+                            .strong()
+                            .color(if active { p.accent_fg } else { p.dim }),
+                    )
+                    .fill(if active { p.accent } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(8)
+                    .min_size(egui::vec2(0.0, 26.0));
+                    if ui.add(b).clicked() && !active {
+                        chosen = Some(value.to_string());
+                    }
+                }
+            });
+        });
+    chosen
+}
+
+fn kv(ui: &mut Ui, key: &str, value: &str) {
+    let p = pal();
+    let width = ui.available_width();
+    let label_w = (width * 0.30).clamp(82.0, 150.0).min((width * 0.45).max(50.0));
+    let val_w = (width - label_w - 10.0).max(60.0);
+    ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.allocate_ui_with_layout(
+            egui::vec2(label_w, 0.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_min_width(label_w);
+                ui.set_max_width(label_w);
+                ui.add(egui::Label::new(RichText::new(key).color(p.dim).size(12.5)).wrap());
+            },
+        );
+        ui.allocate_ui_with_layout(
+            egui::vec2(val_w, 0.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_min_width(val_w);
+                ui.set_max_width(val_w);
+                ui.add(
+                    egui::Label::new(RichText::new(value).color(p.text).size(13.0).monospace())
+                        .wrap(),
+                );
+            },
+        );
+    });
+    ui.add_space(3.0);
+}
+
+/// Sequence of key/value rows; values wrap within the card instead of
+/// overflowing a fixed two-column grid on narrow tiles.
+fn info_grid(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    add(ui);
+}
+
+
+fn input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> bool {
+    // Never ask for more width than the current tile/pane actually has; this
+    // keeps text fields inside the window when tiled narrowly.
+    let w = width.min(ui.available_width().max(80.0));
+    ui.add(
+        TextEdit::singleline(value)
+            .hint_text(hint)
+            .desired_width(w)
+            .margin(Margin::symmetric(8, 6)),
+    )
+    .changed()
+}
+
+fn fmt_time(ts: i64) -> String {
+    if ts <= 0 {
+        return "—".into();
+    }
+    let secs = ts % 86400;
+    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+fn fmt_uptime(secs: i64) -> String {
+    if secs <= 0 {
+        return "—".into();
+    }
+    let d = secs / 86400;
+    let h = (secs % 86400) / 3600;
+    let m = (secs % 3600) / 60;
+    if d > 0 {
+        format!("{d}d {h}h {m}m")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{m}m {}s", secs % 60)
+    }
+}
+
+fn ring_gauge(ui: &mut Ui, fraction: f32, color: Color32, size: f32, center: &str, sub: &str) {
+    let p = pal();
+    let (resp, painter) = ui.allocate_painter(egui::vec2(size, size), Sense::hover());
+    let rect = resp.rect;
+    let center_pos = rect.center();
+    let radius = size * 0.5 - 10.0;
+    let width = 9.0;
+    painter.circle_stroke(center_pos, radius, Stroke::new(width, p.card3));
+    let frac = fraction.clamp(0.0, 1.0);
+    let steps = ((frac * 64.0).ceil() as usize).max(0);
+    if steps > 0 {
+        let start = -std::f32::consts::FRAC_PI_2;
+        let mut pts = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let a = start + (i as f32 / 64.0) * std::f32::consts::TAU;
+            pts.push(egui::pos2(center_pos.x + radius * a.cos(), center_pos.y + radius * a.sin()));
+        }
+        if pts.len() >= 2 {
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(width, color)));
+            let first = pts[0];
+            let last = *pts.last().unwrap();
+            painter.circle_filled(first, width * 0.5, color);
+            painter.circle_filled(last, width * 0.5, color);
+        }
+    }
+    painter.text(
+        center_pos - egui::vec2(0.0, 5.0),
+        Align2::CENTER_CENTER,
+        center,
+        FontId::proportional(size * 0.22),
+        p.text,
+    );
+    if !sub.is_empty() {
+        painter.text(
+            center_pos + egui::vec2(0.0, size * 0.16),
+            Align2::CENTER_CENTER,
+            sub,
+            FontId::proportional(11.0),
+            p.dim,
+        );
+    }
+}
+
+fn bar_row(ui: &mut Ui, label: &str, value_text: &str, fraction: f32, color: Color32, mono: bool) {
+    let p = pal();
+    let frac = fraction.clamp(0.0, 1.0);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    // Bar background strip.
+    let bar_rect = Rect::from_min_max(
+        egui::pos2(rect.left(), rect.bottom() - 7.0),
+        egui::pos2(rect.right(), rect.bottom() - 2.0),
+    );
+    painter.rect_filled(bar_rect, CornerRadius::same(2), p.card2);
+    if frac > 0.0 {
+        let fill = Rect::from_min_max(
+            bar_rect.min,
+            egui::pos2(bar_rect.left() + (bar_rect.width() * frac).max(2.0), bar_rect.bottom()),
+        );
+        painter.rect_filled(fill, CornerRadius::same(2), color);
+    }
+    let mut label = label.to_string();
+    while label.len() > 46 && mono {
+        label.truncate(label.len() - 2);
+    }
+    let font = if mono {
+        FontId::monospace(12.0)
+    } else {
+        FontId::proportional(12.5)
+    };
+    painter.text(
+        egui::pos2(rect.left(), rect.top() + 3.0),
+        Align2::LEFT_TOP,
+        &label,
+        font,
+        p.text,
+    );
+    painter.text(
+        egui::pos2(rect.right(), rect.top() + 3.0),
+        Align2::RIGHT_TOP,
+        value_text,
+        FontId::proportional(12.0),
+        color,
+    );
+}
+
+fn quote_box(ui: &mut Ui, color: Color32, add: impl FnOnce(&mut Ui)) {
+    let p = pal();
+    Frame::new()
+        .fill(alpha(color, 18))
+        .stroke(Stroke::new(1.0, alpha(color, 90)))
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add(ui);
+        });
+    let _ = p;
+}
+
+/// Two-pane layout that stacks vertically when the tile/window is narrow.
+fn two_pane(ui: &mut Ui, mut add: impl FnMut(&mut Ui, usize)) {
+    if ui.available_width() >= 840.0 {
+        ui.columns(2, |cols| {
+            add(&mut cols[0], 0);
+            add(&mut cols[1], 1);
+        });
+    } else {
+        add(ui, 0);
+        ui.add_space(12.0);
+        add(ui, 1);
+    }
+}
+
+/// A metric-card grid: 4-up on wide windows, 2-up on medium and 1-up on
+/// narrow tiled windows. `add` renders the card for the given index.
+fn metric_grid(ui: &mut Ui, count: usize, add: impl FnMut(&mut Ui, usize)) {
+    let width = ui.available_width();
+    let cols = if width >= 860.0 {
+        count.min(4)
+    } else if width >= 450.0 {
+        2.min(count)
+    } else {
+        1
+    };
+    grid_with_cols(ui, count, cols, add);
+}
+
+/// Grid of equally sized cards with an explicit column count. Each card is
+/// allocated its own bounded pane, so content wraps instead of overlapping.
+fn grid_with_cols(ui: &mut Ui, count: usize, cols: usize, mut add: impl FnMut(&mut Ui, usize)) {
+    if count == 0 {
+        return;
+    }
+    let cols = cols.clamp(1, count.max(1));
+    let spacing = 8.0f32;
+    let width = ui.available_width();
+    let col_w = ((width - spacing * (cols.saturating_sub(1) as f32)) / cols as f32).max(80.0);
+    let rows = (count + cols - 1) / cols;
+    for row in 0..rows {
+        ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            for c in 0..cols {
+                let idx = row * cols + c;
+                if idx < count {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_min_width(col_w);
+                            ui.set_max_width(col_w);
+                            add(ui, idx);
+                        },
+                    );
+                }
+            }
+        });
+        if row + 1 < rows {
+            ui.add_space(8.0);
+        }
+    }
+}
+
+/// Responsive card grid that picks as many columns as fit without squeezing a
+/// card below `min_col` (capped at `max_cols`).
+fn card_grid(
+    ui: &mut Ui,
+    count: usize,
+    min_col: f32,
+    max_cols: usize,
+    add: impl FnMut(&mut Ui, usize),
+) {
+    if count == 0 {
+        return;
+    }
+    let spacing = 8.0f32;
+    let width = ui.available_width();
+    let fit = (((width + spacing) / (min_col + spacing)).floor() as usize).max(1);
+    grid_with_cols(ui, count, fit.min(max_cols).min(count), add);
+}
+
+fn compact_nav_button(ui: &mut Ui, page: Page, selected: bool) -> egui::Response {
+    let p = pal();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 30.0), Sense::click());
+    let painter = ui.painter_at(rect);
+    if selected {
+        painter.rect_filled(rect, CornerRadius::same(8), alpha(p.accent, 34));
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, alpha(p.accent, 120)),
+            StrokeKind::Inside,
+        );
+    } else if resp.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(8), p.card2);
+    }
+    let icon_rect = Rect::from_center_size(rect.center(), egui::vec2(17.0, 17.0));
+    icons::draw_icon(
+        &painter,
+        icon_rect,
+        page.icon(),
+        if selected { p.accent } else if resp.hovered() { p.text } else { p.dim },
+    );
+    resp.on_hover_text(page.title())
+}
+
+fn icon_button(ui: &mut Ui, kind: Icon, label: &str, kind_style: u8) -> egui::Response {
+    // kind_style: 0 = secondary, 1 = primary, 2 = danger
+    let p = pal();
+    let (fg, bg, border) = match kind_style {
+        1 => (p.accent_fg, p.accent, p.accent),
+        2 => (p.bad, alpha(p.bad, 24), alpha(p.bad, 170)),
+        _ => (p.text, p.card2, p.border),
+    };
+    let font = FontId::proportional(12.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let w = galley.size().x + 42.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
+    let hovered = resp.hovered();
+    let fill = if hovered { Palette::mix(bg, fg, 0.10) } else { bg };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, border), StrokeKind::Inside);
+    let icon_rect = Rect::from_center_size(egui::pos2(rect.left() + 17.0, rect.center().y), egui::vec2(14.0, 14.0));
+    icons::draw_icon(&painter, icon_rect, kind, fg);
+    painter.galley(egui::pos2(rect.left() + 29.0, rect.center().y - galley.size().y * 0.5), galley, fg);
+    resp
+}
+
+fn nav_row(ui: &mut Ui, selected: bool, kind: Icon, label: &str) -> egui::Response {
+    let p = pal();
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 36.0), Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter_at(rect);
+    if selected {
+        painter.rect_filled(rect, CornerRadius::same(9), alpha(p.accent, 30));
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(9),
+            Stroke::new(1.0, alpha(p.accent, 90)),
+            StrokeKind::Inside,
+        );
+        let bar = Rect::from_min_size(
+            egui::pos2(rect.left() + 1.0, rect.center().y - 9.0),
+            egui::vec2(3.0, 18.0),
+        );
+        painter.rect_filled(bar, CornerRadius::same(2), p.accent);
+    } else if hovered {
+        painter.rect_filled(rect, CornerRadius::same(9), p.card2);
+    }
+    let icon_rect = Rect::from_center_size(
+        egui::pos2(rect.left() + 24.0, rect.center().y),
+        egui::vec2(17.0, 17.0),
+    );
+    icons::draw_icon(
+        &painter,
+        icon_rect,
+        kind,
+        if selected { p.accent } else if hovered { p.text } else { p.dim },
+    );
+    let color = if selected { p.accent } else if hovered { p.text } else { p.dim };
+    painter.text(
+        egui::pos2(rect.left() + 44.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        color,
+    );
+    resp
+}
+
+fn remove_chip(ui: &mut Ui, label: &str, color: Color32) -> egui::Response {
+    let p = pal();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(11.5), color);
+    let w = galley.size().x + 40.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 27.0), Sense::click());
+    let bg = if resp.hovered() { alpha(color, 34) } else { alpha(color, 16) };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(7), bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0, alpha(color, 95)),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        egui::pos2(rect.left() + 9.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    let xr = Rect::from_center_size(
+        egui::pos2(rect.right() - 13.0, rect.center().y),
+        egui::vec2(9.0, 9.0),
+    );
+    icons::draw_icon(&painter, xr, Icon::Close, alpha(color, 210));
+    let _ = p;
+    resp
+}
+
+fn add_domain_rule(app: &mut RethinkApp) {
+    let domain = app.domain_input.trim().to_string();
+    if !domain.is_empty() {
+        let action = app.domain_action.clone();
+        app.send(
+            "POST",
+            "/api/dns/domain",
+            Some(json!({"domain": domain, "action": action})),
+        );
+        app.domain_input.clear();
+    }
+}
+
+fn check_domain_test(app: &mut RethinkApp) {
+    let domain = app.test_domain.trim().to_string();
+    if domain.is_empty() {
+        return;
+    }
+    match rethink_core::client::call("POST", "/api/blocklists/test", Some(&json!({"domain": domain}))) {
+        Ok(v) => {
+            let blocked = v["blocked"].as_bool().unwrap_or(false);
+            let reason = v["reason"].as_str().unwrap_or("null").to_string();
+            app.test_result = Some((blocked, reason));
+        }
+        Err(e) => app.toast = Some(Toast { text: e, ok: false, at: Instant::now() }),
+    }
+}
+
+/// Request administrator permission through pkexec; on decline or failure start
+/// an unprivileged daemon so the app remains usable in standard mode.
+fn elevate_and_start(_auto: bool) -> (bool, String) {
+    let exe = std::env::current_exe().ok();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(path) = std::env::var("RETHINK_RETHINKD") {
+        if !path.trim().is_empty() {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+    if let Some(dir) = exe.as_ref().and_then(|e| e.parent()) {
+        candidates.push(dir.join("rethinkd"));
+        candidates.push(dir.join("../libexec/rethinkd"));
+    }
+    candidates.push(PathBuf::from("/usr/bin/rethinkd"));
+    candidates.push(PathBuf::from("/usr/local/bin/rethinkd"));
+    let Some(bin) = candidates.into_iter().find(|p| p.is_file()) else {
+        return (
+            false,
+            "Could not find the rethinkd binary — install the package or add it to PATH".into(),
+        );
+    };
+
+    // 1) Privileged install: pkexec asks the desktop polkit agent for approval.
+    let privileged = std::process::Command::new("pkexec")
+        .arg(&bin)
+        .arg("--install-system")
+        .arg("--enable")
+        .stdin(std::process::Stdio::null())
+        .output();
+    match privileged {
+        Ok(out) if out.status.success() => {
+            return (
+                true,
+                "Administrator permission granted — system service installed and started".into(),
+            );
+        }
+        Ok(out) => {
+            // Dismissed or denied: fall through to user-mode startup.
+            let _ = out;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // pkexec not installed: fall through to standard mode.
+        }
+        Err(_) => {}
+    }
+
+    // 2) Standard mode: configure per-user login autostart and start the
+    // daemon as the current user (no firewall, no port 53).
+    let cfg = if let Ok(path) = std::env::var("RETHINK_CONFIG") {
+        if !path.trim().is_empty() {
+            PathBuf::from(path)
+        } else {
+            default_user_config()
+        }
+    } else {
+        default_user_config()
+    };
+    if let Some(parent) = cfg.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    use std::process::{Command, Stdio};
+    let helper = Command::new(&bin)
+        .arg("--install-user-autostart")
+        .arg("--enable")
+        .arg("--config")
+        .arg(&cfg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if matches!(helper, Ok(st) if st.success()) {
+        return (
+            false,
+            "Administrator permission not granted — running in standard mode with autostart at login (firewall and port 53 need admin rights)".into(),
+        );
+    }
+    match Command::new(&bin)
+        .arg("--config")
+        .arg(&cfg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(_) => (
+            false,
+            "Administrator permission not granted — running in standard mode (firewall and port 53 need admin rights)".into(),
+        ),
+        Err(err) => (
+            false,
+            format!("Administrator permission not granted and standard daemon could not start: {err}"),
+        ),
+    }
+}
+
+fn default_user_config() -> PathBuf {
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".config").join("rethinkd").join("config.json")
+}
+
+fn find_rethinkd() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(path) = std::env::var("RETHINK_RETHINKD") {
+        if !path.trim().is_empty() {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+        candidates.push(dir.join("rethinkd"));
+    }
+    candidates.push(PathBuf::from("/usr/bin/rethinkd"));
+    candidates.push(PathBuf::from("/usr/local/bin/rethinkd"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn spawn_standard_daemon() -> Result<(), String> {
+    let bin = find_rethinkd().ok_or_else(|| "rethinkd binary not found".to_string())?;
+    let cfg = if let Ok(path) = std::env::var("RETHINK_CONFIG") {
+        if !path.trim().is_empty() { PathBuf::from(path) } else { default_user_config() }
+    } else {
+        default_user_config()
+    };
+    if let Some(parent) = cfg.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    use std::process::{Command, Stdio};
+    Command::new(&bin)
+        .arg("--config")
+        .arg(&cfg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+impl eframe::App for RethinkApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_messages(ctx);
+        self.maybe_auto_start(ctx);
+        let p = pal();
+
+        // Keyboard shortcuts: Ctrl+R / F5 refresh, Ctrl+1..9 switch page.
+        let switch = ctx.input(|i| {
+            let mut out: Option<Page> = None;
+            let keys = [
+                egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5,
+                egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9,
+            ];
+            if i.modifiers.ctrl {
+                for (idx, key) in keys.iter().enumerate() {
+                    if i.key_pressed(*key) && idx < Page::ALL.len() {
+                        out = Some(Page::ALL[idx]);
+                    }
+                }
+            }
+            let wants_refresh = i.key_pressed(egui::Key::F5)
+                || (i.modifiers.ctrl && i.key_pressed(egui::Key::R))
+                || (!i.modifiers.ctrl && handle_shortcut(false, "r") && i.key_pressed(egui::Key::R));
+            (out, wants_refresh)
+        });
+        if let Some(page) = switch.0 {
+            self.page = page;
+        }
+        if switch.1 {
+            self.refresh();
+        }
+
+        let screen = ctx.screen_rect();
+        // Keep the bottom status card and every nav row visible; on short tiles
+        // switch to the compact top tab bar instead of squeezing the sidebar.
+        let wide = screen.width() >= 900.0 && screen.height() >= 640.0;
+
+        // ---- navigation -----------------------------------------------------
+        if wide {
+            egui::SidePanel::left("nav")
+                .exact_width(226.0)
+                .resizable(false)
+                .frame(
+                    Frame::new()
+                        .fill(p.sidebar)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .inner_margin(Margin::symmetric(13, 16)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), Sense::hover());
+                        ui.painter().rect_filled(logo_rect, CornerRadius::same(10), alpha(p.accent, 26));
+                        ui.painter().rect_stroke(
+                            logo_rect,
+                            CornerRadius::same(10),
+                            Stroke::new(1.0, alpha(p.accent, 110)),
+                            StrokeKind::Inside,
+                        );
+                        icons::draw_icon(&ui.painter_at(logo_rect), logo_rect.shrink(7.0), Icon::Logo, p.accent);
+                        ui.vertical(|ui| {
+                            ui.add_space(1.0);
+                            ui.label(RichText::new("Rethink Root").size(16.0).strong().color(p.text));
+                            ui.label(
+                                RichText::new(format!("v{} · native Rust", self.snapshot.version()))
+                                    .size(10.5)
+                                    .color(p.mute),
+                            );
+                        });
+                    });
+                    ui.add_space(14.0);
+                    // Keep navigation scrollable and the status card pinned at
+                    // the bottom so short sidebar tiles never overlap.
+                    let bottom_h = if self.snapshot.connected { 112.0 } else { 58.0 };
+                    let nav_h = (ui.available_height() - bottom_h - 8.0).max(60.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), nav_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_min_height(nav_h);
+                            ui.set_max_height(nav_h);
+                            ScrollArea::vertical()
+                                .id_salt("sidebar_nav")
+                                .max_height(nav_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let mut last_group = "";
+                                    for page in Page::ALL {
+                                        if page.group() != last_group {
+                                            if !last_group.is_empty() {
+                                                ui.add_space(8.0);
+                                            }
+                                            ui.label(
+                                                RichText::new(page.group())
+                                                    .size(9.5)
+                                                    .strong()
+                                                    .color(p.mute),
+                                            );
+                                            ui.add_space(2.0);
+                                            last_group = page.group();
+                                        }
+                                        let selected = self.page == page;
+                                        if nav_row(ui, selected, page.icon(), page.title()).clicked() {
+                                            self.page = page;
+                                        }
+                                        ui.add_space(2.0);
+                                    }
+                                });
+                        },
+                    );
+                    ui.add_space(8.0);
+                    if self.snapshot.connected {
+                        let protected = self.snapshot.protected();
+                        Frame::new()
+                            .fill(if protected { alpha(p.good, 18) } else { alpha(p.bad, 18) })
+                            .stroke(Stroke::new(1.0, alpha(if protected { p.good } else { p.bad }, 100)))
+                            .corner_radius(10)
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), Sense::hover());
+                                    ui.painter().circle_filled(
+                                        r.center(),
+                                        4.0,
+                                        if protected { p.good } else { p.bad },
+                                    );
+                                    ui.label(
+                                        RichText::new(if protected { "Protected" } else { "Unprotected" })
+                                            .size(12.0)
+                                            .strong()
+                                            .color(if protected { p.good } else { p.bad }),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(self.snapshot.mode())
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(p.dim),
+                                        );
+                                    });
+                                });
+                                ui.add_space(2.0);
+                                let admin = self.snapshot.privileged();
+                                ui.label(
+                                    RichText::new(if admin {
+                                        "Administrator mode".to_string()
+                                    } else {
+                                        "Standard mode (limited)".to_string()
+                                    })
+                                    .size(10.5)
+                                    .color(if admin { p.accent } else { p.warn }),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "auto-refresh {}s ago",
+                                        self.last_snapshot.elapsed().as_secs()
+                                    ))
+                                    .size(10.5)
+                                    .color(p.mute),
+                                );
+                            });
+                    } else {
+                        Frame::new()
+                            .fill(alpha(p.bad, 18))
+                            .stroke(Stroke::new(1.0, alpha(p.bad, 100)))
+                            .corner_radius(10)
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new("Daemon offline").size(12.0).strong().color(p.bad));
+                                ui.label(RichText::new("Start rethinkd to connect").size(10.5).color(p.dim));
+                            });
+                    }
+                });
+        } else {
+            egui::TopBottomPanel::top("compact_nav")
+                .frame(
+                    Frame::new()
+                        .fill(p.sidebar)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .inner_margin(Margin::symmetric(8, 6)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
+                        ui.painter().rect_filled(logo_rect, CornerRadius::same(8), alpha(p.accent, 26));
+                        icons::draw_icon(&ui.painter_at(logo_rect), logo_rect.shrink(6.0), Icon::Logo, p.accent);
+                        ui.add_space(2.0);
+                        // Scrollable icon tabs guarantee no clipping at any tile width.
+                        let avail = (ui.available_width() - 74.0).max(60.0);
+                        ScrollArea::horizontal()
+                            .id_salt("compact_tabs")
+                            .max_width(avail)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    for page in Page::ALL {
+                                        if compact_nav_button(ui, page, self.page == page).clicked() {
+                                            self.page = page;
+                                        }
+                                    }
+                                });
+                            });
+                        if self.snapshot.connected {
+                            let protected = self.snapshot.protected();
+                            let (r, resp) = ui.allocate_exact_size(egui::vec2(14.0, 22.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                r.center(),
+                                4.5,
+                                if protected { p.good } else { p.bad },
+                            );
+                            resp.on_hover_text(format!(
+                                "{} · {} · {}",
+                                if protected { "Protected" } else { "Unprotected" },
+                                self.snapshot.mode(),
+                                if self.snapshot.privileged() { "Administrator mode" } else { "Standard mode (limited)" }
+                            ));
+                        } else {
+                            let (r, resp) = ui.allocate_exact_size(egui::vec2(14.0, 22.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 4.5, p.bad);
+                            resp.on_hover_text("Daemon offline");
+                        }
+                        if icon_button(ui, Icon::Refresh, "", 0).on_hover_text("Refresh now (Ctrl+R / F5)").clicked() {
+                            self.refresh();
+                        }
+                    });
+                });
+        }
+
+        // ---- top bar + page -------------------------------------------------
+        let margin_x = if screen.width() >= 900.0 { 24 } else if screen.width() >= 600.0 { 16 } else { 12 };
+        let margin_y = if screen.height() >= 620.0 { 16 } else { 10 };
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(margin_x, margin_y)))
+            .show(ctx, |ui| {
+                let protected = self.snapshot.protected();
+                let label = if protected { "Protection ON" } else { "Protection OFF" };
+                let protect_btn = || {
+                    if protected {
+                        egui::Button::new(RichText::new(label).strong().color(p.accent_fg))
+                            .fill(p.accent)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(9)
+                    } else {
+                        egui::Button::new(RichText::new(label).strong().color(p.bad))
+                            .fill(alpha(p.bad, 26))
+                            .stroke(Stroke::new(1.0, alpha(p.bad, 150)))
+                            .corner_radius(9)
+                    }
+                };
+                let header_inline = ui.available_width() >= 820.0;
+                if header_inline {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(self.page.title()).size(23.0).strong().color(p.text));
+                            ui.label(RichText::new(self.page.subtitle()).size(12.0).color(p.dim));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(protect_btn()).clicked() {
+                                self.send("POST", "/api/protected", Some(json!({"on": !protected})));
+                            }
+                            ui.add_space(4.0);
+                            if let Some(mode) = segmented(ui, &[("both", "Both"), ("dns", "DNS"), ("firewall", "Firewall")], self.snapshot.mode()) {
+                                self.send("POST", "/api/mode", Some(json!({"mode": mode})));
+                            }
+                            ui.add_space(4.0);
+                            if icon_button(ui, Icon::Refresh, "Refresh", 0)
+                                .on_hover_text("Refresh now (Ctrl+R / F5)")
+                                .clicked()
+                            {
+                                self.refresh();
+                            }
+                        });
+                    });
+                } else {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(self.page.title()).size(20.0).strong().color(p.text));
+                        ui.add_space(1.0);
+                        ui.label(RichText::new(self.page.subtitle()).size(11.5).color(p.dim));
+                        ui.add_space(7.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add(protect_btn()).clicked() {
+                                self.send("POST", "/api/protected", Some(json!({"on": !protected})));
+                            }
+                            if let Some(mode) = segmented(ui, &[("both", "Both"), ("dns", "DNS"), ("firewall", "Firewall")], self.snapshot.mode()) {
+                                self.send("POST", "/api/mode", Some(json!({"mode": mode})));
+                            }
+                            if icon_button(ui, Icon::Refresh, "", 0)
+                                .on_hover_text("Refresh now (Ctrl+R / F5)")
+                                .clicked()
+                            {
+                                self.refresh();
+                            }
+                        });
+                    });
+                }
+                ui.add_space(10.0);
+                if !self.snapshot.connected {
+                    let mut action = None;
+                    quote_box(ui, if self.elevating { p.accent } else { p.warn }, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if self.elevating {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Waiting for administrator permission — approve the system prompt to enable firewall and port 53.")
+                                        .color(p.accent)
+                                        .size(12.5),
+                                );
+                            } else if self.auto_started {
+                                ui.label(
+                                    RichText::new("Daemon is not reachable yet. It may still be starting, or you can start it in standard mode.")
+                                        .color(p.warn)
+                                        .size(12.5),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(match &self.snapshot.error {
+                                        Some(err) => format!("Daemon is not running ({err})."),
+                                        None => "Daemon is not running.".to_string(),
+                                    })
+                                    .color(p.warn)
+                                    .size(12.5),
+                                );
+                            }
+                            if !self.elevating {
+                                if ui.add(secondary_button("Start / grant admin")).clicked() {
+                                    action = Some(());
+                                }
+                                if ui
+                                    .add(secondary_button("Standard mode"))
+                                    .on_hover_text("Start the daemon as your normal user (no firewall, no port 53)")
+                                    .clicked()
+                                {
+                                    self.start_standard_daemon();
+                                }
+                            }
+                        });
+                    });
+                    if action.is_some() {
+                        self.auto_started = true;
+                        self.request_admin_mode(ctx, false);
+                    }
+                    ui.add_space(8.0);
+                }
+                if let Some(t) = &self.toast {
+                    let color = if t.ok { p.good } else { p.bad };
+                    let text = t.text.clone();
+                    quote_box(ui, color, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 3.5, color);
+                            ui.label(RichText::new(&text).size(12.5).color(p.text));
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(2.0);
+                        match self.page {
+                            Page::Home => self.page_home(ui),
+                            Page::Firewall => self.page_firewall(ui),
+                            Page::Dns => self.page_dns(ui),
+                            Page::Bypass => self.page_bypass(ui),
+                            Page::Proxy => self.page_proxy(ui),
+                            Page::Logs => self.page_logs(ui),
+                            Page::Stats => self.page_stats(ui),
+                            Page::Configure => self.page_configure(ui),
+                            Page::About => self.page_about(ui),
+                        }
+                        ui.add_space(12.0);
+                    });
+            });
+
+        // Keep the "refresh Ns ago" indicator live without busy-looping.
+        ctx.request_repaint_after(Duration::from_millis(1000));
+    }
+}
+
+impl RethinkApp {
+    // ---- Home ---------------------------------------------------------------
+    fn page_home(&mut self, ui: &mut Ui) {
+        let p = pal();
+        let protected = self.snapshot.protected();
+        let color = if protected { p.good } else { p.bad };
+        let dns = self.snapshot.status["dns"].clone();
+        let fw = self.snapshot.status["firewall"].clone();
+        let px = self.snapshot.status["proxy"].clone();
+        let bp = self.snapshot.bypass.clone();
+        let stats = self.snapshot.stats.clone();
+        let queries = dns["queries"].as_u64().unwrap_or(0);
+        let blocked = dns["blocked"].as_u64().unwrap_or(0);
+        let rate = dns["block_rate"].as_f64().unwrap_or(0.0);
+        let series: Vec<f32> = stats["series"]
+            .as_array()
+            .map(|a| a.iter().map(|b| b["total"].as_u64().unwrap_or(0) as f32).collect())
+            .unwrap_or_default();
+        let blocked_series: Vec<f32> = stats["series"]
+            .as_array()
+            .map(|a| a.iter().map(|b| b["blocked"].as_u64().unwrap_or(0) as f32).collect())
+            .unwrap_or_default();
+
+        // Hero card — keeps text and controls in separate rows on narrow tiles
+        // so the block-rate gauge and pause button never overlap the copy.
+        Frame::new()
+            .fill(alpha(color, 20))
+            .stroke(Stroke::new(1.0, alpha(color, 120)))
+            .corner_radius(16)
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let avail = ui.available_width();
+                let glyph = |ui: &mut Ui, size: f32| {
+                    let (glyph_rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+                    ui.painter().rect_filled(glyph_rect, CornerRadius::same(if size >= 54.0 { 16 } else { 13 }), alpha(color, 34));
+                    icons::draw_icon(
+                        &ui.painter_at(glyph_rect),
+                        glyph_rect.shrink(size * 0.22),
+                        if protected { Icon::ShieldCheck } else { Icon::ShieldAlert },
+                        color,
+                    );
+                };
+                let title = if protected {
+                    "Your traffic is filtered and protected"
+                } else {
+                    "Protection is paused — filtering is not applied"
+                };
+                let meta = format!(
+                    "mode {} · {} DNS queries · {} blocked · upstream {}",
+                    self.snapshot.mode(),
+                    queries,
+                    blocked,
+                    dns["upstream"].as_str().unwrap_or("?")
+                );
+                let controls_w = 250.0;
+                if avail >= controls_w + 320.0 {
+                    ui.horizontal(|ui| {
+                        let total = ui.available_width();
+                        let left_w = (total - controls_w - 8.0).max(200.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(left_w, 0.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(left_w);
+                                glyph(ui, 58.0);
+                                ui.add_space(6.0);
+                                let text_w = (left_w - 68.0).clamp(120.0, 520.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(text_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_max_width(text_w);
+                                        pill_dot(ui, if protected { "PROTECTION ACTIVE" } else { "PROTECTION PAUSED" }, color);
+                                        ui.add_space(4.0);
+                                        ui.add(egui::Label::new(RichText::new(title).size(19.0).strong().color(p.text)).wrap());
+                                        ui.add(egui::Label::new(RichText::new(meta).size(12.5).color(p.dim)).wrap());
+                                    },
+                                );
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let label = if protected { "Pause protection" } else { "Enable protection" };
+                            let btn = if protected {
+                                egui::Button::new(RichText::new(label).color(p.text).strong())
+                                    .fill(p.card)
+                                    .stroke(Stroke::new(1.0, p.border_strong))
+                                    .corner_radius(9)
+                            } else {
+                                primary_button(label)
+                            };
+                            if ui.add(btn).clicked() {
+                                self.send("POST", "/api/protected", Some(json!({"on": !protected})));
+                            }
+                            ui.add_space(8.0);
+                            ring_gauge(
+                                ui,
+                                (rate as f32) / 100.0,
+                                if protected { p.accent } else { p.mute },
+                                84.0,
+                                &format!("{rate:.0}%"),
+                                "blocked",
+                            );
+                        });
+                    });
+                } else {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            glyph(ui, 48.0);
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                pill_dot(ui, if protected { "PROTECTION ACTIVE" } else { "PROTECTION PAUSED" }, color);
+                                ui.add_space(3.0);
+                                ui.add(egui::Label::new(RichText::new(title).size(17.0).strong().color(p.text)).wrap());
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(RichText::new(meta).size(12.0).color(p.dim)).wrap());
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let label = if protected { "Pause protection" } else { "Enable protection" };
+                            let btn = if protected {
+                                egui::Button::new(RichText::new(label).color(p.text).strong())
+                                    .fill(p.card)
+                                    .stroke(Stroke::new(1.0, p.border_strong))
+                                    .corner_radius(9)
+                            } else {
+                                primary_button(label)
+                            };
+                            if ui.add(btn).clicked() {
+                                self.send("POST", "/api/protected", Some(json!({"on": !protected})));
+                            }
+                            ui.add_space(8.0);
+                            ring_gauge(
+                                ui,
+                                (rate as f32) / 100.0,
+                                if protected { p.accent } else { p.mute },
+                                72.0,
+                                &format!("{rate:.0}%"),
+                                "blocked",
+                            );
+                        });
+                    });
+                }
+            });
+        ui.add_space(14.0);
+
+        // Metric cards with sparklines
+        let fw_dropped = fw["dropped_packets"].as_u64().unwrap_or(0).to_string();
+        let proxy_live = if px["enabled"].as_bool().unwrap_or(false) {
+            format!("{} active · {} relayed", px["active"].as_u64().unwrap_or(0), px["relayed"].as_u64().unwrap_or(0))
+        } else {
+            "transparent proxy off".into()
+        };
+        let blocked_pct = if queries > 0 { (blocked as f64 * 100.0 / queries as f64) as u64 } else { 0 };
+        let metrics: Vec<(String, String, String, Color32, Option<Vec<f32>>)> = vec![
+            (
+                "DNS queries".into(),
+                queries.to_string(),
+                format!("{} listeners · {} upstream", dns["listening"].as_array().map(|a| a.len()).unwrap_or(0), dns["upstream"].as_str().unwrap_or("?")),
+                p.accent,
+                Some(series.clone()),
+            ),
+            (
+                "Blocked".into(),
+                blocked.to_string(),
+                format!("{blocked_pct}% of all lookups"),
+                p.bad,
+                Some(blocked_series.clone()),
+            ),
+            (
+                "Block rate".into(),
+                format!("{rate:.1}%"),
+                format!("reply mode: {}", dns["block_mode"].as_str().unwrap_or("?")),
+                p.warn,
+                None,
+            ),
+            (
+                "Dropped packets".into(),
+                fw_dropped,
+                format!("firewall {}", if fw["enabled"].as_bool().unwrap_or(false) { "enabled" } else { "disabled" }),
+                p.good,
+                None,
+            ),
+        ];
+        metric_grid(ui, metrics.len(), |ui, i| {
+            let (label, value, sub, color, spark) = &metrics[i];
+            metric_card(ui, label, value, sub, *color, spark.as_deref());
+        });
+        ui.add_space(12.0);
+
+        // Service status grid
+        let listen = dns["listening"].as_array().map(|a| a.len()).unwrap_or(0);
+        let upstream = dns["upstream"].as_str().unwrap_or("?");
+        let upstream_url = dns["upstream_url"].as_str().unwrap_or("");
+        let proxy_on = px["enabled"].as_bool().unwrap_or(false);
+        let bypass_on = bp["active"].as_bool().unwrap_or(false);
+        two_pane(ui, |ui, pane| match pane {
+            0 => section(ui, "DNS filtering", |ui| {
+                info_grid(ui, |ui| {
+                    kv(ui, "Upstream", &if upstream_url.is_empty() { upstream.to_string() } else { format!("{upstream} · {upstream_url}") });
+                    kv(ui, "Block mode", dns["block_mode"].as_str().unwrap_or("?"));
+                    kv(ui, "Hijack port 53", if dns["hijack"].as_bool().unwrap_or(false) { "on" } else { "off" });
+                    kv(ui, "Listeners", &format!("{listen} active"));
+                });
+                ui.add_space(8.0);
+                if ui.add(secondary_button("Configure DNS")).clicked() {
+                    self.page = Page::Dns;
+                }
+            }),
+            _ => section(ui, "Firewall & apps", |ui| {
+                info_grid(ui, |ui| {
+                    kv(
+                        ui,
+                        "Per-app filter",
+                        &format!(
+                            "{} · policy {}",
+                            if fw["enabled"].as_bool().unwrap_or(false) { "enabled" } else { "disabled" },
+                            fw["policy"].as_str().unwrap_or("?")
+                        ),
+                    );
+                    kv(ui, "App rules", &format!("{} blocked · {} allowed", fw["apps_blocked"].as_u64().unwrap_or(0), fw["apps_allowed"].as_u64().unwrap_or(0)));
+                    kv(ui, "Dropped packets", &fw["dropped_packets"].as_u64().unwrap_or(0).to_string());
+                    if let Some(err) = fw["error"].as_str() {
+                        kv(ui, "Firewall note", err);
+                    } else {
+                        kv(ui, "Dry-run", if fw["dry_run"].as_bool().unwrap_or(false) { "yes — rules logged only" } else { "no" });
+                    }
+                });
+                ui.add_space(8.0);
+                if ui.add(secondary_button("Manage firewall")).clicked() {
+                    self.page = Page::Firewall;
+                }
+            }),
+        });
+        two_pane(ui, |ui, pane| match pane {
+            0 => section(ui, "Transparent proxy", |ui| {
+                info_grid(ui, |ui| {
+                    kv(ui, "State", if proxy_on { "enabled" } else { "disabled" });
+                    kv(ui, "Endpoint", px["endpoint"].as_str().unwrap_or("—"));
+                    kv(ui, "Traffic", &proxy_live);
+                    kv(ui, "Profiles", &format!("{} imported", px["profile_count"].as_u64().unwrap_or(0)));
+                });
+                ui.add_space(8.0);
+                if ui.add(secondary_button("Open proxy & tunnels")).clicked() {
+                    self.page = Page::Proxy;
+                }
+            }),
+            _ => section(ui, "Fortinet / filtered-network bypass", |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(if bypass_on {
+                            "Bypass profile is armed — encrypted DNS + port-53 hijack active."
+                        } else {
+                            "Bypass is off. Probe DoH/DoT resolvers to route around port-53 filtering."
+                        })
+                        .color(p.dim)
+                        .size(12.5),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                info_grid(ui, |ui| {
+                    let cfg = &bp["config"];
+                    kv(ui, "Prefer", cfg["prefer"].as_str().unwrap_or("doh"));
+                    kv(ui, "Provider", cfg["provider"].as_str().unwrap_or("auto"));
+                    kv(ui, "Last selected", cfg["last_selected"].as_str().unwrap_or("—"));
+                });
+                ui.add_space(8.0);
+                if ui.add(secondary_button("Open bypass controls")).clicked() {
+                    self.page = Page::Bypass;
+                }
+            }),
+        });
+
+        // Recent activity preview
+        let events = self.snapshot.activity.clone();
+        section_sub(ui, "Recent activity", Some("Latest firewall, DNS and system events"), |ui| {
+            if events.is_empty() {
+                ui.label(RichText::new("No activity recorded yet.").color(p.dim).size(12.5));
+            }
+            for ev in events.iter().take(8) {
+                let action = ev["action"].as_str().unwrap_or("?");
+                let color = match action {
+                    "blocked" => p.bad,
+                    "allowed" => p.good,
+                    _ => p.accent,
+                };
+                Frame::new()
+                    .fill(p.card2)
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(fmt_time(ev["t"].as_i64().unwrap_or(0))).monospace().size(11.5).color(p.mute));
+                            pill(ui, action, color);
+                            ui.label(RichText::new(ev["kind"].as_str().unwrap_or("?")).monospace().size(11.5).color(p.dim));
+                            ui.add(egui::Label::new(RichText::new(ev["name"].as_str().unwrap_or("?")).size(12.5).color(p.text)).wrap());
+                            if let Some(reason) = ev["reason"].as_str() {
+                                ui.add(egui::Label::new(RichText::new(reason).size(11.5).color(p.dim)).wrap());
+                            }
+                            if ui.add(egui::Button::new(RichText::new("All logs").size(11.5).color(p.accent)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
+                                self.page = Page::Logs;
+                            }
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+        });
+    }
+
+    // ---- Firewall -----------------------------------------------------------
+    fn page_firewall(&mut self, ui: &mut Ui) {
+        let p = pal();
+        let policy = self.snapshot.apps["policy"].as_str().unwrap_or("allow").to_string();
+        let fw = self.snapshot.status["firewall"].clone();
+        let apps_all = self.snapshot.apps["apps"].as_array().cloned().unwrap_or_default();
+        let explicit_blocked = apps_all.iter().filter(|a| a["explicit"].as_bool().unwrap_or(false) && a["action"].as_str() == Some("block")).count();
+        let explicit_allowed = apps_all.iter().filter(|a| a["explicit"].as_bool().unwrap_or(false) && a["action"].as_str() == Some("allow")).count();
+        metric_grid(ui, 4, |ui, i| match i {
+            0 => metric_card(ui, "Discovered apps", &apps_all.len().to_string(), "visible in /proc", p.accent, None),
+            1 => metric_card(ui, "Blocked rules", &explicit_blocked.to_string(), "explicit deny", p.bad, None),
+            2 => metric_card(ui, "Allowed rules", &explicit_allowed.to_string(), "explicit allow", p.good, None),
+            _ => metric_card(ui, "Dropped packets", &fw["dropped_packets"].as_u64().unwrap_or(0).to_string(), &format!("policy: {policy}"), p.warn, None),
+        });
+        ui.add_space(12.0);
+
+        section(ui, "Default app policy", |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Allow = everything is allowed except apps you mark block. Block = everything is blocked except apps you allow.")
+                        .color(p.dim)
+                        .size(12.5),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            let options = [
+                ("allow", "Allow by default", "Block only the apps you explicitly deny", p.good),
+                ("block", "Block by default", "Allow only the apps you explicitly trust", p.bad),
+            ];
+            card_grid(ui, options.len(), 250.0, 2, |ui, i| {
+                let (value, title, desc, color) = options[i];
+                let active = policy == value;
+                let resp = Frame::new()
+                    .fill(if active { alpha(color, 22) } else { p.card2 })
+                    .stroke(Stroke::new(1.0, if active { color } else { p.border }))
+                    .corner_radius(11)
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        let inner = ui.available_width();
+                        ui.set_min_width(inner);
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                            ui.painter().circle_stroke(r.center(), 6.0, Stroke::new(1.5, if active { color } else { p.mute }));
+                            if active {
+                                ui.painter().circle_filled(r.center(), 3.2, color);
+                            }
+                            let text_w = (inner - 26.0).max(60.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(text_w, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_max_width(text_w);
+                                    ui.add(egui::Label::new(RichText::new(title).strong().size(13.0).color(if active { color } else { p.text })).wrap());
+                                    ui.add(egui::Label::new(RichText::new(desc).size(11.5).color(p.dim)).wrap());
+                                },
+                            );
+                        });
+                    })
+                    .response
+                    .interact(Sense::click());
+                if resp.clicked() && !active {
+                    self.send("POST", "/api/policy", Some(json!({"policy": value})));
+                }
+            });
+            ui.add_space(8.0);
+            if ui.add(secondary_button("Rescan processes")).clicked() {
+                self.send("POST", "/api/apps/refresh", Some(json!({})));
+            }
+            if fw["dry_run"].as_bool().unwrap_or(false) {
+                ui.add_space(8.0);
+                quote_box(ui, p.warn, |ui| {
+                    ui.label(RichText::new("Dry-run: iptables rules are generated and logged but not applied.").color(p.warn).size(12.0));
+                });
+            }
+            if let Some(err) = fw["error"].as_str() {
+                ui.add_space(8.0);
+                quote_box(ui, p.warn, |ui| {
+                    ui.label(RichText::new(format!("Firewall note: {err}")).color(p.warn).size(12.0));
+                });
+            }
+        });
+
+        // Applications list
+        section(ui, &format!("Applications ({})", apps_all.len()), |ui| {
+            let filter = self.app_filter.trim().to_ascii_lowercase();
+            let shown = apps_all
+                .iter()
+                .filter(|app| {
+                    filter.is_empty()
+                        || app["name"].as_str().unwrap_or("").to_ascii_lowercase().contains(&filter)
+                        || app["uid"].as_u64().unwrap_or(0).to_string().contains(&filter)
+                        || app["exe"].as_str().unwrap_or("").to_ascii_lowercase().contains(&filter)
+                })
+                .count();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Search").color(p.dim).size(12.5));
+                let _ = input(ui, &mut self.app_filter, "name, uid or executable path", 260.0);
+                ui.label(RichText::new(format!("{shown} shown")).size(11.5).color(p.mute));
+            });
+            ui.add_space(6.0);
+            let needle = self.app_filter.trim().to_ascii_lowercase();
+            ScrollArea::vertical().max_height(480.0).auto_shrink([false, true]).show(ui, |ui| {
+                let mut shown = 0;
+                for app in &apps_all {
+                    let uid = app["uid"].as_u64().unwrap_or(0);
+                    let name = app["name"].as_str().unwrap_or("?").to_string();
+                    let action = app["action"].as_str().unwrap_or("allow").to_string();
+                    let explicit = app["explicit"].as_bool().unwrap_or(false);
+                    let exe = app["exe"].as_str().unwrap_or("").to_string();
+                    if !needle.is_empty()
+                        && !name.to_ascii_lowercase().contains(&needle)
+                        && !uid.to_string().contains(&needle)
+                        && !exe.to_ascii_lowercase().contains(&needle)
+                    {
+                        continue;
+                    }
+                    shown += 1;
+                    let eff_color = if action == "block" { p.bad } else { p.good };
+                    Frame::new()
+                        .fill(if explicit { alpha(eff_color, 12) } else { p.card2 })
+                        .stroke(Stroke::new(1.0, if explicit { alpha(eff_color, 80) } else { p.border }))
+                        .corner_radius(10)
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let width = ui.available_width();
+                            let header = |ui: &mut Ui| {
+                                ui.horizontal(|ui| {
+                                    let (avatar, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), Sense::hover());
+                                    ui.painter().rect_filled(avatar, CornerRadius::same(9), alpha(eff_color, 22));
+                                    let initial = name.chars().next().unwrap_or('?').to_ascii_uppercase();
+                                    ui.painter().text(
+                                        avatar.center(),
+                                        Align2::CENTER_CENTER,
+                                        initial.to_string(),
+                                        FontId::proportional(15.0),
+                                        eff_color,
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(egui::Label::new(RichText::new(&name).strong().color(p.text).size(13.0)).wrap());
+                                            pill(
+                                                ui,
+                                                if action == "block" { "blocked" } else { "allowed" },
+                                                eff_color,
+                                            );
+                                            if explicit {
+                                                pill(ui, "custom rule", p.accent);
+                                            }
+                                        });
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "uid {} · {} processes · {} conns · {}",
+                                                    uid,
+                                                    app["processes"].as_u64().unwrap_or(0),
+                                                    app["conns"].as_u64().unwrap_or(0),
+                                                    exe
+                                                ))
+                                                .size(11.0)
+                                                .color(p.dim),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                });
+                            };
+                            let actions = |ui: &mut Ui| {
+                                if explicit && ui.add(danger_button("Reset")).clicked() {
+                                    self.send("DELETE", format!("/api/apps/{uid}"), None);
+                                }
+                                let allow_btn = egui::Button::new(RichText::new("Allow").size(12.0).color(if action == "allow" && explicit { p.good } else { p.dim }))
+                                    .fill(if action == "allow" && explicit { alpha(p.good, 24) } else { p.card });
+                                if ui.add(allow_btn).clicked() {
+                                    self.send("POST", "/api/apps", Some(json!({"uid": uid, "action": "allow"})));
+                                }
+                                let block_btn = egui::Button::new(RichText::new("Block").size(12.0).color(if action == "block" && explicit { p.bad } else { p.dim }))
+                                    .fill(if action == "block" && explicit { alpha(p.bad, 24) } else { p.card });
+                                if ui.add(block_btn).clicked() {
+                                    self.send("POST", "/api/apps", Some(json!({"uid": uid, "action": "block"})));
+                                }
+                            };
+                            if width >= 620.0 {
+                                ui.horizontal(|ui| {
+                                    header(ui);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| actions(ui));
+                                });
+                            } else {
+                                header(ui);
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| actions(ui));
+                                });
+                            }
+                        });
+                    ui.add_space(5.0);
+                }
+                if shown == 0 {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("No matching applications.").color(p.dim));
+                }
+            });
+        });
+    }
+
+    // ---- DNS ----------------------------------------------------------------
+    fn page_dns(&mut self, ui: &mut Ui) {
+        let p = pal();
+        let dns = self.snapshot.dns.clone();
+        let status_dns = self.snapshot.status["dns"].clone();
+        let blocklists = self.snapshot.blocklists.clone();
+        let stats = self.snapshot.stats.clone();
+        let rate = status_dns["block_rate"].as_f64().unwrap_or(0.0);
+        let totals = &blocklists["totals"];
+        metric_grid(ui, 4, |ui, i| match i {
+            0 => metric_card(ui, "Queries", &status_dns["queries"].as_u64().unwrap_or(0).to_string(), &format!("upstream {}", status_dns["upstream"].as_str().unwrap_or("?")), p.accent, None),
+            1 => metric_card(ui, "Blocked", &status_dns["blocked"].as_u64().unwrap_or(0).to_string(), &format!("{rate:.1}% block rate"), p.bad, None),
+            2 => metric_card(ui, "Blocklist domains", &totals["domains"].as_u64().unwrap_or(0).to_string(), &format!("{} lists enabled", totals["enabled"].as_u64().unwrap_or(0)), p.warn, None),
+            _ => metric_card(ui, "Per-domain rules", &format!("{} / {}", dns["block"].as_array().map(|a| a.len()).unwrap_or(0), dns["allow"].as_array().map(|a| a.len()).unwrap_or(0)), "block / allow", p.accent2, None),
+        });
+        ui.add_space(12.0);
+
+        section_sub(ui, "Upstream resolver", Some("Encrypted DoH/DoT uses bootstrap IPs for well-known providers"), |ui| {
+            // Quick presets
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Quick presets").size(12.0).color(p.dim));
+                for (label, kind, url) in [
+                    ("System", "system", ""),
+                    ("Cloudflare DoH", "doh", "https://cloudflare-dns.com/dns-query"),
+                    ("Google DoH", "doh", "https://dns.google/dns-query"),
+                    ("Quad9 DoH", "doh", "https://dns.quad9.net/dns-query"),
+                    ("AdGuard DoH", "doh", "https://dns.adguard-dns.com/dns-query"),
+                    ("Cloudflare DoT", "dot", "tls://1.1.1.1:853"),
+                    ("Quad9 DoT", "dot", "tls://9.9.9.9:853"),
+                ] {
+                    let active = self.upstream_kind == kind && self.upstream_url == url;
+                    let b = egui::Button::new(RichText::new(label).size(11.5).color(if active { p.accent } else { p.dim }))
+                        .fill(if active { alpha(p.accent, 24) } else { p.card2 })
+                        .stroke(Stroke::new(1.0, if active { alpha(p.accent, 120) } else { p.border }));
+                    if ui.add(b).clicked() {
+                        self.upstream_kind = kind.to_string();
+                        self.upstream_url = url.to_string();
+                        self.dns_dirty = false;
+                        self.send("POST", "/api/dns/upstream", Some(json!({"type": kind, "url": url})));
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            let w = ui.available_width();
+            let mut apply = false;
+            if w >= 560.0 {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Type").color(p.dim));
+                    let before = self.upstream_kind.clone();
+                    egui::ComboBox::from_id_salt("upstream_kind")
+                        .selected_text(self.upstream_kind.clone())
+                        .show_ui(ui, |ui| {
+                            for kind in ["system", "plain", "doh", "dot"] {
+                                if ui.selectable_value(&mut self.upstream_kind, kind.to_string(), kind).changed() {
+                                    self.dns_dirty = true;
+                                }
+                            }
+                        });
+                    let _ = before;
+                    ui.label(RichText::new("URL").color(p.dim));
+                    if input(ui, &mut self.upstream_url, "https://dns.quad9.net/dns-query or tls://1.1.1.1:853", 320.0) {
+                        self.dns_dirty = true;
+                    }
+                    if ui.add(primary_button("Apply")).clicked() {
+                        apply = true;
+                    }
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Type").color(p.dim));
+                    egui::ComboBox::from_id_salt("upstream_kind")
+                        .selected_text(self.upstream_kind.clone())
+                        .show_ui(ui, |ui| {
+                            for kind in ["system", "plain", "doh", "dot"] {
+                                if ui.selectable_value(&mut self.upstream_kind, kind.to_string(), kind).changed() {
+                                    self.dns_dirty = true;
+                                }
+                            }
+                        });
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("URL").color(p.dim));
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    let _ = input(ui, &mut self.upstream_url, "https://dns.quad9.net/dns-query or tls://1.1.1.1:853", w.max(120.0));
+                });
+                ui.add_space(4.0);
+                if ui.add(primary_button("Apply")).clicked() {
+                    apply = true;
+                }
+            }
+            if apply {
+                self.dns_dirty = false;
+                self.send(
+                    "POST",
+                    "/api/dns/upstream",
+                    Some(json!({"type": self.upstream_kind, "url": self.upstream_url})),
+                );
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                pill_dot(ui, "ACTIVE", p.good);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{} -> {}",
+                            status_dns["upstream"].as_str().unwrap_or("?"),
+                            status_dns["upstream_url"].as_str().unwrap_or("(system resolvers)").if_empty("(system resolvers)")
+                        ))
+                        .monospace()
+                        .size(12.0)
+                        .color(p.dim),
+                    )
+                    .wrap(),
+                );
+            });
+        });
+
+        let current_mode = dns["block_mode"].as_str().unwrap_or("sinkhole").to_string();
+        let hijack = dns["hijack"].as_bool().unwrap_or(true);
+        section_sub(ui, "Blocking behaviour", Some("Choose how blocked domains are answered to applications"), |ui| {
+            let w = ui.available_width();
+            if w >= 480.0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Reply for blocked domains").color(p.dim).size(12.5));
+                    if let Some(mode) = segmented(
+                        ui,
+                        &[
+                            ("sinkhole", "Sinkhole"),
+                            ("nxdomain", "NXDOMAIN"),
+                            ("servfail", "SERVFAIL"),
+                            ("refused", "REFUSED"),
+                        ],
+                        &current_mode,
+                    ) {
+                        self.send("POST", "/api/dns/blockmode", Some(json!({"mode": mode})));
+                    }
+                });
+            } else {
+                ui.label(RichText::new("Reply for blocked domains").color(p.dim).size(12.5));
+                ui.add_space(4.0);
+                if let Some(mode) = segmented(
+                    ui,
+                    &[
+                        ("sinkhole", "Sinkhole"),
+                        ("nxdomain", "NXDOMAIN"),
+                        ("servfail", "SERVFAIL"),
+                        ("refused", "REFUSED"),
+                    ],
+                    &current_mode,
+                ) {
+                    self.send("POST", "/api/dns/blockmode", Some(json!({"mode": mode})));
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let mut hijack_val = hijack;
+                if switch(ui, &mut hijack_val).changed() {
+                    self.send("POST", "/api/dns/hijack", Some(json!({"enabled": hijack_val})));
+                }
+                ui.add(egui::Label::new(RichText::new("Hijack system port 53 (iptables REDIRECT)").size(12.5).color(p.text)).wrap());
+            });
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new("sinkhole returns 0.0.0.0 / ::; nxdomain returns NXDOMAIN; servfail / refused hide the block from the app")
+                        .size(11.5)
+                        .color(p.dim),
+                )
+                .wrap(),
+            );
+        });
+
+        section_sub(ui, "Per-domain rules", Some("Overrides take priority over blocklists and the default policy"), |ui| {
+            let w = ui.available_width();
+            if w >= 490.0 {
+                ui.horizontal(|ui| {
+                    let _ = input(ui, &mut self.domain_input, "Enter domain", 240.0);
+                    if let Some(action) = segmented(ui, &[("block", "Block"), ("allow", "Allow")], &self.domain_action) {
+                        self.domain_action = action;
+                    }
+                    if ui.add(primary_button("Add rule")).clicked() {
+                        add_domain_rule(self);
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    let _ = input(ui, &mut self.domain_input, "Enter domain", w.max(120.0));
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if let Some(action) = segmented(ui, &[("block", "Block"), ("allow", "Allow")], &self.domain_action) {
+                        self.domain_action = action;
+                    }
+                    if ui.add(primary_button("Add rule")).clicked() {
+                        add_domain_rule(self);
+                    }
+                });
+            }
+            ui.add_space(8.0);
+            let blocked = dns["block"].as_array().cloned().unwrap_or_default();
+            let allowed = dns["allow"].as_array().cloned().unwrap_or_default();
+            if blocked.is_empty() && allowed.is_empty() {
+                ui.label(RichText::new("No per-domain overrides yet.").color(p.dim).size(12.5));
+            }
+            if !blocked.is_empty() {
+                ui.label(RichText::new(format!("Blocked ({}):", blocked.len())).size(11.5).strong().color(p.bad));
+                ui.horizontal_wrapped(|ui| {
+                    for d in &blocked {
+                        if let Some(s) = d.as_str() {
+                            if remove_chip(ui, s, p.bad).on_hover_text("click to remove").clicked() {
+                                self.send("DELETE", format!("/api/dns/domain/{s}"), None);
+                            }
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            if !allowed.is_empty() {
+                ui.label(RichText::new(format!("Allowed ({}):", allowed.len())).size(11.5).strong().color(p.good));
+                ui.horizontal_wrapped(|ui| {
+                    for d in &allowed {
+                        if let Some(s) = d.as_str() {
+                            if remove_chip(ui, s, p.good).on_hover_text("click to remove").clicked() {
+                                self.send("DELETE", format!("/api/dns/domain/{s}"), None);
+                            }
+                        }
+                    }
+                });
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            let w = ui.available_width();
+            if w >= 640.0 {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Test a domain").color(p.dim).size(12.5));
+                    let _ = input(ui, &mut self.test_domain, "Enter domain to test", 240.0);
+                    if ui.add(secondary_button("Check")).clicked() {
+                        check_domain_test(self);
+                    }
+                    if let Some((blocked, reason)) = self.test_result.clone() {
+                        let label = if blocked { format!("BLOCKED · {reason}") } else { format!("ALLOWED · {reason}") };
+                        pill_dot(ui, &label, if blocked { p.bad } else { p.good });
+                    }
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Test a domain").color(p.dim).size(12.5));
+                    let _ = input(ui, &mut self.test_domain, "Enter domain to test", (w - 115.0).max(120.0));
+                    if ui.add(secondary_button("Check")).clicked() {
+                        check_domain_test(self);
+                    }
+                });
+                if let Some((blocked, reason)) = self.test_result.clone() {
+                    ui.add_space(4.0);
+                    let label = if blocked { format!("BLOCKED · {reason}") } else { format!("ALLOWED · {reason}") };
+                    pill_dot(ui, &label, if blocked { p.bad } else { p.good });
+                }
+            }
+        });
+
+        section(ui, "Blocklists", |ui| {
+            let cats = blocklists["categories"].as_array().cloned().unwrap_or_default();
+            for cat in &cats {
+                let id = cat["id"].as_str().unwrap_or("").to_string();
+                let name = cat["name"].as_str().unwrap_or(&id).to_string();
+                let enabled = cat["enabled"].as_bool().unwrap_or(false);
+                let domains = cat["domains"].as_u64().unwrap_or(0);
+                Frame::new()
+                    .fill(if enabled { alpha(p.accent, 12) } else { p.card2 })
+                    .corner_radius(9)
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let card_w = ui.available_width();
+                        ui.horizontal(|ui| {
+                            let mut val = enabled;
+                            if switch(ui, &mut val).changed() {
+                                self.send("POST", "/api/blocklists", Some(json!({"id": id, "enabled": val})));
+                            }
+                            ui.add(egui::Label::new(RichText::new(&name).color(p.text).strong().size(12.5)).wrap());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(format!("{domains} domains")).size(11.5).color(p.dim));
+                            });
+                        });
+                        if let Some(desc) = cat["description"].as_str() {
+                            ui.add(egui::Label::new(RichText::new(desc).color(p.dim).size(11.0)).wrap());
+                        }
+                        if let Some(err) = cat["last_error"].as_str() {
+                            ui.add(egui::Label::new(RichText::new(format!("! {err}")).size(11.0).color(p.warn)).wrap());
+                        }
+                        if domains > 0 {
+                            ui.add_space(3.0);
+                            let total = totals["domains"].as_u64().unwrap_or(1).max(1) as f32;
+                            let bar_w = (card_w - 2.0).max(20.0);
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(bar_w, 6.0), Sense::hover());
+                            let track = Rect::from_min_size(r.left_top(), egui::vec2(bar_w, 5.0));
+                            ui.painter().rect_filled(track, CornerRadius::same(3), p.card3);
+                            let fill_w = (bar_w * (domains as f32 / total)).clamp(3.0, bar_w);
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(r.left_top(), egui::vec2(fill_w, 5.0)),
+                                CornerRadius::same(3),
+                                if enabled { p.accent } else { p.mute },
+                            );
+                        }
+                    });
+                ui.add_space(5.0);
+            }
+            ui.add_space(4.0);
+            let custom = blocklists["custom"].as_array().cloned().unwrap_or_default();
+            if !custom.is_empty() {
+                ui.label(RichText::new("Custom URL lists").size(11.5).strong().color(p.dim));
+                for entry in &custom {
+                    let id = entry["id"].as_str().unwrap_or("").to_string();
+                    let url = entry["url"].as_str().unwrap_or("").to_string();
+                    let enabled = entry["enabled"].as_bool().unwrap_or(false);
+                    let domains = entry["domains"].as_u64().unwrap_or(0);
+                    Frame::new()
+                        .fill(p.card2)
+                        .corner_radius(9)
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let mut val = enabled;
+                                if switch(ui, &mut val).changed() {
+                                    self.send("POST", "/api/blocklists", Some(json!({"id": id, "enabled": val})));
+                                }
+                                ui.label(RichText::new("Custom URL list").size(12.0).strong().color(p.text));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icon_button(ui, Icon::Close, "", 2).on_hover_text("Remove custom list").clicked() {
+                                        self.send("DELETE", format!("/api/blocklists/custom/{id}"), None);
+                                    }
+                                });
+                            });
+                            ui.add(egui::Label::new(RichText::new(&url).size(12.0).monospace().color(p.text)).wrap());
+                            ui.label(RichText::new(format!("{domains} domains")).size(11.5).color(p.dim));
+                        });
+                    ui.add_space(4.0);
+                }
+                ui.add_space(2.0);
+            }
+            ui.horizontal_wrapped(|ui| {
+                let _ = input(ui, &mut self.custom_url, "Paste a hosts or domain-list URL", 340.0);
+                if ui.add(primary_button("Add custom list")).clicked() {
+                    let url = self.custom_url.trim().to_string();
+                    if !url.is_empty() {
+                        self.send("POST", "/api/blocklists/custom", Some(json!({"url": url, "enabled": true})));
+                        self.custom_url.clear();
+                    }
+                }
+                if ui.add(secondary_button("Refresh enabled lists")).clicked() {
+                    self.send("POST", "/api/blocklists/refresh", Some(json!({})));
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Total: {} domains across {} enabled lists · parsed formats: hosts, domains, dnsmasq, adblock",
+                    totals["domains"].as_u64().unwrap_or(0),
+                    totals["enabled"].as_u64().unwrap_or(0)
+                ))
+                .size(11.5)
+                .color(p.dim),
+            );
+        });
+
+        let _ = stats;
+        section(ui, "Filtered-network bypass", |ui| {
+            ui.label(RichText::new("Encrypted DNS + bootstrap IPs bypass port-53 DNS filtering. Configure providers or probe the best resolver.").color(p.dim).size(12.5));
+            ui.add_space(6.0);
+            if ui.add(primary_button("Open Fortinet Bypass")).clicked() {
+                self.page = Page::Bypass;
+            }
+        });
+    }
+}
+
+trait StrExt {
+    fn if_empty(self, fallback: &str) -> String;
+}
+impl StrExt for &str {
+    fn if_empty(self, fallback: &str) -> String {
+        if self.is_empty() {
+            fallback.to_string()
+        } else {
+            self.to_string()
+        }
+    }
+}
+
+impl RethinkApp {
+    // ---- Bypass -------------------------------------------------------------
+    fn page_bypass(&mut self, ui: &mut Ui) {
+        let p = pal();
+        let bp = self.snapshot.bypass.clone();
+        let cfg = bp["config"].clone();
+        let active = bp["active"].as_bool().unwrap_or(false);
+        let probes = bp["probes"].as_array().cloned().unwrap_or_default();
+        let ok_count = probes.iter().filter(|x| x["ok"].as_bool().unwrap_or(false)).count();
+        let best_ms = probes
+            .iter()
+            .filter(|x| x["ok"].as_bool().unwrap_or(false))
+            .filter_map(|x| x["latency_ms"].as_f64())
+            .fold(f64::INFINITY, f64::min);
+
+        // Hero — the action buttons flow onto their own wrapped row so all
+        // four remain reachable at narrow tile widths without overlapping copy.
+        let hero_color = if active { p.good } else { p.accent };
+        Frame::new()
+            .fill(alpha(hero_color, 18))
+            .stroke(Stroke::new(1.0, alpha(hero_color, 120)))
+            .corner_radius(16)
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (glyph_rect, _) = ui.allocate_exact_size(egui::vec2(54.0, 54.0), Sense::hover());
+                    ui.painter().rect_filled(glyph_rect, CornerRadius::same(15), alpha(hero_color, 34));
+                    icons::draw_icon(&ui.painter_at(glyph_rect), glyph_rect.shrink(13.0), Icon::Bypass, hero_color);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(ui.available_width());
+                        pill_dot(ui, if active { "BYPASS ARMED" } else { "BYPASS IDLE" }, hero_color);
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(RichText::new("Fortinet / filtered-network bypass").size(18.0).strong().color(p.text)).wrap());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Probes DoH (TCP/443) and DoT (TCP/853) endpoints, selects the first working resolver, and enables encrypted DNS + port-53 hijack.")
+                                    .color(p.dim)
+                                    .size(12.5),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(primary_button("Activate bypass")).clicked() {
+                        self.send("POST", "/api/bypass/activate", Some(json!({})));
+                        self.toast("Probing resolvers and activating bypass…", true);
+                    }
+                    if ui.add(secondary_button("Probe & apply")).clicked() {
+                        self.send("POST", "/api/bypass/probe", Some(json!({"apply": true, "full": self.bypass_full_probe})));
+                        self.toast("Probing endpoints… this can take a few seconds", true);
+                    }
+                    if ui.add(secondary_button("Probe only")).clicked() {
+                        self.send("POST", "/api/bypass/probe", Some(json!({"apply": false, "full": self.bypass_full_probe})));
+                    }
+                    if active && ui.add(danger_button("Disable bypass")).clicked() {
+                        self.send("POST", "/api/bypass/disable", Some(json!({})));
+                    }
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+                ui.checkbox(&mut self.bypass_full_probe, "Probe all endpoints (slower, thorough)");
+                ui.add_space(6.0);
+                let selected = bp["selected"].clone();
+                info_grid(ui, |ui| {
+                    kv(ui, "Status", if active { "armed — encrypted DNS + hijack" } else { "idle" });
+                    kv(
+                        ui,
+                        "DNS upstream",
+                        &format!(
+                            "{} · {}",
+                            bp["dns_upstream"]["type"].as_str().unwrap_or("?"),
+                            bp["dns_upstream"]["url"].as_str().unwrap_or("")
+                        ),
+                    );
+                    kv(ui, "Last selected", cfg["last_selected"].as_str().unwrap_or("—"));
+                    if selected.is_object() {
+                        kv(
+                            ui,
+                            "Selected probe",
+                            &format!(
+                                "{} {} ({:.0} ms)",
+                                selected["kind"].as_str().unwrap_or("?"),
+                                selected["url"].as_str().unwrap_or("?"),
+                                selected["latency_ms"].as_f64().unwrap_or(0.0)
+                            ),
+                        );
+                    }
+                });
+            });
+        ui.add_space(12.0);
+
+        metric_grid(ui, 4, |ui, i| match i {
+            0 => metric_card(ui, "Working probes", &format!("{ok_count} / {}", probes.len()), "reachable resolvers", if ok_count > 0 { p.good } else { p.warn }, None),
+            1 => metric_card(
+                ui,
+                "Fastest response",
+                &if best_ms.is_finite() { format!("{best_ms:.0} ms") } else { "—".into() },
+                "encrypted handshake",
+                p.accent,
+                None,
+            ),
+            2 => metric_card(ui, "Preference", cfg["prefer"].as_str().unwrap_or("doh"), &format!("provider {}", cfg["provider"].as_str().unwrap_or("auto")), p.accent2, None),
+            _ => metric_card(ui, "Last probe", &if cfg["last_probe_at"].as_i64().unwrap_or(0) > 0 { fmt_time(cfg["last_probe_at"].as_i64().unwrap_or(0)) } else { "never".into() }, "local time", p.dim, None),
+        });
+        ui.add_space(12.0);
+
+        section(ui, "Bypass preferences", |ui| {
+            let w = ui.available_width();
+            let mut save = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Prefer").color(p.dim));
+                egui::ComboBox::from_id_salt("bp_prefer")
+                    .selected_text(self.bypass_prefer.clone())
+                    .show_ui(ui, |ui| {
+                        for pref in ["doh", "dot", "plain", "system"] {
+                            if ui.selectable_value(&mut self.bypass_prefer, pref.to_string(), pref).changed() {
+                                self.bypass_dirty = true;
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.label(RichText::new("Provider").color(p.dim));
+                egui::ComboBox::from_id_salt("bp_provider")
+                    .selected_text(self.bypass_provider.clone())
+                    .show_ui(ui, |ui| {
+                        for prov in ["auto", "cloudflare", "google", "quad9", "adguard", "custom"] {
+                            if ui.selectable_value(&mut self.bypass_provider, prov.to_string(), prov).changed() {
+                                self.bypass_dirty = true;
+                            }
+                        }
+                    });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if switch(ui, &mut self.bypass_auto_select).changed() {
+                    self.bypass_dirty = true;
+                }
+                ui.add(egui::Label::new(RichText::new("Auto-select working resolver").size(12.5).color(p.text)).wrap());
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if switch(ui, &mut self.bypass_probe_on_start).changed() {
+                    self.bypass_dirty = true;
+                }
+                ui.add(egui::Label::new(RichText::new("Probe resolvers on daemon start").size(12.5).color(p.text)).wrap());
+            });
+            ui.add_space(8.0);
+            if w >= 720.0 {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Custom DoH").color(p.dim));
+                    if input(ui, &mut self.bypass_custom_doh, "https:// custom DoH endpoint", 250.0) {
+                        self.bypass_dirty = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Custom DoT").color(p.dim));
+                    if input(ui, &mut self.bypass_custom_dot, "tls:// custom DoT endpoint", 210.0) {
+                        self.bypass_dirty = true;
+                    }
+                    ui.add_space(6.0);
+                    if ui.add(primary_button("Save")).clicked() {
+                        save = true;
+                    }
+                });
+            } else {
+                ui.label(RichText::new("Custom DoH").color(p.dim));
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    if input(ui, &mut self.bypass_custom_doh, "https:// custom DoH endpoint", w.max(120.0)) {
+                        self.bypass_dirty = true;
+                    }
+                });
+                ui.add_space(5.0);
+                ui.label(RichText::new("Custom DoT").color(p.dim));
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    if input(ui, &mut self.bypass_custom_dot, "tls:// custom DoT endpoint", w.max(120.0)) {
+                        self.bypass_dirty = true;
+                    }
+                });
+                ui.add_space(6.0);
+                if ui.add(primary_button("Save")).clicked() {
+                    save = true;
+                }
+            }
+            if save {
+                self.bypass_dirty = false;
+                self.send(
+                    "POST",
+                    "/api/bypass",
+                    Some(json!({
+                        "prefer": self.bypass_prefer,
+                        "provider": self.bypass_provider,
+                        "auto_select": self.bypass_auto_select,
+                        "probe_on_start": self.bypass_probe_on_start,
+                        "custom_doh": self.bypass_custom_doh,
+                        "custom_dot": self.bypass_custom_dot
+                    })),
+                );
+            }
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Custom resolvers are useful when known public DoH/DoT hosts are blocklisted by SNI/IP.")
+                        .size(11.5)
+                        .color(p.dim),
+                )
+                .wrap(),
+            );
+        });
+
+        section_sub(ui, &format!("Probe results ({})", probes.len()), Some("Latency and reachability of each DoH/DoT candidate"), |ui| {
+            if probes.is_empty() {
+                ui.label(RichText::new("No probes yet. Run a probe to see which encrypted resolvers are reachable.").color(p.dim).size(12.5));
+            }
+            let max_latency = probes
+                .iter()
+                .filter(|x| x["ok"].as_bool().unwrap_or(false))
+                .filter_map(|x| x["latency_ms"].as_f64())
+                .fold(0.0f64, f64::max)
+                .max(1.0);
+            for probe in &probes {
+                let ok = probe["ok"].as_bool().unwrap_or(false);
+                let color = if ok { p.good } else { p.bad };
+                Frame::new()
+                    .fill(if ok { alpha(p.good, 8) } else { alpha(p.bad, 10) })
+                    .stroke(Stroke::new(1.0, alpha(color, 70)))
+                    .corner_radius(9)
+                    .inner_margin(Margin::symmetric(11, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            pill(ui, if ok { "OK" } else { "FAIL" }, color);
+                            ui.label(RichText::new(probe["kind"].as_str().unwrap_or("?").to_uppercase()).size(11.5).strong().color(p.text));
+                            if ok {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("{:.0} ms", probe["latency_ms"].as_f64().unwrap_or(0.0))).color(p.good).strong().monospace());
+                                });
+                            }
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} · {}",
+                                    probe["provider"].as_str().unwrap_or("?"),
+                                    probe["url"].as_str().unwrap_or("?")
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                        if ok {
+                            let lat = probe["latency_ms"].as_f64().unwrap_or(0.0);
+                            let bar_w = ui.available_width().clamp(40.0, 320.0);
+                            let (bar, _) = ui.allocate_exact_size(egui::vec2(bar_w, 6.0), Sense::hover());
+                            let track = Rect::from_min_size(bar.left_top(), egui::vec2(bar.width(), 5.0));
+                            ui.painter().rect_filled(track, CornerRadius::same(3), p.card3);
+                            let frac = (lat / max_latency).clamp(0.04, 1.0) as f32;
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(bar.left_top(), egui::vec2(bar.width() * frac, 5.0)),
+                                CornerRadius::same(3),
+                                if lat < 150.0 { p.good } else if lat < 400.0 { p.warn } else { p.bad },
+                            );
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(probe["error"].as_str().unwrap_or("failed"))
+                                        .color(p.bad)
+                                        .size(11.0),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+                ui.add_space(5.0);
+            }
+        });
+
+        section(ui, "Techniques & honesty", |ui| {
+            let techniques = bp["techniques"].as_array().cloned().unwrap_or_default();
+            let n = techniques.len();
+            card_grid(ui, n, 300.0, 2, |ui, i| {
+                let t = &techniques[i];
+                let implemented = t["implemented"].as_bool().unwrap_or(false);
+                let color = if implemented { p.good } else { p.warn };
+                Frame::new()
+                    .fill(p.card2)
+                    .corner_radius(10)
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            pill(ui, if implemented { "built-in" } else { "external" }, color);
+                            ui.add(egui::Label::new(RichText::new(t["id"].as_str().unwrap_or("?")).strong().size(12.5).color(p.text)).wrap());
+                        });
+                        ui.add(egui::Label::new(RichText::new(t["description"].as_str().unwrap_or("")).size(11.5).color(p.dim)).wrap());
+                    });
+            });
+            ui.add_space(8.0);
+            quote_box(ui, p.warn, |ui| {
+                ui.label(RichText::new("Limitations").strong().color(p.warn).size(12.5));
+                ui.add_space(3.0);
+                for lim in bp["limitations"].as_array().cloned().unwrap_or_default() {
+                    if let Some(s) = lim.as_str() {
+                        ui.label(RichText::new(format!("- {s}")).size(11.5).color(p.dim));
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("For stronger protection against application control, point the Proxy page at an external TLS-wrapped / REALITY tunnel on port 443.")
+                    .size(11.5)
+                    .color(p.dim),
+            );
+        });
+    }
+
+    // ---- Proxy --------------------------------------------------------------
+    fn page_proxy(&mut self, ui: &mut Ui) {
+        let p = pal();
+        let px = self.snapshot.proxy.clone();
+        let profiles = px["profiles"].as_array().cloned().unwrap_or_default();
+        let enabled = px["enabled"].as_bool().unwrap_or(false);
+        metric_grid(ui, 4, |ui, i| match i {
+            0 => metric_card(ui, "Proxy state", if enabled { "Enabled" } else { "Disabled" }, px["endpoint"].as_str().unwrap_or("no upstream configured"), if enabled { p.good } else { p.dim }, None),
+            1 => metric_card(ui, "Active connections", &px["active"].as_u64().unwrap_or(0).to_string(), "live relays", p.accent, None),
+            2 => metric_card(ui, "Relayed / bypassed", &format!("{} / {}", px["relayed"].as_u64().unwrap_or(0), px["bypassed"].as_u64().unwrap_or(0)), "tunnelled / direct", p.accent2, None),
+            _ => metric_card(ui, "Saved profiles", &profiles.len().to_string(), "imported proxies", p.warn, None),
+        });
+        ui.add_space(12.0);
+
+        // Upstream configuration
+        section_sub(ui, "Upstream proxy", Some("The transparent local listener redirects TCP traffic to this proxy endpoint"), |ui| {
+            let w = ui.available_width();
+            let mut save = false;
+            let mut toggle = false;
+            if w >= 640.0 {
+                ui.horizontal(|ui| {
+                    let mut en = self.proxy_enabled;
+                    if switch(ui, &mut en).changed() {
+                        self.proxy_enabled = en;
+                        self.proxy_dirty = true;
+                    }
+                    ui.label(RichText::new("Enabled").color(p.text).size(12.5));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Type").color(p.dim));
+                    egui::ComboBox::from_id_salt("proxy_type")
+                        .selected_text(self.proxy_type.clone())
+                        .show_ui(ui, |ui| {
+                            for k in ["http", "socks5", "https", "socks5s"] {
+                                if ui.selectable_value(&mut self.proxy_type, k.to_string(), k).changed() {
+                                    self.proxy_dirty = true;
+                                }
+                            }
+                        });
+                    pill(
+                        ui,
+                        if self.proxy_type.ends_with('s') { "TLS-wrapped proxy" } else { "plain proxy" },
+                        if self.proxy_type.ends_with('s') { p.accent2 } else { p.dim },
+                    );
+                    if ui.add(primary_button("Save")).clicked() {
+                        save = true;
+                    }
+                    if ui.add(secondary_button(if enabled { "Disable proxy" } else { "Enable proxy" })).clicked() {
+                        toggle = true;
+                    }
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let mut en = self.proxy_enabled;
+                    if switch(ui, &mut en).changed() {
+                        self.proxy_enabled = en;
+                        self.proxy_dirty = true;
+                    }
+                    ui.label(RichText::new("Enabled").color(p.text).size(12.5));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Type").color(p.dim));
+                    egui::ComboBox::from_id_salt("proxy_type")
+                        .selected_text(self.proxy_type.clone())
+                        .show_ui(ui, |ui| {
+                            for k in ["http", "socks5", "https", "socks5s"] {
+                                if ui.selectable_value(&mut self.proxy_type, k.to_string(), k).changed() {
+                                    self.proxy_dirty = true;
+                                }
+                            }
+                        });
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    pill(
+                        ui,
+                        if self.proxy_type.ends_with('s') { "TLS-wrapped proxy" } else { "plain proxy" },
+                        if self.proxy_type.ends_with('s') { p.accent2 } else { p.dim },
+                    );
+                    if ui.add(primary_button("Save")).clicked() {
+                        save = true;
+                    }
+                    if ui.add(secondary_button(if enabled { "Disable proxy" } else { "Enable proxy" })).clicked() {
+                        toggle = true;
+                    }
+                });
+            }
+            if save {
+                let port = self.proxy_port.trim().parse::<u16>().unwrap_or(0);
+                let local_port = self.proxy_local_port.trim().parse::<u16>().unwrap_or(0);
+                let mut body = json!({
+                    "enabled": self.proxy_enabled,
+                    "type": self.proxy_type,
+                    "host": self.proxy_host,
+                    "port": port,
+                    "local_port": local_port,
+                    "username": self.proxy_username,
+                    "bypass_lan": self.proxy_bypass_lan,
+                    "bypass_domains": self.proxy_bypass_domains,
+                });
+                if !self.proxy_password.is_empty() {
+                    body["password"] = json!(self.proxy_password);
+                }
+                self.proxy_dirty = false;
+                self.proxy_password.clear();
+                self.send("POST", "/api/proxy", Some(body));
+            }
+            if toggle {
+                let next = !self.proxy_enabled;
+                self.proxy_dirty = false;
+                self.send("POST", "/api/proxy/toggle", Some(json!({"enabled": next})));
+            }
+            ui.add_space(8.0);
+            two_pane(ui, |ui, pane| match pane {
+                0 => {
+                    ui.label(RichText::new("Host").color(p.dim));
+                    if input(ui, &mut self.proxy_host, "proxy hostname or IP", 320.0) {
+                        self.proxy_dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Port").color(p.dim));
+                    if input(ui, &mut self.proxy_port, "8080", 140.0) {
+                        self.proxy_dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Local redirect port").color(p.dim));
+                    if input(ui, &mut self.proxy_local_port, "0 = reuse port", 140.0) {
+                        self.proxy_dirty = true;
+                    }
+                }
+                _ => {
+                    ui.label(RichText::new("Username").color(p.dim));
+                    if input(ui, &mut self.proxy_username, "optional", 320.0) {
+                        self.proxy_dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Password").color(p.dim));
+                    let hint = if px["password_set"].as_bool().unwrap_or(false) { "leave blank to keep current" } else { "optional" };
+                    let pw = ui.available_width().min(320.0).max(80.0);
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut self.proxy_password)
+                                .password(true)
+                                .hint_text(hint)
+                                .desired_width(pw)
+                                .margin(Margin::symmetric(8, 6)),
+                        )
+                        .changed()
+                    {
+                        self.proxy_dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Bypass").color(p.dim));
+                    if ui.checkbox(&mut self.proxy_bypass_lan, "LAN / loopback").changed() {
+                        self.proxy_dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Bypass domains").color(p.dim));
+                    if input(ui, &mut self.proxy_bypass_domains, "comma-separated hostnames", 320.0) {
+                        self.proxy_dirty = true;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("https / socks5s wrap the proxy handshake in TLS (use port 443 to blend in with HTTPS traffic). Credentials are write-only and never returned by the API.")
+                    .size(11.5)
+                    .color(p.dim),
+            );
+        });
+
+        // Tunnel test
+        let last_test = px["last_test"].clone();
+        section_sub(ui, "Tunnel test", Some("Open a real CONNECT / SOCKS5 tunnel and exchange a probe with the target"), |ui| {
+            let w = ui.available_width();
+            let mut run_test = false;
+            if w >= 560.0 {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Target").color(p.dim));
+                    let _ = input(ui, &mut self.proxy_test_target, "host:port", 220.0);
+                    if ui.add(primary_button("Test current proxy")).clicked() {
+                        run_test = true;
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Targets on ports 443/8443 verify the proxy handshake only.")
+                                .size(11.5)
+                                .color(p.dim),
+                        )
+                        .wrap(),
+                    );
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Target").color(p.dim));
+                    let _ = input(ui, &mut self.proxy_test_target, "host:port", (w - 60.0).max(120.0));
+                });
+                ui.add_space(5.0);
+                if ui.add(primary_button("Test current proxy")).clicked() {
+                    run_test = true;
+                }
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Targets on ports 443/8443 verify the proxy handshake only.")
+                            .size(11.5)
+                            .color(p.dim),
+                    )
+                    .wrap(),
+                );
+            }
+            if run_test {
+                self.send(
+                    "POST",
+                    "/api/proxy/test",
+                    Some(json!({"target": self.proxy_test_target.trim()})),
+                );
+                self.toast("Testing proxy tunnel…", true);
+            }
+            ui.add_space(8.0);
+            if last_test.is_object() && !last_test.is_null() {
+                let ok = last_test["ok"].as_bool().unwrap_or(false);
+                let color = if ok { p.good } else { p.bad };
+                quote_box(ui, color, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        pill_dot(ui, if ok { "TUNNEL OK" } else { "TUNNEL FAILED" }, color);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} -> {} · {} ms",
+                                    last_test["endpoint"].as_str().unwrap_or("?"),
+                                    last_test["target"].as_str().unwrap_or("?"),
+                                    last_test["elapsed_ms"].as_u64().unwrap_or(0)
+                                ))
+                                .monospace()
+                                .size(12.0)
+                                .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                        ui.label(RichText::new(format!("source {} · {}", last_test["source"].as_str().unwrap_or("?"), fmt_time(last_test["at"].as_i64().unwrap_or(0)))).size(11.0).color(p.dim));
+                    });
+                    if ok {
+                        ui.add(egui::Label::new(RichText::new(last_test["detail"].as_str().unwrap_or("")).size(11.5).color(p.dim)).wrap());
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(last_test["error"].as_str().unwrap_or("failed")).size(11.5).color(p.bad)).wrap());
+                    }
+                });
+            } else {
+                ui.label(RichText::new("No tunnel test yet. Configure an upstream proxy or import/select a profile, then run a test.").color(p.dim).size(12.5));
+            }
+            ui.add_space(6.0);
+            info_grid(ui, |ui| {
+                kv(ui, "Listening port", &px["listening_port"].as_u64().unwrap_or(0).to_string());
+                kv(ui, "Endpoint", px["endpoint"].as_str().unwrap_or("—"));
+                if let Some(err) = px["last_error"].as_str() {
+                    kv(ui, "Last error", err);
+                }
+            });
+        });
+
+        // Import proxies
+        section_sub(ui, "Import proxies", Some("Paste proxy lines/JSON, load a file, or fetch a subscription URL"), |ui| {
+            let w = ui.available_width();
+            ui.add(
+                TextEdit::multiline(&mut self.proxy_import_text)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(4)
+                    .hint_text("http://user:pass@host:8080#Office\nsocks5://host:1080\nhttps://host:443\nsocks5s://user:pass@host:8443\nhost:3128"),
+            );
+            ui.add_space(6.0);
+            let mut paste_clicked = false;
+            let mut url_clicked = false;
+            let mut file_clicked = false;
+            if w >= 640.0 {
+                ui.horizontal_wrapped(|ui| {
+                    let mut act = self.proxy_import_activate;
+                    if switch(ui, &mut act).changed() {
+                        self.proxy_import_activate = act;
+                    }
+                    ui.label(RichText::new("Activate first imported").size(12.0).color(p.text));
+                    ui.add_space(6.0);
+                    let mut rep = self.proxy_import_replace;
+                    if switch(ui, &mut rep).changed() {
+                        self.proxy_import_replace = rep;
+                    }
+                    ui.label(RichText::new("Replace existing list").size(12.0).color(p.text));
+                    if ui.add(primary_button("Import pasted text")).clicked() {
+                        paste_clicked = true;
+                    }
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let mut act = self.proxy_import_activate;
+                    if switch(ui, &mut act).changed() {
+                        self.proxy_import_activate = act;
+                    }
+                    ui.label(RichText::new("Activate first imported").size(12.0).color(p.text));
+                });
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    let mut rep = self.proxy_import_replace;
+                    if switch(ui, &mut rep).changed() {
+                        self.proxy_import_replace = rep;
+                    }
+                    ui.label(RichText::new("Replace existing list").size(12.0).color(p.text));
+                });
+                ui.add_space(4.0);
+                if ui.add(primary_button("Import pasted text")).clicked() {
+                    paste_clicked = true;
+                }
+            }
+            if paste_clicked {
+                let text = self.proxy_import_text.trim().to_string();
+                if text.is_empty() {
+                    self.toast("Paste some proxy lines first", false);
+                } else {
+                    self.send(
+                        "POST",
+                        "/api/proxy/import",
+                        Some(json!({
+                            "text": self.proxy_import_text,
+                            "activate": self.proxy_import_activate,
+                            "replace": self.proxy_import_replace
+                        })),
+                    );
+                }
+            }
+            ui.add_space(8.0);
+            if w >= 760.0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Subscription URL").color(p.dim));
+                    let _ = input(ui, &mut self.proxy_import_url, "Paste proxy list URL", 300.0);
+                    if ui.add(secondary_button("Import URL")).clicked() {
+                        url_clicked = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("File").color(p.dim));
+                    let _ = input(ui, &mut self.proxy_import_path, "/path/to/proxies.txt", 220.0);
+                    if ui.add(secondary_button("Import file")).clicked() {
+                        file_clicked = true;
+                    }
+                });
+            } else {
+                ui.label(RichText::new("Subscription URL").color(p.dim));
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    let _ = input(ui, &mut self.proxy_import_url, "Paste proxy list URL", (w - 110.0).max(120.0));
+                    if ui.add(secondary_button("Import URL")).clicked() {
+                        url_clicked = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new("File").color(p.dim));
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    let _ = input(ui, &mut self.proxy_import_path, "/path/to/proxies.txt", (w - 115.0).max(120.0));
+                    if ui.add(secondary_button("Import file")).clicked() {
+                        file_clicked = true;
+                    }
+                });
+            }
+            if url_clicked {
+                let url = self.proxy_import_url.trim().to_string();
+                if url.is_empty() {
+                    self.toast("Enter a proxy-list URL", false);
+                } else {
+                    self.send(
+                        "POST",
+                        "/api/proxy/import",
+                        Some(json!({
+                            "url": url,
+                            "activate": self.proxy_import_activate,
+                            "replace": self.proxy_import_replace
+                        })),
+                    );
+                    self.toast("Fetching proxy list…", true);
+                }
+            }
+            if file_clicked {
+                let path = self.proxy_import_path.trim().to_string();
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => self.send(
+                        "POST",
+                        "/api/proxy/import",
+                        Some(json!({
+                            "text": text,
+                            "activate": self.proxy_import_activate,
+                            "replace": self.proxy_import_replace
+                        })),
+                    ),
+                    Err(e) => self.toast(format!("Cannot read {path}: {e}"), false),
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Supported: http / https / socks5 / socks5s URIs with optional user:pass and #name, bare host:port, comma or whitespace separated lists, JSON arrays/config exports, and base64 subscriptions.")
+                    .size(11.5)
+                    .color(p.dim),
+            );
+        });
+
+        // Saved profiles
+        section_sub(ui, &format!("Saved profiles ({})", profiles.len()), Some("Click Use to activate a profile, Test to verify its tunnel, or Remove to delete it"), |ui| {
+            if profiles.is_empty() {
+                ui.label(RichText::new("No imported profiles yet. Paste a proxy list above to get started.").color(p.dim).size(12.5));
+            }
+            for prof in &profiles {
+                let index = prof["index"].as_u64().unwrap_or(0);
+                let name = prof["name"].as_str().unwrap_or("?").to_string();
+                let kind = prof["type"].as_str().unwrap_or("?").to_string();
+                let host = prof["host"].as_str().unwrap_or("?").to_string();
+                let port = prof["port"].as_u64().unwrap_or(0);
+                let user = prof["username"].as_str().unwrap_or("").to_string();
+                let active = prof["active"].as_bool().unwrap_or(false);
+                let selected = prof["selected"].as_bool().unwrap_or(false);
+                let color = if active { p.good } else if selected { p.accent } else { p.mute };
+                Frame::new()
+                    .fill(if active { alpha(p.good, 12) } else { p.card2 })
+                    .stroke(Stroke::new(1.0, if active { alpha(p.good, 110) } else { p.border }))
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let width = ui.available_width();
+                        let header = |ui: &mut Ui| {
+                            ui.horizontal(|ui| {
+                                let (num_rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::hover());
+                                ui.painter().rect_filled(num_rect, CornerRadius::same(7), p.card3);
+                                ui.painter().text(
+                                    num_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    index.to_string(),
+                                    FontId::monospace(11.0),
+                                    p.dim,
+                                );
+                                ui.vertical(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(egui::Label::new(RichText::new(&name).strong().size(12.5).color(p.text)).wrap());
+                                        pill(ui, &kind, if kind.ends_with('s') { p.accent2 } else { p.accent });
+                                        if active {
+                                            pill_dot(ui, "active", p.good);
+                                        } else if selected {
+                                            pill(ui, "selected", p.accent);
+                                        }
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{host}:{port}{}",
+                                                if user.is_empty() { String::new() } else { format!(" · user {user}") }
+                                            ))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(p.dim),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            });
+                        };
+                        let mut actions = |ui: &mut Ui| {
+                            if ui.add(danger_button("Remove")).clicked() {
+                                self.send("DELETE", format!("/api/proxy/profile/{index}"), None);
+                            }
+                            if ui.add(secondary_button("Test")).clicked() {
+                                self.send(
+                                    "POST",
+                                    "/api/proxy/test",
+                                    Some(json!({"index": index, "target": self.proxy_test_target.trim()})),
+                                );
+                                self.toast(format!("Testing profile “{name}”…"), true);
+                            }
+                            if ui.add(primary_button("Use")).clicked() {
+                                self.send("POST", "/api/proxy/use", Some(json!({"index": index})));
+                            }
+                        };
+                        if width >= 620.0 {
+                            ui.horizontal(|ui| {
+                                header(ui);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| actions(ui));
+                            });
+                        } else {
+                            header(ui);
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| actions(ui));
+                            });
+                        }
+                        let _ = color;
+                    });
+                ui.add_space(5.0);
+            }
+        });
+    }
+}
+
+fn minute_chart(ui: &mut Ui, series: &[Value]) -> Option<(String, u64, u64)> {
+    let p = pal();
+    let width = ui.available_width().max(160.0);
+    let height = 190.0;
+    let (resp, painter) = ui.allocate_painter(egui::vec2(width, height), Sense::hover());
+    let rect = resp.rect;
+    painter.rect_filled(rect, CornerRadius::same(10), p.card2);
+    let plot = Rect::from_min_max(
+        egui::pos2(rect.left() + 38.0, rect.top() + 12.0),
+        egui::pos2(rect.right() - 10.0, rect.bottom() - 22.0),
+    );
+    let max = series
+        .iter()
+        .map(|b| b["total"].as_u64().unwrap_or(0))
+        .max()
+        .unwrap_or(0)
+        .max(1) as f32;
+    // Grid lines + y labels
+    for i in 0..=4 {
+        let frac = i as f32 / 4.0;
+        let y = plot.bottom() - frac * plot.height();
+        painter.line_segment(
+            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+            Stroke::new(1.0, alpha(p.border, 120)),
+        );
+        painter.text(
+            egui::pos2(plot.left() - 6.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{:.0}", max * frac),
+            FontId::proportional(9.5),
+            p.mute,
+        );
+    }
+    let n = series.len().max(1);
+    let slot = plot.width() / n as f32;
+    let bar_w = (slot * 0.68).clamp(1.5, 12.0);
+    let hover_idx = resp.hover_pos().and_then(|pos| {
+        if pos.x >= plot.left() && pos.x <= plot.right() && pos.y >= rect.top() && pos.y <= rect.bottom() {
+            let idx = ((pos.x - plot.left()) / slot).floor() as usize;
+            if idx < series.len() { Some(idx) } else { None }
+        } else {
+            None
+        }
+    });
+    if let Some(idx) = hover_idx {
+        let x = plot.left() + idx as f32 * slot;
+        painter.rect_filled(
+            Rect::from_min_max(egui::pos2(x, plot.top()), egui::pos2(x + slot, plot.bottom())),
+            CornerRadius::ZERO,
+            alpha(p.accent, 18),
+        );
+    }
+    for (i, bucket) in series.iter().enumerate() {
+        let tot = bucket["total"].as_u64().unwrap_or(0) as f32;
+        let blk = bucket["blocked"].as_u64().unwrap_or(0) as f32;
+        if tot <= 0.0 {
+            continue;
+        }
+        let x = plot.left() + i as f32 * slot + (slot - bar_w) * 0.5;
+        let h_total = (tot / max) * plot.height();
+        let h_block = (blk / max) * plot.height();
+        painter.rect_filled(
+            Rect::from_min_max(
+                egui::pos2(x, plot.bottom() - h_total),
+                egui::pos2(x + bar_w, plot.bottom()),
+            ),
+            CornerRadius::same(2),
+            alpha(p.accent, 200),
+        );
+        if h_block > 0.0 {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(x, plot.bottom() - h_block),
+                    egui::pos2(x + bar_w, plot.bottom()),
+                ),
+                CornerRadius::same(2),
+                p.bad,
+            );
+        }
+    }
+    // X labels
+    for (pos, label) in [(0.0f32, "-60m"), (0.25, "-45m"), (0.5, "-30m"), (0.75, "-15m"), (1.0, "now")] {
+        let x = plot.left() + plot.width() * pos;
+        let anchor = if pos == 0.0 {
+            Align2::LEFT_TOP
+        } else if pos == 1.0 {
+            Align2::RIGHT_TOP
+        } else {
+            Align2::CENTER_TOP
+        };
+        painter.text(
+            egui::pos2(x, plot.bottom() + 5.0),
+            anchor,
+            label,
+            FontId::proportional(9.5),
+            p.mute,
+        );
+    }
+    if let Some(idx) = hover_idx {
+        let b = &series[idx];
+        let label = format!(
+            "{} · {} total · {} blocked",
+            fmt_time(b["t"].as_i64().unwrap_or(0)),
+            b["total"].as_u64().unwrap_or(0),
+            b["blocked"].as_u64().unwrap_or(0)
+        );
+        painter.text(
+            egui::pos2(plot.right() - 8.0, plot.top() + 4.0),
+            Align2::RIGHT_TOP,
+            label.clone(),
+            FontId::monospace(10.5),
+            p.text,
+        );
+        return Some((
+            fmt_time(b["t"].as_i64().unwrap_or(0)),
+            b["total"].as_u64().unwrap_or(0),
+            b["blocked"].as_u64().unwrap_or(0),
+        ));
+    }
+    None
+}
+
+fn hourly_chart(ui: &mut Ui, hourly: &[Value]) {
+    let p = pal();
+    let width = ui.available_width().max(160.0);
+    let height = 150.0;
+    let (resp, painter) = ui.allocate_painter(egui::vec2(width, height), Sense::hover());
+    let rect = resp.rect;
+    painter.rect_filled(rect, CornerRadius::same(10), p.card2);
+    let plot = Rect::from_min_max(
+        egui::pos2(rect.left() + 36.0, rect.top() + 12.0),
+        egui::pos2(rect.right() - 10.0, rect.bottom() - 20.0),
+    );
+    let max = hourly
+        .iter()
+        .map(|b| b["total"].as_u64().unwrap_or(0))
+        .max()
+        .unwrap_or(0)
+        .max(1) as f32;
+    for i in 0..=3 {
+        let frac = i as f32 / 3.0;
+        let y = plot.bottom() - frac * plot.height();
+        painter.line_segment(
+            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+            Stroke::new(1.0, alpha(p.border, 120)),
+        );
+        painter.text(
+            egui::pos2(plot.left() - 6.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{:.0}", max * frac),
+            FontId::proportional(9.5),
+            p.mute,
+        );
+    }
+    let n = hourly.len().max(1);
+    let slot = plot.width() / n as f32;
+    let bar_w = (slot * 0.6).clamp(3.0, 22.0);
+    let hover_idx = resp.hover_pos().and_then(|pos| {
+        if pos.x >= plot.left() && pos.x <= plot.right() && pos.y >= rect.top() && pos.y <= rect.bottom() {
+            let idx = ((pos.x - plot.left()) / slot).floor() as usize;
+            if idx < hourly.len() { Some(idx) } else { None }
+        } else {
+            None
+        }
+    });
+    if let Some(idx) = hover_idx {
+        let x = plot.left() + idx as f32 * slot;
+        painter.rect_filled(
+            Rect::from_min_max(egui::pos2(x, plot.top()), egui::pos2(x + slot, plot.bottom())),
+            CornerRadius::ZERO,
+            alpha(p.accent, 18),
+        );
+    }
+    for (i, bucket) in hourly.iter().enumerate() {
+        let tot = bucket["total"].as_u64().unwrap_or(0);
+        let blk = bucket["blocked"].as_u64().unwrap_or(0);
+        let x = plot.left() + i as f32 * slot + (slot - bar_w) * 0.5;
+        let h_total = (tot as f32 / max) * plot.height();
+        let h_block = (blk as f32 / max) * plot.height();
+        if tot > 0 {
+            let color = if blk * 2 >= tot { p.bad } else if blk > 0 { p.warn } else { p.accent };
+            painter.rect_filled(
+                Rect::from_min_max(egui::pos2(x, plot.bottom() - h_total), egui::pos2(x + bar_w, plot.bottom())),
+                CornerRadius::same(3),
+                alpha(color, 190),
+            );
+            if h_block > 0.0 && color != p.bad {
+                painter.rect_filled(
+                    Rect::from_min_max(egui::pos2(x, plot.bottom() - h_block), egui::pos2(x + bar_w, plot.bottom())),
+                    CornerRadius::same(3),
+                    p.bad,
+                );
+            }
+        }
+    }
+    // Sparse hour labels: use HH:00 and keep enough horizontal spacing so
+    // labels never collide in narrow tiled windows.
+    let label_w = 38.0f32;
+    let every = ((label_w / slot).ceil() as usize).max(1);
+    let mut last_label_x: Option<f32> = None;
+    for (i, bucket) in hourly.iter().enumerate() {
+        if i % every != 0 {
+            continue;
+        }
+        let x = plot.left() + (i as f32 + 0.5) * slot;
+        if let Some(prev) = last_label_x {
+            if x - prev < label_w {
+                continue;
+            }
+        }
+        last_label_x = Some(x);
+        let secs = bucket["t"].as_i64().unwrap_or(0);
+        let hour = (secs % 86400) / 3600;
+        painter.text(
+            egui::pos2(x, plot.bottom() + 5.0),
+            Align2::CENTER_TOP,
+            format!("{hour:02}:00"),
+            FontId::proportional(9.0),
+            p.mute,
+        );
+    }
+    if let Some(idx) = hover_idx {
+        let b = &hourly[idx];
+        painter.text(
+            egui::pos2(plot.right() - 8.0, plot.top() + 4.0),
+            Align2::RIGHT_TOP,
+            format!(
+                "{} · {} total · {} blocked",
+                fmt_time(b["t"].as_i64().unwrap_or(0)),
+                b["total"].as_u64().unwrap_or(0),
+                b["blocked"].as_u64().unwrap_or(0)
+            ),
+            FontId::monospace(10.5),
+            p.text,
+        );
+    }
+}
+
+impl RethinkApp {
+    // ---- Logs ---------------------------------------------------------------
+    fn page_logs(&mut self, ui: &mut Ui) {
+        let p = pal();
+        let events = self.snapshot.activity.clone();
+        let dns_log = self.snapshot.dns["log"].as_array().cloned().unwrap_or_default();
+        let blocked_n = dns_log.iter().filter(|e| e["blocked"].as_bool().unwrap_or(false)).count();
+        let allowed_n = dns_log.len() - blocked_n;
+        metric_grid(ui, 4, |ui, i| match i {
+            0 => metric_card(ui, "Activity events", &events.len().to_string(), "recent ring buffer", p.accent, None),
+            1 => metric_card(ui, "DNS log entries", &dns_log.len().to_string(), "current log window", p.accent2, None),
+            2 => metric_card(ui, "Blocked queries", &blocked_n.to_string(), "in DNS log", p.bad, None),
+            _ => metric_card(ui, "Allowed queries", &allowed_n.to_string(), "in DNS log", p.good, None),
+        });
+        ui.add_space(12.0);
+
+        section(ui, "Filter", |ui| {
+            let w = ui.available_width();
+            let mut clear = false;
+            if w >= 1020.0 {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Search").color(p.dim));
+                    let _ = input(ui, &mut self.logs_search, "domain, app, action or reason", (w - 660.0).clamp(140.0, 360.0));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Show").color(p.dim));
+                    if let Some(f) = segmented(ui, &[("all", "All"), ("blocked", "Blocked"), ("allowed", "Allowed")], &self.logs_filter) {
+                        self.logs_filter = f;
+                    }
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("View").color(p.dim));
+                    if let Some(t) = segmented(ui, &[("both", "Both"), ("activity", "Activity"), ("dns", "DNS log")], &self.logs_tab) {
+                        self.logs_tab = t;
+                    }
+                    ui.add_space(8.0);
+                    if ui.add(secondary_button("Clear query log")).clicked() {
+                        clear = true;
+                    }
+                });
+            } else if w >= 560.0 {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Search").color(p.dim));
+                    let _ = input(ui, &mut self.logs_search, "domain, app, action or reason", (w - 205.0).max(120.0));
+                    if ui.add(secondary_button("Clear query log")).clicked() {
+                        clear = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Show").color(p.dim));
+                    if let Some(f) = segmented(ui, &[("all", "All"), ("blocked", "Blocked"), ("allowed", "Allowed")], &self.logs_filter) {
+                        self.logs_filter = f;
+                    }
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("View").color(p.dim));
+                    if let Some(t) = segmented(ui, &[("both", "Both"), ("activity", "Activity"), ("dns", "DNS log")], &self.logs_tab) {
+                        self.logs_tab = t;
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Search").color(p.dim));
+                    let _ = input(ui, &mut self.logs_search, "domain, app, action or reason", (w - 56.0).max(120.0));
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Show").color(p.dim));
+                    if let Some(f) = segmented(ui, &[("all", "All"), ("blocked", "Blocked"), ("allowed", "Allowed")], &self.logs_filter) {
+                        self.logs_filter = f;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("View").color(p.dim));
+                    if let Some(t) = segmented(ui, &[("both", "Both"), ("activity", "Activity"), ("dns", "DNS log")], &self.logs_tab) {
+                        self.logs_tab = t;
+                    }
+                });
+                ui.add_space(6.0);
+                if ui.add(secondary_button("Clear query log")).clicked() {
+                    clear = true;
+                }
+            }
+            if clear {
+                self.send("POST", "/api/dns/clearlog", Some(json!({})));
+            }
+        });
+
+        let needle = self.logs_search.trim().to_ascii_lowercase();
+        let blocked_only = self.logs_filter == "blocked";
+        let allowed_only = self.logs_filter == "allowed";
+        let show_activity = self.logs_tab == "both" || self.logs_tab == "activity";
+        let show_dns = self.logs_tab == "both" || self.logs_tab == "dns";
+
+        if show_activity {
+            let filtered: Vec<&Value> = events
+                .iter()
+                .filter(|ev| {
+                    let action = ev["action"].as_str().unwrap_or("");
+                    if blocked_only && action != "blocked" {
+                        return false;
+                    }
+                    if allowed_only && action != "allowed" {
+                        return false;
+                    }
+                    if needle.is_empty() {
+                        return true;
+                    }
+                    let hay = format!(
+                        "{} {} {} {}",
+                        ev["name"].as_str().unwrap_or(""),
+                        ev["kind"].as_str().unwrap_or(""),
+                        action,
+                        ev["reason"].as_str().unwrap_or("")
+                    )
+                    .to_ascii_lowercase();
+                    hay.contains(&needle)
+                })
+                .collect();
+            section_sub(ui, &format!("Activity feed ({})", filtered.len()), Some("Firewall, DNS and system events"), |ui| {
+                if filtered.is_empty() {
+                    ui.label(RichText::new("No matching activity yet.").color(p.dim).size(12.5));
+                }
+                ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for (i, ev) in filtered.iter().enumerate() {
+                        let action = ev["action"].as_str().unwrap_or("?");
+                        let color = match action {
+                            "blocked" => p.bad,
+                            "allowed" => p.good,
+                            _ => p.accent,
+                        };
+                        Frame::new()
+                            .fill(if i % 2 == 0 { p.card2 } else { Color32::TRANSPARENT })
+                            .corner_radius(6)
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(fmt_time(ev["t"].as_i64().unwrap_or(0))).monospace().size(11.5).color(p.mute));
+                                    pill(ui, action, color);
+                                    ui.label(RichText::new(ev["kind"].as_str().unwrap_or("?")).monospace().size(11.5).color(p.dim));
+                                    ui.add(egui::Label::new(RichText::new(ev["name"].as_str().unwrap_or("?")).size(12.5).color(p.text)).wrap());
+                                    if let Some(reason) = ev["reason"].as_str() {
+                                        ui.add(egui::Label::new(RichText::new(reason).size(11.0).color(p.dim)).wrap());
+                                    }
+                                });
+                            });
+                        ui.add_space(3.0);
+                    }
+                });
+            });
+        }
+
+        if show_dns {
+            let filtered: Vec<&Value> = dns_log
+                .iter()
+                .filter(|entry| {
+                    let blocked = entry["blocked"].as_bool().unwrap_or(false);
+                    if blocked_only && !blocked {
+                        return false;
+                    }
+                    if allowed_only && blocked {
+                        return false;
+                    }
+                    if needle.is_empty() {
+                        return true;
+                    }
+                    let hay = format!(
+                        "{} {} {} {}",
+                        entry["name"].as_str().unwrap_or(""),
+                        entry["type"].as_str().unwrap_or(""),
+                        entry["reason"].as_str().unwrap_or(""),
+                        entry["app"].as_str().unwrap_or("")
+                    )
+                    .to_ascii_lowercase();
+                    hay.contains(&needle)
+                })
+                .collect();
+            section_sub(ui, &format!("DNS query log ({})", filtered.len()), Some("Newest queries first; search and filters apply above"), |ui| {
+                if filtered.is_empty() {
+                    ui.label(RichText::new("No matching DNS queries recorded yet.").color(p.dim).size(12.5));
+                }
+                ScrollArea::vertical().max_height(420.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for (i, entry) in filtered.iter().enumerate() {
+                        let blocked = entry["blocked"].as_bool().unwrap_or(false);
+                        Frame::new()
+                            .fill(if i % 2 == 0 { p.card2 } else { Color32::TRANSPARENT })
+                            .corner_radius(6)
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(fmt_time(entry["t"].as_i64().unwrap_or(0))).monospace().size(11.5).color(p.mute));
+                                    pill(ui, if blocked { "BLOCK" } else { "allow" }, if blocked { p.bad } else { p.good });
+                                    ui.label(RichText::new(entry["type"].as_str().unwrap_or("?")).monospace().size(11.5).color(p.dim));
+                                    ui.add(egui::Label::new(RichText::new(entry["name"].as_str().unwrap_or("?")).size(12.5).color(p.text)).wrap());
+                                    if let Some(reason) = entry["reason"].as_str() {
+                                        ui.add(egui::Label::new(RichText::new(reason).size(11.0).color(p.dim)).wrap());
+                                    }
+                                });
+                            });
+                        ui.add_space(3.0);
+                    }
+                });
+            });
+        }
+    }
+
+    // ---- Stats --------------------------------------------------------------
+    fn page_stats(&mut self, ui: &mut Ui) {
+        let p = pal();
+        if self
+            .countries_requested_at
+            .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(2))
+        {
+            self.countries_requested_at = Some(Instant::now());
+            let _ = self.cmd_tx.send(crate::state::UiCommand::Countries);
+        }
+        let stats = self.snapshot.stats.clone();
+        let countries = self.snapshot.countries.clone();
+        let total = stats["queries"].as_u64().unwrap_or(0);
+        let blocked = stats["blocked"].as_u64().unwrap_or(0);
+        let allowed = total.saturating_sub(blocked);
+        let rate = stats["block_rate"].as_f64().unwrap_or(0.0);
+        let series = stats["series"].as_array().cloned().unwrap_or_default();
+        let hourly = stats["hourly"].as_array().cloned().unwrap_or_default();
+        let total_series: Vec<f32> = series.iter().map(|b| b["total"].as_u64().unwrap_or(0) as f32).collect();
+        let total_series2 = total_series.clone();
+        metric_grid(ui, 4, |ui, i| match i {
+            0 => metric_card(ui, "Total queries", &total.to_string(), "since daemon start", p.accent, Some(&total_series)),
+            1 => metric_card(ui, "Blocked", &blocked.to_string(), "filtered lookups", p.bad, None),
+            2 => metric_card(ui, "Allowed", &allowed.to_string(), "resolved normally", p.good, None),
+            _ => metric_card(ui, "Block rate", &format!("{rate:.1}%"), "of all queries", p.warn, Some(&total_series2)),
+        });
+        ui.add_space(12.0);
+
+        // Hero analytics: gauge + minute chart
+        let p2 = pal();
+        Frame::new()
+            .fill(p2.card)
+            .stroke(Stroke::new(1.0, p2.border))
+            .corner_radius(14)
+            .inner_margin(Margin::same(18))
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 2],
+                blur: 10,
+                spread: 0,
+                color: p2.shadow,
+            })
+            .show(ui, |ui| {
+                let legend = |ui: &mut Ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (r1, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), Sense::hover());
+                        ui.painter().rect_filled(r1, CornerRadius::same(2), alpha(p2.accent, 200));
+                        ui.label(RichText::new("total").size(11.0).color(p2.dim));
+                        let (r2, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), Sense::hover());
+                        ui.painter().rect_filled(r2, CornerRadius::same(2), p2.bad);
+                        ui.label(RichText::new("blocked").size(11.0).color(p2.dim));
+                    });
+                };
+                if ui.available_width() >= 560.0 {
+                    ui.horizontal(|ui| {
+                        let (bar, _) = ui.allocate_exact_size(egui::vec2(3.0, 16.0), Sense::hover());
+                        ui.painter().rect_filled(bar, CornerRadius::same(2), p2.accent);
+                        ui.label(RichText::new("Query volume — last 60 minutes").size(15.0).strong().color(p2.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| legend(ui));
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        let (bar, _) = ui.allocate_exact_size(egui::vec2(3.0, 16.0), Sense::hover());
+                        ui.painter().rect_filled(bar, CornerRadius::same(2), p2.accent);
+                        ui.add(egui::Label::new(RichText::new("Query volume — last 60 minutes").size(14.0).strong().color(p2.text)).wrap());
+                    });
+                    legend(ui);
+                }
+                ui.add_space(8.0);
+                let draw_chart = |ui: &mut Ui| {
+                    let _hovered = minute_chart(ui, &series);
+                    if let Some((time, tot, blk)) = _hovered {
+                        ui.label(
+                            RichText::new(format!("{time} · {tot} queries · {blk} blocked"))
+                                .size(11.0)
+                                .color(p2.dim),
+                        );
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Peak minute: {} queries · buckets {}",
+                                    series
+                                        .iter()
+                                        .map(|b| b["total"].as_u64().unwrap_or(0))
+                                        .max()
+                                        .unwrap_or(0),
+                                    series.len()
+                                ))
+                                .size(11.0)
+                                .color(p2.mute),
+                            )
+                            .wrap(),
+                        );
+                    }
+                };
+                if ui.available_width() >= 540.0 {
+                    ui.horizontal(|ui| {
+                        ring_gauge(
+                            ui,
+                            (rate as f32) / 100.0,
+                            if rate > 40.0 { p2.bad } else { p2.accent },
+                            128.0,
+                            &format!("{rate:.1}%"),
+                            "blocked",
+                        );
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            draw_chart(ui);
+                        });
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ring_gauge(
+                            ui,
+                            (rate as f32) / 100.0,
+                            if rate > 40.0 { p2.bad } else { p2.accent },
+                            104.0,
+                            &format!("{rate:.1}%"),
+                            "blocked",
+                        );
+                    });
+                    ui.add_space(4.0);
+                    draw_chart(ui);
+                }
+            });
+        ui.add_space(12.0);
+
+        section_sub(ui, "Queries — last 24 hours", Some("Hover a bar to inspect totals; colour reflects block share"), |ui| {
+            hourly_chart(ui, &hourly);
+        });
+
+        let top = stats["top_blocked"].as_array().cloned().unwrap_or_default();
+        let by_type = stats["by_type"].clone();
+        two_pane(ui, |ui, pane| match pane {
+            0 => section_sub(ui, "Top blocked domains", Some("Most frequently blocked names"), |ui| {
+                if top.is_empty() {
+                    ui.label(RichText::new("Nothing blocked yet.").color(p.dim).size(12.5));
+                }
+                let max = top
+                    .iter()
+                    .map(|item| item["count"].as_u64().unwrap_or(0))
+                    .max()
+                    .unwrap_or(1)
+                    .max(1) as f32;
+                for (i, item) in top.iter().enumerate() {
+                    let count = item["count"].as_u64().unwrap_or(0);
+                    let color = if i == 0 { p.bad } else { alpha(p.bad, 190) };
+                    bar_row(
+                        ui,
+                        item["domain"].as_str().unwrap_or("?"),
+                        &format!("x{count}"),
+                        count as f32 / max,
+                        color,
+                        true,
+                    );
+                }
+            }),
+            _ => section_sub(ui, "Query types", Some("Distribution of DNS record types"), |ui| {
+                if let Some(map) = by_type.as_object() {
+                    let mut items: Vec<(&String, u64)> = map.iter().map(|(k, v)| (k, v.as_u64().unwrap_or(0))).collect();
+                    items.sort_by(|a, b| b.1.cmp(&a.1));
+                    let sum: u64 = items.iter().map(|(_, v)| *v).sum::<u64>().max(1);
+                    let max = items.iter().map(|(_, v)| *v).max().unwrap_or(1).max(1) as f32;
+                    if items.is_empty() {
+                        ui.label(RichText::new("No queries yet.").color(p.dim).size(12.5));
+                    }
+                    for (i, (k, v)) in items.iter().enumerate() {
+                        let color = [p.accent, p.accent2, p.warn, p.good, p.bad][i.min(4)];
+                        bar_row(
+                            ui,
+                            k,
+                            &format!("{v} · {:.0}%", *v as f64 * 100.0 / sum as f64),
+                            *v as f32 / max,
+                            color,
+                            true,
+                        );
+                    }
+                }
+            }),
+        });
+
+        section_sub(ui, "Contacted countries & networks", Some("GeoIP over answer addresses seen by the DNS filter"), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                pill_dot(ui, &format!("GeoIP {}", countries["state"].as_str().unwrap_or("idle")), if countries["state"].as_str() == Some("ready") { p.good } else { p.warn });
+                ui.label(
+                    RichText::new(format!(
+                        "seen {} addresses · {} rows",
+                        countries["seen"].as_u64().unwrap_or(0),
+                        countries["rows"].as_u64().unwrap_or(0)
+                    ))
+                    .size(12.0)
+                    .color(p.dim),
+                );
+                if ui.add(secondary_button("Refresh GeoIP")).clicked() {
+                    self.send("POST", "/api/geo/refresh", Some(json!({"force": false})));
+                }
+            });
+            if let Some(err) = countries["error"].as_str() {
+                ui.add_space(6.0);
+                quote_box(ui, p.warn, |ui| {
+                    ui.label(RichText::new(format!("GeoIP note: {err}")).size(11.5).color(p.warn));
+                });
+            }
+            let cc = countries["countries"].as_array().cloned().unwrap_or_default();
+            if !cc.is_empty() {
+                ui.add_space(10.0);
+                let max = cc.iter().map(|r| r["count"].as_u64().unwrap_or(0)).max().unwrap_or(1).max(1) as f32;
+                let cols = if ui.available_width() >= 600.0 { 2 } else { 1 };
+                grid_with_cols(ui, cc.len(), cols, |ui, i| {
+                    let row = &cc[i];
+                    let count = row["count"].as_u64().unwrap_or(0);
+                    let label = format!(
+                        "{}  {}",
+                        row["cc"].as_str().unwrap_or("??"),
+                        row["name"].as_str().unwrap_or("")
+                    );
+                    bar_row(ui, label.trim(), &format!("{count}"), count as f32 / max, p.accent, false);
+                });
+            }
+            let asns = countries["asns"].as_array().cloned().unwrap_or_default();
+            if !asns.is_empty() {
+                ui.add_space(10.0);
+                ui.label(RichText::new("Autonomous systems").size(12.0).strong().color(p.dim));
+                ui.add_space(4.0);
+                let max = asns.iter().map(|r| r["count"].as_u64().unwrap_or(0)).max().unwrap_or(1).max(1) as f32;
+                for row in asns.iter().take(10) {
+                    let count = row["count"].as_u64().unwrap_or(0);
+                    bar_row(
+                        ui,
+                        &format!("{}  {}", row["asn"].as_str().unwrap_or("?"), row["name"].as_str().unwrap_or("")),
+                        &format!("x{count}"),
+                        count as f32 / max,
+                        p.accent2,
+                        false,
+                    );
+                }
+            }
+        });
+    }
+
+    // ---- Configure ----------------------------------------------------------
+    fn page_configure(&mut self, ui: &mut Ui) {
+        let p = pal();
+        section_sub(ui, "Filtering modules", Some("Choose which protection modules are armed. Port-53 hijack follows DNS being enabled."), |ui| {
+            let modes = [
+                ("both", "DNS + Firewall", "Full protection: DNS filtering plus per-app iptables rules", p.good),
+                ("dns", "DNS only", "Filter and block domains without touching the firewall", p.accent),
+                ("firewall", "Firewall only", "Per-app blocking and proxy redirect without DNS filtering", p.warn),
+            ];
+            card_grid(ui, modes.len(), 260.0, 3, |ui, i| {
+                let (mode, title, desc, color) = modes[i];
+                let active = self.snapshot.mode() == mode;
+                let resp = Frame::new()
+                    .fill(if active { alpha(color, 20) } else { p.card2 })
+                    .stroke(Stroke::new(1.0, if active { color } else { p.border }))
+                    .corner_radius(11)
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                            ui.painter().circle_stroke(r.center(), 6.0, Stroke::new(1.5, if active { color } else { p.mute }));
+                            if active {
+                                ui.painter().circle_filled(r.center(), 3.2, color);
+                            }
+                            ui.vertical(|ui| {
+                                ui.add(egui::Label::new(RichText::new(title).strong().size(13.0).color(if active { color } else { p.text })).wrap());
+                                ui.add(egui::Label::new(RichText::new(desc).size(11.0).color(p.dim)).wrap());
+                            });
+                        });
+                    })
+                    .response
+                    .interact(Sense::click());
+                if resp.clicked() && !active {
+                    self.send("POST", "/api/mode", Some(json!({"mode": mode})));
+                }
+            });
+        });
+
+        section_sub(ui, "Appearance & settings", Some("Theme is applied live on save; listen address changes need a daemon restart"), |ui| {
+            ui.label(RichText::new("Theme").size(12.0).strong().color(p.dim));
+            ui.add_space(6.0);
+            let themes = THEMES;
+            let ctx_clone = ui.ctx().clone();
+            let mut picked: Option<String> = None;
+            let current_theme = self.settings_theme.clone();
+            card_grid(ui, themes.len(), 170.0, 4, |ui, i| {
+                let name = themes[i];
+                let concrete = if name == "system" { "dark" } else { name };
+                let tp = Palette::from_name(concrete);
+                let selected = current_theme == name;
+                let label = match name {
+                    "system" => "System (auto)",
+                    other => other,
+                };
+                let resp = Frame::new()
+                    .fill(p.card2)
+                    .stroke(Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { p.accent } else { p.border }))
+                    .corner_radius(10)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let (preview, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
+                        let painter = ui.painter_at(preview);
+                        painter.rect_filled(preview, CornerRadius::same(6), tp.bg);
+                        painter.rect_filled(
+                            Rect::from_min_size(preview.min + egui::vec2(4.0, 5.0), egui::vec2(14.0, 24.0)),
+                            CornerRadius::same(3),
+                            tp.sidebar,
+                        );
+                        painter.rect_filled(
+                            Rect::from_min_size(preview.min + egui::vec2(22.0, 5.0), egui::vec2(preview.width() - 28.0, 10.0)),
+                            CornerRadius::same(3),
+                            tp.card,
+                        );
+                        painter.rect_filled(
+                            Rect::from_min_size(preview.min + egui::vec2(22.0, 19.0), egui::vec2((preview.width() - 40.0) * 0.55, 8.0)),
+                            CornerRadius::same(3),
+                            tp.accent,
+                        );
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::Label::new(RichText::new(label).size(11.5).color(if selected { p.accent } else { p.text })).wrap());
+                            if selected {
+                                let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                                icons::draw_icon(&ui.painter_at(r), r, Icon::Check, p.accent);
+                            }
+                        });
+                    })
+                    .response
+                    .interact(Sense::click());
+                if resp.clicked() {
+                    picked = Some(name.to_string());
+                }
+            });
+            if let Some(name) = picked {
+                self.settings_theme = name.clone();
+                self.settings_dirty = true;
+                // Preview immediately for instant feedback.
+                let resolved = theme::resolve_name(&ctx_clone, &name);
+                theme::apply(&ctx_clone, resolved);
+                self.applied_resolved = resolved.to_string();
+                self.applied_theme = name;
+            }
+            ui.add_space(5.0);
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if switch(ui, &mut self.settings_start_protected).changed() {
+                    self.settings_dirty = true;
+                }
+                ui.label(RichText::new("Start protected when the daemon launches").size(12.5).color(p.text));
+                ui.add_space(8.0);
+                if ui.add(primary_button("Save settings")).clicked() {
+                    self.settings_dirty = false;
+                    self.send(
+                        "POST",
+                        "/api/settings",
+                        Some(json!({
+                            "theme": self.settings_theme,
+                            "start_protected": self.settings_start_protected
+                        })),
+                    );
+                }
+            });
+            ui.add_space(8.0);
+            let settings = self.snapshot.settings.clone();
+            info_grid(ui, |ui| {
+                kv(ui, "API listen", settings["listen"].as_str().unwrap_or("?"));
+                kv(ui, "Dry-run", if settings["dry_run"].as_bool().unwrap_or(false) { "yes" } else { "no" });
+                kv(ui, "Token hint", settings["token_hint"].as_str().unwrap_or("?"));
+            });
+        });
+
+        section_sub(ui, "Configuration backup (export / import)", Some("Exported JSON never contains the API token. Import keeps settings.listen unchanged."), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(secondary_button("Load current config")).clicked() {
+                    match rethink_core::client::call("GET", "/api/config", None) {
+                        Ok(v) => self.import_text = serde_json::to_string_pretty(&v).unwrap_or_default(),
+                        Err(e) => self.toast = Some(Toast { text: e, ok: false, at: Instant::now() }),
+                    }
+                }
+                if ui.add(primary_button("Import config")).clicked() {
+                    match serde_json::from_str::<Value>(&self.import_text) {
+                        Ok(v) => self.send("POST", "/api/config", Some(v)),
+                        Err(e) => self.toast = Some(Toast { text: format!("Invalid JSON: {e}"), ok: false, at: Instant::now() }),
+                    }
+                }
+                if ui.add(secondary_button("Copy JSON")).clicked() {
+                    ui.ctx().copy_text(self.import_text.clone());
+                    self.toast("Config JSON copied", true);
+                }
+            });
+            ui.add_space(6.0);
+            ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut self.import_text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(12)
+                        .hint_text("Load current config or paste exported JSON here"),
+                );
+            });
+        });
+
+        section(ui, "Configure hub", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (page, label) in [
+                    (Page::Firewall, "Firewall & apps"),
+                    (Page::Dns, "DNS & blocklists"),
+                    (Page::Bypass, "Fortinet bypass"),
+                    (Page::Proxy, "Proxy & tunnels"),
+                    (Page::Stats, "Statistics"),
+                    (Page::About, "About"),
+                ] {
+                    if ui.add(secondary_button(label)).clicked() {
+                        self.page = page;
+                    }
+                }
+            });
+        });
+    }
+
+    // ---- About --------------------------------------------------------------
+    fn page_about(&mut self, ui: &mut Ui) {
+        let p = pal();
+        let st = self.snapshot.status.clone();
+        let settings = self.snapshot.settings.clone();
+        Frame::new()
+            .fill(alpha(p.accent, 16))
+            .stroke(Stroke::new(1.0, alpha(p.accent, 110)))
+            .corner_radius(16)
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (logo, _) = ui.allocate_exact_size(egui::vec2(54.0, 54.0), Sense::hover());
+                    ui.painter().rect_filled(logo, CornerRadius::same(15), alpha(p.accent, 34));
+                    icons::draw_icon(&ui.painter_at(logo), logo.shrink(14.0), Icon::Logo, p.accent);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Rethink Root — Rust edition").size(18.0).strong().color(p.text));
+                        ui.label(
+                            RichText::new("System-wide DNS firewall, per-app blocker, transparent proxy and Fortinet-bypass toolkit — modelled after the RethinkDNS Android app.")
+                                .color(p.dim)
+                                .size(12.5),
+                        );
+                    });
+                });
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    pill(ui, &format!("v{}", st["version"].as_str().unwrap_or("?")), p.accent);
+                    pill(ui, "Rust workspace", p.accent2);
+                    pill(ui, "Zero-Python runtime", p.good);
+                    pill(ui, if settings["dry_run"].as_bool().unwrap_or(false) { "dry-run" } else { "live" }, p.warn);
+                });
+            });
+        ui.add_space(12.0);
+
+        two_pane(ui, |ui, pane| match pane {
+            0 => section(ui, "Runtime", |ui| {
+                info_grid(ui, |ui| {
+                    kv(ui, "Daemon version", st["version"].as_str().unwrap_or("?"));
+                    kv(ui, "Running as", st["running_as"].as_str().unwrap_or("?"));
+                    kv(ui, "Uptime", &fmt_uptime(st["uptime_s"].as_i64().unwrap_or(0)));
+                    kv(ui, "Mode", st["mode"].as_str().unwrap_or("?"));
+                    kv(ui, "Protected", if st["protected"].as_bool().unwrap_or(false) { "yes" } else { "no" });
+                    kv(ui, "Kernel", st["host"]["kernel"].as_str().unwrap_or("?"));
+                    kv(ui, "OS", st["host"]["os"].as_str().unwrap_or("?"));
+                });
+            }),
+            _ => section(ui, "Daemon settings", |ui| {
+                info_grid(ui, |ui| {
+                    kv(ui, "Listen", settings["listen"].as_str().unwrap_or("?"));
+                    kv(ui, "Dry-run", if settings["dry_run"].as_bool().unwrap_or(false) { "yes" } else { "no" });
+                    kv(ui, "Token hint", settings["token_hint"].as_str().unwrap_or("?"));
+                    kv(ui, "Theme", settings["theme"].as_str().unwrap_or("dark"));
+                    kv(ui, "Start protected", if settings["start_protected"].as_bool().unwrap_or(true) { "yes" } else { "no" });
+                });
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("The API token is stored in the config directory with mode 0640 and rotated from the CLI.")
+                            .size(11.5)
+                            .color(p.dim),
+                    )
+                    .wrap(),
+                );
+            }),
+        });
+
+        section(ui, "Web UI & CLI", |ui| {
+            let url = rethink_core::client::ui_url();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&url).monospace().size(12.0).color(p.text));
+                if ui.add(primary_button("Open web UI in browser")).clicked() {
+                    let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                }
+                if ui.add(secondary_button("Copy URL")).clicked() {
+                    ui.ctx().copy_text(url.clone());
+                    self.toast("UI URL copied", true);
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("rethinkctl status | on | off | block <domain> | bypass probe | bypass activate | proxy-import <file> | proxy-test")
+                    .size(12.0)
+                    .monospace()
+                    .color(p.dim),
+            );
+        });
+
+        section(ui, "Shortcuts & headless testing", |ui| {
+            card_grid(ui, 2, 220.0, 2, |ui, i| {
+                ui.horizontal_wrapped(|ui| match i {
+                    0 => {
+                        pill(ui, "Ctrl+R / F5", p.accent2);
+                        ui.label(RichText::new("refresh now").size(12.5).color(p.dim));
+                    }
+                    _ => {
+                        pill(ui, "Ctrl+1…9", p.accent2);
+                        ui.label(RichText::new("jump between pages").size(12.5).color(p.dim));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Headless self-test: rethink-app --selftest 5 — verifies API connectivity and every page's data without opening a window.")
+                    .size(12.5)
+                    .color(p.dim),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Bypass stays standards-based: encrypted DNS + user-controlled proxy. It does not exploit FortiGate vulnerabilities and cannot defeat full TLS deep inspection or default-deny egress.")
+                    .size(11.5)
+                    .color(p.warn),
+            );
+        });
+    }
+}

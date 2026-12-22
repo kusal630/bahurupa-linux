@@ -1,0 +1,679 @@
+//! rethinkctl — control the rethinkd daemon from a terminal.
+
+use rethink_core::client::{call, call_timeout, config_path, ui_url};
+use rethink_core::config::random_token;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::time::Duration;
+
+fn usage() {
+    println!(
+        "rethinkctl — Control Rethink Root (Linux)\n\n\
+         USAGE:\n  rethinkctl [COMMAND] [OPTIONS]\n\n\
+         COMMANDS:\n  status                          daemon status (default)
+  setup [--standard] [--dry-run]  install + enable at boot with admin prompt (falls back to limited standard mode)
+  autostart on|off|status         per-user login autostart for standard mode
+  on | off                        enable/disable protection\n  block <domain>                  block a domain\n  allow <domain>                  allow a domain (overrides lists)\n  unblock <domain>                remove a per-domain rule\n  app list                        list apps\n  app block|allow|reset <uid>     per-app firewall rule\n  set-policy allow|block          default app policy\n  list                            show blocklists\n  refresh                         re-download enabled lists\n  test <domain>                   check a domain against the rules\n  dns                             show DNS settings\n  upstream <type> [url]           set upstream (system|doh|dot|plain)\n  blockmode [mode]                show/set blocked reply (sinkhole|nxdomain|servfail|refused)\n  mode [both|dns|firewall]        show/set filtering modules\n  proxy                           show proxy settings + imported profiles\n  proxy-set <type> <host> <port> [user]\n  proxy-on | proxy-off\n  proxy-import <file|-> [--activate] [--replace]\n  proxy-import --url <url> [--activate] [--replace]\n  proxy-use <index>               activate an imported profile\n  proxy-remove <index>            delete an imported profile\n  proxy-test [host:port] [--index N]  test CONNECT/SOCKS5 tunnel\n  log [-n N]                      tail the DNS query log\n  bypass                          show Fortinet bypass status\n  bypass on|off                   enable/disable bypass profile\n  bypass probe [--full] [--apply] probe DoH/DoT endpoints\n  bypass activate                 probe (if needed) and apply bypass\n  bypass set <key> <value>        update a bypass setting\n  ui [--open]                     print (and optionally open) the web UI URL\n  token [--rotate]                show or rotate the API token\n"
+    );
+}
+
+fn get<'a>(args: &'a [String], index: usize) -> Result<&'a str, String> {
+    args.get(index)
+        .map(|s| s.as_str())
+        .ok_or_else(|| format!("missing argument at position {}", index + 1))
+}
+
+fn run(args: &[String]) -> Result<i32, String> {
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("status");
+    match cmd {
+        "help" | "-h" | "--help" => {
+            usage();
+            Ok(0)
+        }
+        "status" => {
+            let s = call("GET", "/api/status", None)?;
+            let dns = &s["dns"];
+            let fw = &s["firewall"];
+            let px = &s["proxy"];
+            println!(
+                "rethinkd {}  uptime {}s  running as {}",
+                s["version"].as_str().unwrap_or("?"),
+                s["uptime_s"].as_i64().unwrap_or(0),
+                s["running_as"].as_str().unwrap_or("?")
+            );
+            println!(
+                "protection : {}",
+                if s["protected"].as_bool().unwrap_or(false) { "ON" } else { "OFF" }
+            );
+            let privileged = s["privileged"].as_bool().unwrap_or(false);
+            if s["dry_run"].as_bool().unwrap_or(false) {
+                println!("privilege  : dry-run (rules generated, not applied)");
+            } else if privileged {
+                println!("privilege  : administrator mode (firewall + port 53 available)");
+            } else {
+                println!("privilege  : standard mode (limited: firewall and port 53 need admin rights)");
+            }
+            println!(
+                "dns        : {} queries, {} blocked ({}%), upstream {} → {}",
+                dns["queries"].as_u64().unwrap_or(0),
+                dns["blocked"].as_u64().unwrap_or(0),
+                dns["block_rate"].as_f64().unwrap_or(0.0),
+                dns["upstream"].as_str().unwrap_or("?"),
+                dns["upstream_url"].as_str().unwrap_or("?")
+            );
+            println!(
+                "firewall   : {}, policy {}, {} app(s) blocked",
+                if fw["enabled"].as_bool().unwrap_or(false) { "active" } else { "inactive" },
+                fw["policy"].as_str().unwrap_or("?"),
+                fw["apps_blocked"].as_u64().unwrap_or(0)
+            );
+            if px["enabled"].as_bool().unwrap_or(false) {
+                println!("proxy      : on → {}", px["endpoint"].as_str().unwrap_or("?"));
+            } else {
+                println!("proxy      : off");
+            }
+            if let Some(err) = fw["error"].as_str() {
+                println!("warning    : {err}");
+            }
+            Ok(0)
+        }
+        "setup" => {
+            let dry = args.iter().any(|a| a == "--dry-run");
+            let force_standard = args.iter().any(|a| a == "--standard");
+            let Some(bin) = find_rethinkd() else {
+                return Err("rethinkd binary not found (install the package or build the workspace)".into());
+            };
+            let cfg = config_path();
+            if dry && !force_standard {
+                let status = std::process::Command::new(&bin)
+                    .args(["--install-system", "--enable", "--dry-run"])
+                    .status()
+                    .map_err(|e| format!("run {}: {e}", bin.display()))?;
+                if !status.success() {
+                    return Err("install plan failed".into());
+                }
+                println!("setup plan: if you approve the admin prompt, rethinkd installs the system service and enables it at boot.");
+                println!("If declined, it falls back to standard (limited) mode with a per-user login autostart.");
+                return Ok(0);
+            }
+            if !force_standard {
+                if let Some(pkexec) = which("pkexec") {
+                    println!("Requesting administrator permission to install the system service at boot...");
+                    let status = std::process::Command::new(&pkexec)
+                        .arg(&bin)
+                        .args(["--install-system", "--enable"])
+                        .status();
+                    match status {
+                        Ok(st) if st.success() => {
+                            println!("Administrator mode enabled: rethinkd runs as a system service and starts at boot.");
+                            return Ok(0);
+                        }
+                        Ok(_) => {
+                            println!("Administrator permission was not granted — falling back to standard (limited) mode.");
+                        }
+                        Err(e) => {
+                            println!("Could not request administrator permission ({e}) — falling back to standard (limited) mode.");
+                        }
+                    }
+                } else {
+                    println!("pkexec/polkit is not available — falling back to standard (limited) mode.");
+                }
+            }
+            let status = std::process::Command::new(&bin)
+                .arg("--install-user-autostart")
+                .arg("--enable")
+                .arg("--config")
+                .arg(&cfg)
+                .status()
+                .map_err(|e| format!("run {}: {e}", bin.display()))?;
+            if !status.success() {
+                return Err("standard-mode autostart failed".into());
+            }
+            println!("Rethink Root will start at login in standard mode. Firewall rules and port-53 hijack need administrator mode (run `rethinkctl setup` again to approve it).");
+            Ok(0)
+        }
+        "autostart" => {
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+            let base = std::env::var("XDG_CONFIG_HOME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::var("HOME").ok().map(|h| std::path::PathBuf::from(h).join(".config")))
+                .unwrap_or_else(|| std::path::PathBuf::from(".config"));
+            let unit = base.join("systemd/user/rethinkd.service");
+            let desktop = base.join("autostart/rethink-root-daemon.desktop");
+            let system_unit = ["/lib/systemd/system/rethinkd.service", "/usr/lib/systemd/system/rethinkd.service", "/etc/systemd/system/rethinkd.service"]
+                .iter()
+                .find(|p| std::path::Path::new(p).is_file())
+                .map(|p| p.to_string());
+            match sub {
+                "status" => {
+                    println!("system service unit : {}", system_unit.unwrap_or_else(|| "not installed".into()));
+                    println!("user service unit   : {}", if unit.is_file() { unit.display().to_string() } else { "not installed".into() });
+                    println!("XDG autostart       : {}", if desktop.is_file() { desktop.display().to_string() } else { "not installed".into() });
+                    Ok(0)
+                }
+                "on" => {
+                    let bin = find_rethinkd().ok_or_else(|| "rethinkd binary not found".to_string())?;
+                    let status = std::process::Command::new(&bin)
+                        .args(["--install-user-autostart", "--enable", "--config"])
+                        .arg(config_path())
+                        .status()
+                        .map_err(|e| format!("run {}: {e}", bin.display()))?;
+                    if status.success() { Ok(0) } else { Err("autostart on failed".into()) }
+                }
+                "off" => {
+                    let _ = std::process::Command::new("systemctl")
+                        .args(["--user", "disable", "--now", "rethinkd.service"])
+                        .status();
+                    let _ = std::fs::remove_file(&unit);
+                    let _ = std::fs::remove_file(&desktop);
+                    println!("per-user autostart disabled");
+                    Ok(0)
+                }
+                other => Err(format!("unknown autostart command: {other} (use on|off|status)")),
+            }
+        }
+        "ui" => {
+            let url = ui_url();
+            println!("{url}");
+            if args.iter().any(|a| a == "--open")
+                && (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some())
+            {
+                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+            }
+            Ok(0)
+        }
+        "token" => {
+            if args.iter().any(|a| a == "--rotate") {
+                // Touch the API so a live daemon is required, as before.
+                call("POST", "/api/settings", Some(&json!({})))?;
+                let token_file = config_path()
+                    .parent()
+                    .map(|p| p.join("token"))
+                    .unwrap_or_else(|| std::path::PathBuf::from("token"));
+                let new_token = random_token(24);
+                std::fs::write(&token_file, format!("{new_token}\n")).map_err(|e| format!("write token: {e}"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o640));
+                }
+                println!("token rotated — run `rethinkctl ui` again");
+            } else {
+                println!("{}", ui_url());
+            }
+            Ok(0)
+        }
+        "on" | "off" => {
+            call("POST", "/api/protected", Some(&json!({"on": cmd == "on"})))?;
+            println!("protection {}", if cmd == "on" { "enabled" } else { "disabled" });
+            Ok(0)
+        }
+        "block" | "allow" => {
+            let domain = get(args, 1)?;
+            call("POST", "/api/dns/domain", Some(&json!({"domain": domain, "action": cmd})))?;
+            println!("{} {domain}", if cmd == "block" { "blocked" } else { "allowed" });
+            Ok(0)
+        }
+        "unblock" => {
+            let domain = get(args, 1)?;
+            call("DELETE", &format!("/api/dns/domain/{domain}"), None)?;
+            println!("removed rule for {domain}");
+            Ok(0)
+        }
+        "app" => {
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("list");
+            if sub == "list" {
+                let data = call("GET", "/api/apps", None)?;
+                println!("policy: {}", data["policy"].as_str().unwrap_or("?"));
+                let apps = data["apps"].as_array().cloned().unwrap_or_default();
+                for app in apps.iter().take(40) {
+                    let explicit = if app["explicit"].as_bool().unwrap_or(false) { " *" } else { "" };
+                    println!(
+                        "  {:>6}  {:<20} {:<6} conns={}{}",
+                        app["uid"].as_u64().unwrap_or(0),
+                        app["name"].as_str().unwrap_or("?"),
+                        app["action"].as_str().unwrap_or("?"),
+                        app["conns"].as_u64().unwrap_or(0),
+                        explicit
+                    );
+                }
+                if apps.len() > 40 {
+                    println!("  … {} more", apps.len() - 40);
+                }
+                return Ok(0);
+            }
+            let uid: u32 = get(args, 2)?.parse().map_err(|_| "uid must be a number".to_string())?;
+            match sub {
+                "reset" => call("DELETE", &format!("/api/apps/{uid}"), None)?,
+                "block" | "allow" => call("POST", "/api/apps", Some(&json!({"uid": uid, "action": sub})))?,
+                other => return Err(format!("unknown app command: {other} (use list|block|allow|reset)")),
+            };
+            println!("app uid {uid}: {sub}");
+            Ok(0)
+        }
+        "set-policy" => {
+            let value = get(args, 1)?;
+            if value != "allow" && value != "block" {
+                return Err("policy must be allow|block".into());
+            }
+            call("POST", "/api/policy", Some(&json!({"policy": value})))?;
+            println!("default policy: {value}");
+            Ok(0)
+        }
+        "list" => {
+            let data = call("GET", "/api/blocklists", None)?;
+            for cat in data["categories"].as_array().cloned().unwrap_or_default() {
+                let mark = if cat["enabled"].as_bool().unwrap_or(false) { "x" } else { " " };
+                let err = cat["last_error"]
+                    .as_str()
+                    .map(|e| format!("  ! {e}"))
+                    .unwrap_or_default();
+                println!(
+                    " [{mark}] {:<10} {:>8} domains{err}",
+                    cat["id"].as_str().unwrap_or("?"),
+                    cat["domains"].as_u64().unwrap_or(0)
+                );
+            }
+            for entry in data["custom"].as_array().cloned().unwrap_or_default() {
+                let mark = if entry["enabled"].as_bool().unwrap_or(false) { "x" } else { " " };
+                let err = entry["last_error"]
+                    .as_str()
+                    .map(|e| format!("  ! {e}"))
+                    .unwrap_or_default();
+                println!(
+                    " [{mark}] {} ({} domains){err}",
+                    entry["url"].as_str().unwrap_or("?"),
+                    entry["domains"].as_u64().unwrap_or(0)
+                );
+            }
+            println!(
+                "total: {} domains from {} lists",
+                data["totals"]["domains"].as_u64().unwrap_or(0),
+                data["totals"]["enabled"].as_u64().unwrap_or(0)
+            );
+            Ok(0)
+        }
+        "refresh" => {
+            let result = call_timeout("POST", "/api/blocklists/refresh", Some(&json!({})), Duration::from_secs(300))?;
+            println!(
+                "refreshed {} categories, {} domains",
+                result["categories"].as_u64().unwrap_or(0),
+                result["domains"].as_u64().unwrap_or(0)
+            );
+            Ok(0)
+        }
+        "test" => {
+            let domain = get(args, 1)?;
+            let result = call("POST", "/api/blocklists/test", Some(&json!({"domain": domain})))?;
+            let verdict = if result["blocked"].as_bool().unwrap_or(false) { "BLOCKED" } else { "allowed" };
+            println!(
+                "{domain}: {verdict} ({})",
+                result["reason"].as_str().unwrap_or("null")
+            );
+            Ok(0)
+        }
+        "dns" => {
+            let data = call("GET", "/api/dns", None)?;
+            println!(
+                "upstream : {} {}",
+                data["upstream"]["type"].as_str().unwrap_or("?"),
+                data["upstream"]["url"].as_str().unwrap_or("")
+            );
+            println!(
+                "hijack   : {}  listen {}",
+                if data["hijack"].as_bool().unwrap_or(false) { "on" } else { "off" },
+                data["listen"].as_str().unwrap_or("?")
+            );
+            println!(
+                "queries  : {} total, {} blocked",
+                data["queries"].as_u64().unwrap_or(0),
+                data["blocked"].as_u64().unwrap_or(0)
+            );
+            println!(
+                "overrides: {} blocked, {} allowed",
+                data["block"].as_array().map(|a| a.len()).unwrap_or(0),
+                data["allow"].as_array().map(|a| a.len()).unwrap_or(0)
+            );
+            Ok(0)
+        }
+        "upstream" => {
+            let kind = get(args, 1)?;
+            if !matches!(kind, "system" | "doh" | "dot" | "plain") {
+                return Err("upstream type must be system|doh|dot|plain".into());
+            }
+            let url = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            call("POST", "/api/dns/upstream", Some(&json!({"type": kind, "url": url})))?;
+            println!("upstream set to {} {}", kind, url);
+            Ok(0)
+        }
+        "blockmode" => {
+            if let Some(mode) = args.get(1) {
+                let result = call("POST", "/api/dns/blockmode", Some(&json!({"mode": mode})))?;
+                println!("block mode: {}", result["block_mode"].as_str().unwrap_or("?"));
+            } else {
+                let data = call("GET", "/api/dns", None)?;
+                println!("block mode: {}", data["block_mode"].as_str().unwrap_or("?"));
+            }
+            Ok(0)
+        }
+        "mode" => {
+            if let Some(mode) = args.get(1) {
+                let result = call("POST", "/api/mode", Some(&json!({"mode": mode})))?;
+                println!("mode: {}", result["mode"].as_str().unwrap_or("?"));
+            } else {
+                let status = call("GET", "/api/status", None)?;
+                println!("mode: {}", status["mode"].as_str().unwrap_or("?"));
+            }
+            Ok(0)
+        }
+        "proxy" => {
+            let data = call("GET", "/api/proxy", None)?;
+            println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            Ok(0)
+        }
+        "proxy-set" => {
+            let kind = get(args, 1)?;
+            if !matches!(kind, "http" | "socks5" | "https" | "socks5s") {
+                return Err("type must be http|socks5|https|socks5s".into());
+            }
+            let host = get(args, 2)?;
+            let port: u16 = get(args, 3)?.parse().map_err(|_| "port must be a number".to_string())?;
+            let user = args.get(4).map(|s| s.as_str()).unwrap_or("");
+            call(
+                "POST",
+                "/api/proxy",
+                Some(&json!({"type": kind, "host": host, "port": port, "username": user})),
+            )?;
+            println!("proxy set: {kind}://{host}:{port}");
+            Ok(0)
+        }
+        "proxy-on" | "proxy-off" => {
+            call("POST", "/api/proxy/toggle", Some(&json!({"enabled": cmd == "proxy-on"})))?;
+            println!("proxy {}", if cmd == "proxy-on" { "enabled" } else { "disabled" });
+            Ok(0)
+        }
+        "proxy-import" => {
+            use std::io::Read;
+            let mut url: Option<String> = None;
+            let mut source: Option<String> = None;
+            let mut activate = false;
+            let mut replace = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--url" => {
+                        i += 1;
+                        url = Some(get(args, i)?.to_string());
+                    }
+                    "--activate" => activate = true,
+                    "--replace" => replace = true,
+                    "--text" => {
+                        i += 1;
+                        source = Some(get(args, i)?.to_string());
+                    }
+                    other if source.is_none() && url.is_none() => source = Some(other.to_string()),
+                    other => return Err(format!("unexpected argument: {other}")),
+                }
+                i += 1;
+            }
+            let payload = if let Some(url) = url {
+                json!({"url": url, "activate": activate, "replace": replace})
+            } else {
+                let spec = source.ok_or_else(|| "provide a file, '-', --text or --url".to_string())?;
+                let text = if spec == "-" {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf).map_err(|e| e.to_string())?;
+                    buf
+                } else if spec.contains("://") && !spec.contains('\n') {
+                    // Allow proxy URIs on the command line too.
+                    spec
+                } else {
+                    std::fs::read_to_string(&spec).map_err(|e| format!("read {spec}: {e}"))?
+                };
+                json!({"text": text, "activate": activate, "replace": replace})
+            };
+            let data = call_timeout("POST", "/api/proxy/import", Some(&payload), Duration::from_secs(20))?;
+            println!(
+                "imported {} proxies ({} saved, {} added)",
+                data["imported"].as_u64().unwrap_or(0),
+                data["total"].as_u64().unwrap_or(0),
+                data["added"].as_u64().unwrap_or(0)
+            );
+            for p in data["profiles"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "  [{}] {} {}://{}:{} {}{}",
+                    p["index"].as_u64().unwrap_or(0),
+                    p["name"].as_str().unwrap_or("?"),
+                    p["type"].as_str().unwrap_or("?"),
+                    p["host"].as_str().unwrap_or("?"),
+                    p["port"].as_u64().unwrap_or(0),
+                    if p["username"].as_str().map(|s| !s.is_empty()).unwrap_or(false) {
+                        format!("user={}", p["username"].as_str().unwrap_or(""))
+                    } else {
+                        String::new()
+                    },
+                    if p["active"].as_bool().unwrap_or(false) { "  *ACTIVE*" } else { "" }
+                );
+            }
+            Ok(0)
+        }
+        "proxy-use" => {
+            let index: u64 = get(args, 1)?.parse().map_err(|_| "index must be a number".to_string())?;
+            let data = call("POST", "/api/proxy/use", Some(&json!({"index": index})))?;
+            println!(
+                "using {}://{}:{}",
+                data["type"].as_str().unwrap_or("?"),
+                data["host"].as_str().unwrap_or("?"),
+                data["port"].as_u64().unwrap_or(0)
+            );
+            Ok(0)
+        }
+        "proxy-remove" => {
+            let index: u64 = get(args, 1)?.parse().map_err(|_| "index must be a number".to_string())?;
+            let data = call("DELETE", &format!("/api/proxy/profile/{index}"), None)?;
+            println!("removed profile {index} ({} remaining)", data["profile_count"].as_u64().unwrap_or(0));
+            Ok(0)
+        }
+        "proxy-test" => {
+            let mut target: Option<String> = None;
+            let mut index: Option<u64> = None;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--index" {
+                    i += 1;
+                    index = Some(get(args, i)?.parse().map_err(|_| "index must be a number".to_string())?);
+                } else if target.is_none() {
+                    target = Some(args[i].clone());
+                } else {
+                    return Err(format!("unexpected argument: {}", args[i]));
+                }
+                i += 1;
+            }
+            let mut payload = json!({});
+            if let Some(t) = target {
+                payload["target"] = json!(t);
+            }
+            if let Some(idx) = index {
+                payload["index"] = json!(idx);
+            }
+            let data = call_timeout("POST", "/api/proxy/test", Some(&payload), Duration::from_secs(15))?;
+            if data["ok"].as_bool().unwrap_or(false) {
+                println!("{}", data["detail"].as_str().unwrap_or("tunnel OK"));
+                println!("endpoint: {}", data["endpoint"].as_str().unwrap_or("?"));
+                println!("target  : {}", data["target"].as_str().unwrap_or("?"));
+                println!("elapsed : {} ms", data["elapsed_ms"].as_u64().unwrap_or(0));
+                Ok(0)
+            } else {
+                Err(data["error"].as_str().unwrap_or("proxy tunnel failed").to_string())
+            }
+        }
+        "log" => {
+            let mut limit = 20usize;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "-n" {
+                    i += 1;
+                    if let Some(v) = args.get(i) {
+                        limit = v.parse().unwrap_or(20);
+                    }
+                }
+                i += 1;
+            }
+            let data = call("GET", "/api/dns", None)?;
+            for entry in data["log"].as_array().cloned().unwrap_or_default().iter().take(limit) {
+                let flag = if entry["blocked"].as_bool().unwrap_or(false) { "BLOCK" } else { "allow" };
+                println!(
+                    "{}  {:<5} {:<5} {}  {}",
+                    entry["t"].as_i64().unwrap_or(0),
+                    flag,
+                    entry["type"].as_str().unwrap_or("?"),
+                    entry["name"].as_str().unwrap_or("?"),
+                    entry["reason"].as_str().unwrap_or("")
+                );
+            }
+            Ok(0)
+        }
+        "bypass" => {
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+            match sub {
+                "status" => {
+                    let data = call("GET", "/api/bypass", None)?;
+                    print_bypass(&data);
+                    Ok(0)
+                }
+                "on" => {
+                    let data = call_timeout("POST", "/api/bypass/activate", Some(&json!({})), Duration::from_secs(120))?;
+                    println!("bypass profile: {}", if data["active"].as_bool().unwrap_or(false) { "ON" } else { "OFF" });
+                    print_bypass(&data);
+                    Ok(0)
+                }
+                "off" => {
+                    let data = call("POST", "/api/bypass/disable", Some(&json!({})))?;
+                    println!("bypass profile: {}", if data["active"].as_bool().unwrap_or(false) { "ON" } else { "OFF" });
+                    Ok(0)
+                }
+                "probe" => {
+                    let full = args.iter().any(|a| a == "--full");
+                    let apply = args.iter().any(|a| a == "--apply");
+                    let data = call_timeout(
+                        "POST",
+                        "/api/bypass/probe",
+                        Some(&json!({"full": full, "apply": apply})),
+                        Duration::from_secs(120),
+                    )?;
+                    print_bypass(&data);
+                    Ok(0)
+                }
+                "activate" => {
+                    let data = call_timeout("POST", "/api/bypass/activate", Some(&json!({})), Duration::from_secs(120))?;
+                    println!("bypass activated");
+                    print_bypass(&data);
+                    Ok(0)
+                }
+                "set" => {
+                    let key = get(args, 2)?;
+                    let value = get(args, 3)?;
+                    let parsed: Value = match key {
+                        "auto_select" | "probe_on_start" | "enabled" => json!(value == "true" || value == "1" || value == "on"),
+                        _ => json!(value),
+                    };
+                    let mut map = HashMap::new();
+                    map.insert(key, parsed);
+                    let mut obj = serde_json::Map::new();
+                    for (k, v) in map {
+                        obj.insert(k.to_string(), v);
+                    }
+                    let data = call("POST", "/api/bypass", Some(&Value::Object(obj)))?;
+                    println!("bypass updated");
+                    print_bypass(&data);
+                    Ok(0)
+                }
+                other => Err(format!("unknown bypass command: {other}")),
+            }
+        }
+        other => Err(format!("unknown command: {other} (try `rethinkctl --help`)")),
+    }
+}
+
+fn print_bypass(data: &Value) {
+    let cfg = &data["config"];
+    println!("bypass enabled : {}", data["active"].as_bool().unwrap_or(false));
+    println!(
+        "prefer         : {}  provider {}",
+        cfg["prefer"].as_str().unwrap_or("?"),
+        cfg["provider"].as_str().unwrap_or("?")
+    );
+    println!("last selected  : {}", cfg["last_selected"].as_str().unwrap_or("—"));
+    println!(
+        "encrypted DNS  : {} {}",
+        data["dns_upstream"]["type"].as_str().unwrap_or("?"),
+        data["dns_upstream"]["url"].as_str().unwrap_or("")
+    );
+    let probes = data["probes"].as_array().cloned().unwrap_or_default();
+    if !probes.is_empty() {
+        println!("probes:");
+        for probe in probes {
+            let mark = if probe["ok"].as_bool().unwrap_or(false) { "OK " } else { "ERR" };
+            let detail = if probe["ok"].as_bool().unwrap_or(false) {
+                format!("{} ms", probe["latency_ms"].as_f64().unwrap_or(0.0))
+            } else {
+                probe["error"].as_str().unwrap_or("failed").to_string()
+            };
+            println!(
+                "  [{mark}] {:<5} {:<12} {}  {}",
+                probe["kind"].as_str().unwrap_or("?"),
+                probe["provider"].as_str().unwrap_or("?"),
+                probe["url"].as_str().unwrap_or("?"),
+                detail
+            );
+        }
+    }
+    if let Some(selected) = data["selected"].as_object() {
+        println!(
+            "selected       : {} {}",
+            selected.get("kind").and_then(|v| v.as_str()).unwrap_or("?"),
+            selected.get("url").and_then(|v| v.as_str()).unwrap_or("?")
+        );
+    }
+}
+
+fn which(name: &str) -> Option<std::path::PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_rethinkd() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(path) = std::env::var("RETHINK_RETHINKD") {
+        if !path.trim().is_empty() {
+            candidates.push(std::path::PathBuf::from(path));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("rethinkd"));
+        }
+    }
+    candidates.push(std::path::PathBuf::from("/usr/bin/rethinkd"));
+    candidates.push(std::path::PathBuf::from("/usr/local/bin/rethinkd"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(code) => std::process::exit(code),
+        Err(err) => {
+            eprintln!("rethinkctl: {err}");
+            std::process::exit(1);
+        }
+    }
+}

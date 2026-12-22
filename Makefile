@@ -1,9 +1,12 @@
 #!/usr/bin/env make
-# Convenience wrapper around the stdlib test-suite and the packager.
-.PHONY: test smoke deb clean
+# Convenience wrapper around the Rust workspace build, tests and packager.
+.PHONY: build test smoke deb clean
+
+build:
+	cargo build --release -p rethinkd -p rethinkctl -p rethink-app
 
 test:
-	cd tests && python3 -m unittest discover -p "test_*.py" -v
+	cargo test --workspace
 
 smoke:
 	./packaging/smoke.sh
@@ -12,4 +15,5 @@ deb:
 	./packaging/build-deb.sh
 
 clean:
+	cargo clean
 	rm -rf dist src/*/__pycache__ src/*/*/__pycache__ tests/__pycache__

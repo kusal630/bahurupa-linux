@@ -1,24 +1,17 @@
-# Rethink Root — Linux edition
+# Rethink Root — Linux edition (Rust)
 
-**System-wide DNS firewall, per-app blocker and outbound proxy for your Linux desktop, driven by a native COSMIC/GTK app.**
+**System-wide DNS firewall, per-app blocker, transparent proxy and Fortinet/filtered-network bypass toolkit for Linux desktops — a native Rust workspace modelled after the RethinkDNS Android app.**
 
-Rethink Root runs *at the root level of the machine*: one daemon owns DNS for the whole
-system, installs three dedicated `iptables` chains for per-app policy, and can transparently
-push outbound TCP through your own HTTP/SOCKS5 proxy. Everything is controlled from the native
-GTK4/libadwaita app, from a local web UI on `127.0.0.1:8777`, or from the `rethinkctl` command line.
+Rethink Root runs one small daemon that can own DNS for the whole system, installs dedicated `iptables`/`ip6tables` chains for per-app policy, and transparently routes outbound TCP through your own HTTP/SOCKS5 or TLS-wrapped proxy. Everything is controlled from the native desktop app, the local web UI on `127.0.0.1:8777`, or the `rethinkctl` CLI.
 
-* Daemon: `rethinkd` — a single, dependency-free Python 3 process (stdlib only).
-* Desktop app: native GTK4 + libadwaita window (`rethink-app`, ships as its own launch entry) —
-  seven pages (Home, Firewall, DNS, Logs, Stats, Proxy, Settings) that mirror the RethinkDNS
-  Android app feature-for-feature, no browser required.
-* Web UI: vanilla HTML/CSS/JS served by the daemon itself — no CDN, no build step, no phone-home;
-  still available (and used automatically if the GTK bindings are missing).
-* Packaged as a `.deb`, runs under systemd with only `CAP_NET_ADMIN`,
-  `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`.
-* Apache-2.0 licensed.
+* **Daemon**: `rethinkd` — Rust binary (std threads + blocking I/O, no async runtime), ~2.7 MB stripped, about 4 MB idle RSS in standard mode; the GeoIP range table loads lazily only while the Statistics page is open.
+* **Desktop app**: `rethink-app` — native `eframe`/`egui` window (no browser, no Python/GTK bindings needed): Home, Firewall, DNS & Blocklists, Fortinet Bypass, Proxy, Logs & Activity, Statistics, Configure, About. Layouts adapt from a 360×320 tile through half/quarter/stacked COSMIC/Pop!_OS tilings to full screen.
+* **Web UI**: embedded vanilla HTML/CSS/JS served by the daemon itself — no CDN, no build step, works offline.
+* **CLI**: `rethinkctl` — terminal parity for every feature including `bypass`.
+* **Packaging**: `.deb` + systemd unit running with only `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, AppStream metainfo, desktop/icon assets and a Flatpak standard-mode manifest for COSMIC Store/Flathub metadata review.
+* Apache-2.0 licensed. No Python runtime is required by the Rust binaries.
 
-Looking for Android? That lives in
-[`rethink-root-level-android`](https://github.com/kusal630/rethink-root-level-android).
+> The earlier Python implementation under `src/` and `bin/` is kept untouched as a reference; the Rust workspace in `crates/` is the shipping implementation.
 
 ---
 
@@ -26,159 +19,161 @@ Looking for Android? That lives in
 
 | Layer | How | What you get |
 | --- | --- | --- |
-| **DNS filtering** | UDP+TCP server on `127.0.0.1:5300` (+ `127.0.0.42:53` when privileged), all port-53 traffic nat-redirected into it | ad / tracker / malware / social / gambling / adult / crypto lists, per-domain block & allow, live query log |
-| **Per-app firewall** | `RETHINK_APPS` chain jumped from `OUTPUT`, matched on `owner --uid-owner` | allow-list or block-list policy, per-app packet & byte counters, app discovery from `/proc` |
-| **Transparent proxy** | `RETHINK_PROXY` chain REDIRECTs outbound TCP to a local listener, which dials out via your HTTP/SOCKS5 proxy | point the whole machine (or selected apps via bypass rules) at your own exit node |
-| **Activity** | in-memory, rolling hour | queries/min series, top blocked domains, DNS/firewall/proxy event feed |
+| **DNS filtering** | UDP+TCP server on `127.0.0.1:5300` (+ `127.0.0.42:53` when privileged), all port-53 traffic nat-redirected into it | ad / tracker / malware / social / gambling / adult / crypto lists, per-domain block & allow, sinkhole / NXDOMAIN / SERVFAIL / REFUSED replies, live query log |
+| **Encrypted DNS** | DoH (RFC 8484) + DoT (RFC 7858) over rustls with bootstrap IPs for well-known resolvers | system / plain / DoH / DoT upstreams; custom resolvers |
+| **Fortinet bypass** | Probes DoH/DoT/plain candidates, auto-selects the first working resolver, enables encrypted DNS + port-53 hijack; custom DoH/DoT endpoints | `rethinkctl bypass probe\|activate`, API and UI page; honest limitations listed in the app |
+| **Per-app firewall** | `RETHINK_APPS` chain jumped from `OUTPUT`, matched on `owner --uid-owner` | allow-list or block-list policy, per-app counters, app discovery from `/proc` |
+| **Transparent proxy** | `RETHINK_PROXY` chain REDIRECTs outbound TCP to a local listener which dials via your proxy | HTTP CONNECT, SOCKS5, and TLS-wrapped `https` / `socks5s` on TCP/443; LAN/domain bypass rules |
+| **Activity & stats** | in-memory rolling hour + 24h | queries/min series, top blocked domains, DNS/firewall/proxy event feed, GeoIP country/ASN stats |
 
-Everything is undoable: `rethinkctl off` (or the big switch in the UI) removes our jumps
-again and leaves the rest of your firewall untouched, because our rules only ever live in
-our own chains.
+Everything is undoable: `rethinkctl off` or the UI switch removes our chains/jumps and leaves the rest of your firewall untouched, because rules only live in our own chains.
 
-## Install
+## Build & test
+
+Requires Rust (1.85+; built with 1.95) and Cargo. X11 and Wayland clients are loaded dynamically by the GUI at runtime.
 
 ```bash
-sudo dpkg -i dist/rethinkd_0.1.4_amd64.deb   # from a release asset
-sudo apt-get install -f                       # if python3/iptables need pulling in
+cargo build --release -p rethinkd -p rethinkctl -p rethink-app
+cargo test --workspace        # core unit tests + live dry-run API/CLI/headless UI tests
+make smoke                    # boots dry-run daemon, checks API/UI/CLI/selftest, no display needed
+make deb                      # builds dist/rethinkd_<ver>_amd64.deb + source tarball + SHA256SUMS
 ```
 
-The postinst creates a locked-down `rethinkd` system user, enables `rethinkd.service`
-and adds *you* (the `sudo`-ing user) to the `rethinkd` group so you can read the API token.
-
-Then launch it — from your app grid (**Rethink Root** is the native window;
-**Rethink Root (Web UI)** opens the browser) or from a terminal:
+Unprivileged development:
 
 ```bash
-rethink-app                # native GTK4/libadwaita app
-rethink-root-ui            # opens http://127.0.0.1:8777/?token=…
-rethinkctl ui --open       # same, from the CLI
+TMP=/tmp/rethink-dev && mkdir -p "$TMP"
+./target/release/rethinkd --dry-run --config "$TMP/config.json" &
+RETHINK_CONFIG="$TMP/config.json" ./target/release/rethinkctl status
+RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --selftest 5   # headless, no window
+RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app               # native window
+RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --ui          # print/open web UI URL
+```
+
+`--dry-run` never spawns `iptables`; DNS/proxy still bind on the configured high ports. The config path comes from `RETHINK_CONFIG` or `--config`, else `/etc/rethinkd/config.json` as root or `~/.config/rethinkd/config.json`. The API token lives next to the config in `token` (0640).
+
+## Install (Debian/Ubuntu)
+
+```bash
+make deb
+sudo dpkg -i dist/rethinkd_0.2.0_amd64.deb
+sudo apt-get install -f        # pulls in iptables / xdg-utils if needed
+```
+
+The postinst creates a `rethinkd` system user, enables `rethinkd.service`, adds the installing user to the `rethinkd` group and copies the API token to `~/.config/rethinkd/token` so the app/CLI work before your next login.
+
+Then launch **Rethink Root** from your app grid or terminal:
+
+```bash
+rethink-app                   # native Rust eframe/egui app
+rethink-root-ui               # opens http://127.0.0.1:8777/?token=…
+rethinkctl ui --open          # same, from the CLI
 rethinkctl status
 ```
 
-The native app needs `python3-gi`, `gir1.2-gtk-4.0` and `gir1.2-adw-1`
-(pulled in by `apt`/COSMIC already; listed under `Recommends` in the package).
+### First run, admin mode and autostart
 
-The postinst copies the API token to `~/.config/rethinkd/token` so both work
-immediately; it also adds you to the `rethinkd` group, which takes effect at your
-next login. If `sg rethinkd …` is not available (on Pop!_OS `sg` is `ast-grep`),
-just use the copied token, `rethinkctl` as your user, or `sudo rethinkctl …`.
-
-**From source** (no root needed to develop):
+The native app shows a **Set up administrator mode** action on Home. It asks for
+admin approval through the desktop policy agent (`pkexec`/polkit), then installs
+`rethinkd` as a system service and enables it at boot:
 
 ```bash
-make test              # 87 unit/integration tests, stdlib unittest
-make smoke             # boots the daemon unprivileged, hits the API, web UI and native app
-make deb               # builds the .deb, source tarball and SHA256SUMS
+rethinkctl setup              # prompt for admin, install/enable the system service
+rethinkctl setup --standard   # no prompt: per-user login autostart, limited mode
+rethinkctl autostart on|off|status
 ```
+
+If approval is declined or no policy agent is available, setup falls back to a
+per-user autostart and the app clearly reports **Standard mode (limited)**. In
+that mode DNS filtering works on the configured high port, but the daemon cannot
+own iptables or bind port 53, so system-wide hijack and per-app blocking are
+unavailable. Nothing is silently claimed as protected: the API/UI expose
+`privileged`, `limited`, `admin_available`, `dry_run`, `platform` and `features`.
+
+The `.deb` post-install path enables the root service directly; the app prompt is
+for builds launched from a checkout or installed without root.
+
+### Release downloads
+
+The GitHub release publishes `rethinkd_<version>_amd64.deb`,
+`rethinkd_<version>_linux_amd64.tar.gz` and `SHA256SUMS.txt`. The tarball builds
+the Rust workspace with `cargo build --release -p rethinkd -p rethinkctl -p rethink-app`.
+Windows and macOS builds are produced by the cross-platform GitHub Actions workflow
+once their native toolchains are available; the Linux `.deb` remains the primary
+supported package.
+
+### Responsive tiling and low resource use
+
+The UI is designed for COSMIC/Pop!_OS tiling and small windows: the sidebar becomes
+a scrollable top tab bar below 900×640, cards and metric grids reflow, long rows
+wrap instead of clipping, banners/toasts stay in normal flow rather than floating
+over content, and the minimum window is 360×320. No page scrolls horizontally.
+The daemon uses blocking sockets with wake-on-shutdown (no idle polling), and the
+GeoIP database is loaded only for the Statistics page, so leaving the app on Home
+does not pull the 44 MB IP-to-ASN dump into RAM.
 
 ## rethinkctl
 
 ```text
-rethinkctl status                 # uptime, DNS stats, firewall & proxy state
-rethinkctl ui [--open]            # print / open the web UI URL
-rethinkctl on | off               # protection switch
-rethinkctl block <domain>         # block one domain (allow/unblock to undo)
-rethinkctl app list               # running apps + their rules
-rethinkctl app block <uid>        # block one app     (allow / reset also)
-rethinkctl set-policy allow|block # default policy when no app rule exists
-rethinkctl list                   # blocklists + per-category domain counts
-rethinkctl refresh                # re-download every enabled list
-rethinkctl test <domain>          # why is this domain blocked/allowed?
-rethinkctl dns | upstream doh https://dns.example/dns-query
-rethinkctl proxy | proxy-set http|socks5 host port [user] | proxy-on | proxy-off
-rethinkctl log -n 20              # recent DNS decisions
+rethinkctl status                       # uptime, DNS stats, firewall & proxy state
+rethinkctl setup [--standard] [--dry-run]  # install + enable system service (admin prompt) or per-user fallback
+rethinkctl autostart on|off|status      # per-user login autostart for standard mode
+rethinkctl on | off                     # protection switch
+rethinkctl block <domain>               # block a domain (allow / unblock to undo)
+rethinkctl allow <domain>
+rethinkctl unblock <domain>
+rethinkctl app list                     # per-app firewall rules
+rethinkctl app block|allow|reset <uid>
+rethinkctl set-policy allow|block
+rethinkctl list                         # blocklist status
+rethinkctl refresh                      # re-download enabled lists
+rethinkctl test <domain>                # check a domain against the active lists
+rethinkctl dns                          # DNS settings
+rethinkctl upstream system|doh|dot|plain [url]
+rethinkctl blockmode [sinkhole|nxdomain|servfail|refused]
+rethinkctl mode [both|dns|firewall]
+rethinkctl proxy                        # proxy settings (JSON)
+rethinkctl proxy-set http|socks5|https|socks5s <host> <port> [user]
+rethinkctl proxy-on | proxy-off
+rethinkctl log [-n N]                   # tail the DNS query log
+rethinkctl bypass status                # Fortinet bypass status + probe results
+rethinkctl bypass probe [--full] [--apply]
+rethinkctl bypass activate              # probe if needed, apply encrypted DNS + hijack
+rethinkctl bypass on | off
+rethinkctl bypass set <key> <value>
+rethinkctl ui [--open]
+rethinkctl token [--rotate]
 ```
 
-## The native desktop app
+## Fortinet / filtered-network bypass (honest scope)
 
-`rethink-app` starts a GTK4 + libadwaita window against the running daemon. It mirrors the
-RethinkDNS Android app feature-for-feature, laid out for a desktop:
+`rethinkd` probes DoH endpoints over TCP/443 and DoT over TCP/853, picks the first working encrypted resolver, and switches the system resolver to it while keeping DNS filtering + port-53 hijack active. Bootstrap IPs let it reach well-known resolvers even when local DNS is poisoned; custom DoH/DoT endpoints can be configured when public ones are blocklisted. The proxy's `https`/`socks5s` modes wrap the proxy handshake in TLS on port 443.
 
-| Page | What you get |
-| --- | --- |
-| **Home** (`Ctrl+1`) | protection bar (state, active-since, uid, distro), DNS / last-hour / firewall / proxy cards with live numbers, apps + recent activity, and a dock with STOP·START, pause (5/15/60 min, auto-resumes), refresh and Web UI |
-| **Firewall** (`Ctrl+2`) | default policy, Block all / Allow all / Reset rules, search by name·uid·path, All/Allowed/Blocked/Explicit filters, sort, rescan, per-app allow·block switches with counters and an info dialog |
-| **DNS** (`Ctrl+3`) | upstream resolver (system / DoH / DoT / plain) + hijack toggle, block/allow domain rules, blocklist categories and custom lists with refresh, test a domain |
-| **Logs** (`Ctrl+4`) | DNS log and activity in tabs, blocked/allowed/all filters, search, quick Block/Allow straight from an entry, clear log |
-| **Stats** (`Ctrl+5`) | queries, blocked, block rate, top blocked, per-minute chart, most-blocked domains, query types |
-| **Proxy** (`Ctrl+6`) | enable switch, HTTP/SOCKS5 endpoint, auth, bypass LAN and bypass domains |
-| **Settings** (`Ctrl+7`) | theme, start-protected-on-boot, log level, listen/mode info, web UI links, About (version, uptime, kernel, distro, Python, uid, firewall state) |
+This is standards-based circumvention (encrypted DNS + user-controlled proxy), **not** exploit code. It **cannot** defeat full TLS deep inspection with a trusted CA, default-deny egress, all encrypted-DNS endpoints being blocked, or ECH stripping/blocking (the client does not use ECH). Fortinet CVEs are not used. DPI-resistant tunnels (Xray/VLESS+REALITY, Shadowsocks, obfs4) remain external tools. See [`docs/research-fortinet-bypass.md`](docs/research-fortinet-bypass.md) for sources, mechanisms and limitations.
 
-Shortcuts: `Ctrl+R` / `F5` refresh, `Ctrl+F` firewall search, `Ctrl+1…7` jump to a page. It polls
-the same API the web UI uses, surfaces daemon errors in a banner with a retry, and falls back to
-`rethink-root-ui` (browser) when the GTK bindings are missing.
+## API & web UI
 
-Not possible from any client (no daemon support): WireGuard, VPN tun, RPN subscriptions and
-per-interface (Wi-Fi/mobile) policy — those exist only on Android.
-
-```bash
-PYTHONPATH=src /usr/bin/python3 -m rethinkapp --selftest 8   # headless smoke run, prints status and exits
-```
-
-## How the pieces fit together
-
-```text
-                       ┌──────────────────────────────┐
-      any app ─── :53 ─┤ nat: RETHINK_DNS  REDIRECT   ├──▶ rethinkd :5300 ──▶ upstream
-                       │   (own uid → RETURN)         │        │
-                       ├──────────────────────────────┤        ├─ blocked → 0.0.0.0 / NXDOMAIN
-      any app ────────┤ filter: RETHINK_APPS          │        └─ allowed → logged + counted
-                       │   per-uid RETURN / DROP      │
-                       ├──────────────────────────────┤
-      any app ── TCP ──┤ nat: RETHINK_PROXY REDIRECT  ├──▶ local listener ──▶ your proxy
-                       │   (LAN + own uid → RETURN)   │
-                       └──────────────────────────────┘
-```
-
-* The DNS server never loops on itself: our own uid is exempt and loopback
-  destinations are returned before the redirect.
-* Blocked names are answered from the daemon (`0.0.0.0` sinkhole, or `NXDOMAIN`),
-  never forwarded — blocked trackers do not even see the query.
-* List downloads are plain HTTPS GETs into `/var/lib/rethinkd/cache`; a failed download
-  keeps the previous copy and shows the error in the UI instead of breaking the daemon.
-
-## Security notes
-
-* The API is loopback-only and requires the token in `X-Auth-Token` or the `rethink_token`
-  cookie (`/api/session` is the only anonymous endpoint).
-* The daemon runs as the unprivileged `rethinkd` user, keeping only network capabilities;
-  `ProtectSystem=strict`, `NoNewPrivileges` and a tight `RestrictAddressFamilies` are set in
-  the unit file.
-* `/etc/rethinkd` (config + token) is `0750` and never world-readable — the config can hold
-  your proxy password.
-* If your distribution refuses capability-based `iptables`, switch the unit to
-  `User=root`, `AmbientCapabilities=` and restart — the daemon will tell you either way
-  through `status → firewall.error`.
-
-## Uninstall
-
-```bash
-sudo systemctl disable --now rethinkd
-sudo apt-get purge rethinkd     # keeps /etc/rethinkd; purge of the cache too
-```
-
-Manual (non-package) run during development:
-
-```bash
-python3 -m rethinkd --dry-run --config /tmp/dev.json   # never touches iptables
-RETHINK_CONFIG=/tmp/dev.json rethinkctl status
-PYTHONPATH=src /usr/bin/python3 -m rethinkapp          # native app (needs a display)
-```
+The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.2). All `/api/*` routes except `/api/session` require `X-Auth-Token` or the `rethink_token` cookie. Bypass routes: `GET/POST /api/bypass`, `POST /api/bypass/probe`, `POST /api/bypass/activate`, `POST /api/bypass/disable`. Static web UI assets are embedded in the daemon binary.
 
 ## Repository layout
 
 ```text
-src/rethinkd/           daemon (api, config, activity, firewall, proxy)
-src/rethinkd/dns/       wire format, blocklists, upstreams, UDP/TCP server
-src/rethinkapp/         native GTK4/libadwaita desktop app
-src/rethinkd/ui/        web UI (index.html, app.js, style.css, icon.svg)
-bin/rethinkctl          command line client
-systemd/rethinkd.service unit with capability hardening
-packaging/build-deb.sh  .deb + tarball + SHA256SUMS
-tests/                  stdlib unittest suite (87 tests)
-docs/api.md             the HTTP API contract
+Cargo.toml                  Rust workspace (version 0.2.0)
+crates/rethink-core/        library: config, activity, dns (wire/upstream/server),
+                            blocklists, http_client (rustls), firewall, proxy, geo,
+                            bypass, client, util
+crates/rethinkd/            daemon binary + HTTP API + embedded web UI
+crates/rethinkctl/          CLI binary
+crates/rethink-app/         native eframe/egui GUI + headless --selftest
+src/rethinkd/ui/            web UI assets embedded into rethinkd
+docs/api.md                 HTTP API contract
+docs/research-fortinet-bypass.md  research, sources, limitations
+packaging/, systemd/        packager, smoke test, desktop entries, unit file
+src/, bin/, tests/          legacy Python implementation retained for reference
+AGENTS.md                   single-file project handoff for coding agents
 ```
 
-## License
+## Notes
 
-Apache-2.0 — see [LICENSE](LICENSE).
+* Root/CAP_NET_ADMIN is required for real `iptables`/`ip6tables` and binding port 53; without it the daemon still filters on high ports and reports firewall errors honestly.
+* `rethink-app --selftest [N]` runs headless against a running daemon, prints `rethink-selftest: connected=... pages=... trunc=0 keys=... errors=0`, and exits without opening a window — used by `make smoke` and CI.

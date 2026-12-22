@@ -1,0 +1,354 @@
+# AGENTS.md — Rethink Root (Linux) handoff
+
+> Single-file project context for coding agents. Read this first. Keep it updated when
+> architecture, commands, files or behavior change.
+
+## 1. What this project is
+
+**Rethink Root — Linux edition** is a system-wide DNS firewall, per-app blocker,
+transparent outbound proxy and anti-censorship/Fortinet-bypass toolkit for Linux
+desktops, modelled after the RethinkDNS Android app. It was originally a Python daemon
+(`src/rethinkd/`) + Python GTK4 app (`src/rethinkapp/`) + vanilla web UI
+(`src/rethinkd/ui/`). It is being rewritten as a fast, low-RAM **Rust workspace** in
+`crates/` while keeping the same HTTP API and web UI contract.
+
+Goal of the Rust edition:
+- DNS filtering (UDP/TCP, blocklists, per-domain rules, sinkhole/NXDOMAIN/SERVFAIL/REFUSED)
+- Encrypted upstreams: DoH + DoT with bootstrap IPs; system/plain fallback
+- Per-app firewall via dedicated `iptables`/`ip6tables` chains (`owner --uid-owner`)
+- Transparent proxy: HTTP CONNECT / SOCKS5, plus TLS-wrapped `https` / `socks5s`
+- **Fortinet bypass profile**: probes DoH/DoT endpoints over 443/853 (+ plain fallback),
+  selects the first working encrypted resolver, enables encrypted DNS + DNS hijack so
+  DNS-based web filtering on FortiGate/college/office Wi-Fi is bypassed where the
+  network permits DoH/DoT. This is standards-based circumvention (encrypted DNS +
+  user-controlled proxy). It does **not** exploit FortiGate vulnerabilities and cannot
+  defeat full TLS deep inspection / default-deny egress. See
+  `docs/research-fortinet-bypass.md`.
+- Modern native UI in Rust (`eframe`/`egui`) + embedded web UI; CLI `rethinkctl`.
+- Headless/background testing via `rethink-app --selftest` and dry-run daemon; never
+  opens a foreground window during tests.
+
+## 2. Legend / status
+
+- `[x]` Rust implementation landed
+- `[~]` partially implemented / needs verification
+- `[ ]` planned / legacy Python still reference
+- Legacy Python code under `src/` is kept untouched for reference/comparison until the
+  Rust port is fully verified. Do not delete user changes there.
+
+## 3. Architecture graph
+
+```mermaid
+flowchart LR
+  subgraph UI["Clients"]
+    APP["rethink-app (Rust eframe/egui UI)"]
+    WEB["Web UI (embedded HTML/CSS/JS)"]
+    CTL["rethinkctl (Rust CLI)"]
+  end
+
+  subgraph DAEMON["rethinkd (Rust daemon)"]
+    API["HTTP API 127.0.0.1:8777 + token auth"]
+    CORE["Daemon core / config / activity / geo"]
+    BYP["BypassManager (Fortinet bypass probe)"]
+  end
+
+  subgraph NET["Data plane (rethink-core)"]
+    DNS["DNS server UDP+TCP :5300 / :53"]
+    UP["Upstream: system | plain | DoH | DoT (rustls)"]
+    FW["Firewall iptables/ip6tables chains"]
+    PX["Transparent proxy HTTP/SOCKS5 (+TLS)"]
+    BL["Blocklist manager"]
+  end
+
+  APP -->|HTTP JSON| API
+  CTL -->|HTTP JSON| API
+  WEB -->|HTTP JSON| API
+  API --> CORE
+  CORE --> DNS
+  CORE --> FW
+  CORE --> PX
+  CORE --> BYP
+  BYP --> UP
+  DNS --> BL
+  DNS --> UP
+  FW -. "REDIRECT :53" .-> DNS
+  FW -. "REDIRECT TCP" .-> PX
+  PX -->|HTTP CONNECT / SOCKS5 / TLS| EXIT["User proxy / exit node"]
+
+  classDef rust fill:#0e7490,stroke:#22d3ee,color:#fff;
+  class APP,WEB,CTL,API,CORE,BYP,DNS,UP,FW,PX,BL rust;
+```
+
+Request flows:
+1. App does DNS → iptables `RETHINK_DNS` REDIRECT → `rethinkd` DNS server →
+   blocklist matcher → blocked reply or `Upstream` (DoH/DoT/plain/system).
+2. App opens TCP → iptables `RETHINK_PROXY` REDIRECT → local proxy listener →
+   reads `SO_ORIGINAL_DST`, peeks TLS SNI for bypass rules → direct or via configured
+   HTTP/SOCKS5/TLS proxy.
+3. UI/CLI → loopback HTTP API (`X-Auth-Token` or `rethink_token` cookie) → daemon
+   updates config + applies DNS/firewall/proxy live.
+4. Fortinet bypass: UI/API triggers probe across DoH/DoT/plain candidates → first
+   working encrypted resolver is saved to `dns.upstream` and bypass config; DNS
+   hijack/firewall order is applied.
+
+## 4. Repository layout
+
+```
+Cargo.toml                     Rust workspace (version 0.2.0)
+VERSION                        version file
+crates/rethink-core/           library: config, activity, dns (wire/upstream/server),
+                               blocklists, http_client (rustls), firewall, proxy,
+                               geo, bypass, client, util
+crates/rethinkd/               daemon binary + HTTP API server
+crates/rethinkctl/             CLI binary
+crates/rethink-app/            native Rust GUI (eframe/egui) + --selftest
+src/rethinkd/, src/rethinkapp/ legacy Python implementation (reference, untouched)
+src/rethinkd/ui/               embedded web UI assets (still served by Rust daemon)
+bin/rethinkctl                 legacy Python CLI (reference)
+tests/                         legacy Python unittest suite (reference/regression)
+packaging/, systemd/           installers/unit files (update to Rust binaries)
+docs/api.md                    HTTP API contract (v0.2)
+docs/research-fortinet-bypass.md  research findings + citations + limitations
+AGENTS.md                      this handoff file
+```
+
+## 5. Key design details
+
+### Rust workspace crates
+- `rethink-core` (no async runtime; std threads + blocking sockets for low RAM):
+  - `config.rs`: typed `ConfigData` with `protected`, `dns`, `blocklists`, `domains`,
+    `firewall`, `proxy` (has `local_port`, 0 = reuse `port` for compat), `bypass`
+    (new), `settings`. Atomic JSON save (0640), token file (0640), import validation.
+    Default block modes: `sinkhole|nxdomain|servfail|refused`; filtering modes:
+    `both|dns|firewall`.
+  - `activity.rs`: ring query log (default 500), 600 events, 60 one-minute buckets,
+    24 hourly buckets, top blocked, by type, counters.
+  - `dns/wire.rs`: parse questions, synthesize blocked replies, extract answer IPs.
+  - `dns/upstream.rs`: system (exclude loopback nameservers), plain, DoH (POST
+    application/dns-message, rustls+webpki-roots, bootstrap IPs for known providers),
+    DoT (2-byte framing over TLS). `doh_probe`/`dot_probe`/`plain_probe`.
+  - `dns/server.rs`: UDP+TCP listeners, worker queue (24 workers), hooks
+    matcher/on_query/on_answers, mutable block mode.
+  - `blocklists.rs`: built-in categories, builtin tracker seed, hosts/domains/dnsmasq/
+    adblock parser, custom URL lists, cache, walk-up domain matching.
+  - `http_client.rs`: minimal HTTP/1.1 over TCP/rustls, redirects, chunked decode,
+    bootstrap map (`cloudflare-dns.com`, `dns.google`, `dns.quad9.net`,
+    `dns.adguard-dns.com`).
+  - `firewall.rs`: pure rule generators + iptables/ip6tables executor, dry-run,
+    counters, `/proc` app discovery. Chains `RETHINK_APPS` (filter), `RETHINK_DNS`
+    and `RETHINK_PROXY` (nat), jumps from `OUTPUT` with comment `rethink-root`.
+  - `proxy.rs`: transparent listener, `SO_ORIGINAL_DST`, SNI peek, bypass LAN/domains,
+    HTTP CONNECT/SOCKS5 handshakes, TLS-wrapped proxy variants (`https`, `socks5s`),
+    two-way relay.
+  - `geo.rs`: iptoasn dump download/cache/parse (v4+v6 range tables), pending IPs,
+    country/ASN stats.
+  - `bypass.rs`: candidate DoH/DoT endpoints per provider, probe report, technique
+    list, selection. Daemon applies selected resolver and persists bypass state.
+  - `client.rs`: shared API client for CLI/GUI (HTTP to loopback, token discovery).
+- `rethinkd` binary: `--config PATH`, `--dry-run`, `--verbose`, `--version`.
+  Prints `rethinkd <ver> → http://127.0.0.1:8777/` to stderr. Signals SIGINT/SIGTERM.
+- `rethinkctl`: mirrors legacy subcommands + `bypass status|on|off|probe`.
+- `rethink-app`: eframe/egui sidebar UI (crates/rethink-app: `state.rs` background
+  poller + `app.rs` pages): Home, Firewall, DNS & Blocklists, Fortinet Bypass, Proxy,
+  Logs & Activity, Statistics, Configure, About. `--selftest [secs]` runs headless
+  against the daemon and prints
+  `rethink-selftest: connected=true version=0.2.0 protected=true pages=about,bypass,configure,dns,firewall,home,logs,proxy,stats ... trunc=0 keys=true/false errors=0`
+  and exits by itself (exit 0 connected, 1 offline). `--ui` prints/opens the web UI
+  URL and exits (only launches xdg-open when DISPLAY/WAYLAND_DISPLAY is set). No
+  foreground window in selftest.
+
+### HTTP API (v0.2, see docs/api.md)
+Auth: `GET /api/session` is anonymous; all other `/api/*` need `X-Auth-Token` or
+`rethink_token` cookie. Static `/`, `/index.html`, `/app.js`, `/style.css`, `/icon.svg`.
+Routes:
+- `GET /api/status`, `/api/stats`, `/api/stats/countries`, `POST /api/geo/refresh`
+- `POST /api/protected {on}`
+- `GET/POST /api/apps`, `DELETE /api/apps/<uid>`, `POST /api/apps/refresh`,
+  `POST /api/policy {policy}`
+- `GET/POST /api/blocklists`, `POST /api/blocklists/custom`,
+  `DELETE /api/blocklists/custom/<id>`, `POST /api/blocklists/refresh`,
+  `POST /api/blocklists/test {domain}`
+- `GET /api/dns`, `POST /api/dns/upstream {type,url}`, `POST /api/dns/domain`,
+  `DELETE /api/dns/domain/<domain>`, `POST /api/dns/hijack`,
+  `POST /api/dns/blockmode {mode}`, `POST /api/dns/clearlog`
+- `GET/POST /api/proxy`, `POST /api/proxy/toggle {enabled}`
+- `POST /api/mode {mode}`; `GET/POST /api/config`; `GET/POST /api/settings`
+- `GET /api/activity?limit=N`
+- **New:** `GET /api/bypass`, `POST /api/bypass` (update bypass settings),
+  `POST /api/bypass/probe` (run probes, optional `apply`), `POST /api/bypass/activate`,
+  `POST /api/bypass/disable`. Bypass response includes `probes` and `selected`.
+
+### Config defaults
+```json
+{
+  "protected": true,
+  "dns": {"enabled": true, "listen": ["127.0.0.1:5300","127.0.0.42:53"],
+          "hijack": true, "upstream": {"type":"system","url":""},
+          "block_mode":"sinkhole", "log_size":500},
+  "blocklists": {"categories": "<seeded>", "custom": []},
+  "domains": {"block": [], "allow": []},
+  "firewall": {"enabled": true, "policy":"allow", "apps": {}},
+  "proxy": {"enabled": false, "type":"http", "host":"", "port":0,
+            "local_port":0, "username":"", "password":"",
+            "bypass_lan": true, "bypass_domains": []},
+  "bypass": {"enabled": false, "auto_select": true, "prefer":"doh",
+             "provider":"auto", "custom_doh":"", "custom_dot":"",
+             "probe_on_start": false, "last_selected":"", "last_probe_at":0},
+  "settings": {"theme":"dark","start_protected":true,
+               "log_level":"info","listen":"127.0.0.1:8777"}
+}
+```
+Proxy `type` accepts `http|socks5|https|socks5s`. API `/api/proxy` still uses
+`password_set` and omits password; `password` is write-only.
+
+## 6. Fortinet bypass research summary (see docs for citations)
+
+Findings:
+- FortiGate/FortiOS can apply DNS filter, web filter, application control, SSL/SSH
+  inspection. Recent FortiOS (7.0+) can inspect DoT/DoH, block known DoH servers via
+  external blocklists, and (8.0+) strip/block ECH.
+- DoH over HTTPS/443 to an unblocked or custom resolver evades port-53 DNS filtering
+  and is hard to distinguish from normal HTTPS unless app control/SNI/deep inspection
+  blocks the endpoint.
+- DoT/853 is easier to block (port-based); use only as fallback.
+- Bootstrap IPs prevent local DNS poisoning from preventing DoH/DoT setup.
+- Direct HTTP/SOCKS5 proxies may be blocked by app control; TLS-wrapped proxy on 443
+  (`https`/`socks5s`) blends with HTTPS and is supported.
+- ECH hides SNI, but FortiOS 8.x can block/strip it; rustls client support here does
+  not advertise ECH. DPI-resistant tunnels (Xray/VLESS+REALITY, Shadowsocks, obfs4,
+  Snowflake/meek) are documented as external options rather than reimplemented.
+- No implementation of Fortinet vulnerability exploitation (e.g. CVE-2022-40684 or
+  DNS type-65 filter bypass FG-IR-24-053); those are patched/vendor issues.
+- Cannot guarantee bypass against full TLS deep inspection with trusted CA,
+  default-deny egress, or ECH blocking. UI/docs must say so honestly.
+
+## 7. Commands
+
+```bash
+# Rust workspace
+cargo build --workspace
+cargo test --workspace                        # 17 tests: core 10, daemon API 2, CLI 2, app selftest 3
+cargo build --release -p rethinkd -p rethinkctl -p rethink-app
+./target/release/rethinkd --dry-run --config /tmp/rethink-dev/config.json
+./target/release/rethinkctl status
+./target/release/rethink-app --selftest 5      # headless, no window
+make test                                      # cargo test --workspace
+make smoke                                     # Rust dry-run daemon + API + CLI + selftest
+make build                                     # release binaries
+make deb                                       # Rust .deb + source tarball + SHA256SUMS
+# Legacy Python (reference only; not required by the Rust app)
+cd tests && python3 -m unittest discover -p "test_*.py" -v
+PYTHONPATH=src python3 -m rethinkd --dry-run --config /tmp/dev.json
+```
+
+Unprivileged dev: use `--dry-run`; config path via `RETHINK_CONFIG`; token at
+`<config dir>/token`; API listen set in `settings.listen` (use free port in tests).
+Dry-run firewall records no real iptables rules; DNS/proxy still bind on high ports.
+
+## 8. Migration checklist (Rust)
+
+- [x] Workspace + core config/activity/util
+- [x] DNS wire/upstream/server, blocklists
+- [x] HTTP client over rustls, firewall rules/executor, proxy, GeoIP, bypass core
+- [x] `rethinkd` daemon + HTTP API server (all v0.2 routes + bypass; embedded web UI)
+- [x] `rethinkctl` Rust CLI parity + bypass commands (bypass on=activate, off=disable)
+- [x] `rethink-app` Rust eframe/egui UI + headless `--selftest`
+- [x] Rust tests (crates/rethink-core/tests/core.rs, crates/rethinkd/tests/api.rs,
+      crates/rethinkctl/tests/cli.rs, crates/rethink-app/tests/selftest.rs) — 17 pass
+- [x] Makefile/packaging/systemd/README/VERSION (0.2.0) updated to Rust binaries;
+      Python src/ kept untouched as reference
+- [x] Smoke test (`packaging/smoke.sh`), live probe/DoH resolution verification,
+      idle RAM check (~4.1 MB RSS for release rethinkd)
+- [x] `docs/research-fortinet-bypass.md` finalized with sources/limitations
+- [x] Update this AGENTS.md when done
+
+## 9. Gotchas / invariants
+
+- Never let DNS upstream be loopback when system resolver is systemd-resolved and
+  hijack is on (loop prevention); `system_nameservers()` filters loopback.
+- Firewall must use IPv4 CIDRs only with iptables and IPv6 CIDRs only with ip6tables;
+  `family_of()` handles this. Own UID is exempt in all chains.
+- Chain jumps are idempotent and only live in our own chains; protected=false removes
+  jumps, leaving other firewall rules untouched.
+- Dry-run must never spawn iptables (but `available()` still reflects real caps).
+- Token export must never include token; config import validates unknown keys/types
+  and keeps `settings.listen` unchanged.
+- API handlers map validation errors to 400, missing -> 404, else 500 JSON `{error}`.
+- Static web UI assets must be embedded or readable without external CDNs.
+- No background foreground window in tests; `--selftest` must exit by itself.
+- Cargo network here can be flaky (crates.io resets); retry or use already-fetched
+  cache. Workspace deps are intentionally small.
+
+## 10. Recent work log
+
+- Researched Fortinet bypass techniques (Firecrawl: FortiOS DoT/DoH inspection, DoH
+  blocklists, ECH control, SNI spoofing paper, circumvention comparisons); sources
+  and honest limitations written up in `docs/research-fortinet-bypass.md`.
+- Created Rust workspace and core modules listed above.
+- Implemented `rethinkd` (`daemon.rs` wiring, `api.rs` HTTP server + auth + embedded
+  UI assets), matching legacy API tests plus bypass endpoints and wildcard proxy
+  listener support.
+- Implemented `rethinkctl` parity + `bypass status|on|off|probe|activate|set`; token
+  rotation writes 0640 token and daemon reads token per request.
+- Implemented `rethink-app` native eframe/egui UI (9 pages, themes, combos, metric
+  cards, charts) and headless `--selftest`; verified no window is created.
+- Verified manual integration script: 70+ checks across auth, status, protected,
+  apps, blocklists, per-domain rules, DNS wire replies for all 4 block modes, live
+  DNS resolution, stats/activity, mode switching, proxy, config import/export,
+  settings, bypass API, CLI and selftest — all passed.
+- Live network bypass verification: `rethinkctl bypass probe` found Cloudflare DoH
+  (~25 ms); `rethinkctl bypass activate` persisted it and a UDP query to the local
+  resolver returned real A records for example.com via DoH.
+- Added Rust test suite (17 tests, all passing) and fixed IPv6 hosts-list parsing in
+  `blocklists.rs::looks_ip` found by tests.
+- Cleaned all compiler warnings (ring provider deprecation explicitly allowed with
+  rationale), set `doctest = false` for core to avoid broken environment rustdoc.
+- Updated Makefile, packaging/smoke.sh (no Python required for smoke port picking now
+  uses `ss`), systemd unit (ExecStart=/usr/bin/rethinkd), packaging launchers,
+  build-deb.sh (builds/stages Rust binaries, Depends libc6/libgcc-s1/iptables),
+  README, VERSION=0.2.0, docs/api.md.
+- Release build: rethinkd 2.7 MB, rethinkctl 1.9 MB, rethink-app 7.1 MB; release
+  rethinkd idle RSS 4.1 MB (28 threads: API + DNS workers + poll loops). `make smoke`
+  and `make deb` both pass; `.deb` 3.4 MB, no Python files in package.
+- Not verifiable here: real iptables with root (dry-run + rule-gen tests only), live
+  FortiGate network conditions, and opening the windowed GUI (no display/Xvfb); UI
+  code compiles and headless selftest passes.
+
+## 11. Linux production hardening log (2026-12-22)
+
+- Added privilege-aware runtime: `rethinkd --install-system --enable` installs a
+  root systemd service (`/etc/rethinkd`, `rethinkd.service`) for admin use;
+  per-user fallback via `--install-user-autostart --enable --config PATH`; status
+  exposes `privileged`, `limited`, `admin_available`, `dry_run`, `platform`,
+  `features`, plus `dns.listen` (configured) and `dns.redirect` (hijack target).
+  `rethinkctl setup [--standard] [--dry-run]` and `rethinkctl autostart on|off|status`
+  drive these flows. Unprivileged mode is honestly labelled "standard (limited)".
+- Resource tuning for low RAM/CPU/battery: DNS workers 2-4 with condvar waits and
+  250 ms UDP timeout; blocking `accept()` in API/DNS-TCP/proxy listeners with
+  loopback wake-on-shutdown; daemon maintenance loop 1000 ms; GUI polls 3 s
+  connected / 4 s offline; lazy GeoIP: `/api/stats/countries` only fetched while
+  Statistics is open and range tables load on demand (idle daemon ~4 MB RSS).
+- `system` DNS upstream falls back to `/run/systemd/resolve/resolv.conf` real
+  uplinks when `/etc/resolv.conf` is only the 127.0.0.53 stub; loopback nameservers
+  still filtered for loop prevention.
+- Native UI responsive tiling: sidebar only when width >= 900 && height >= 640,
+  otherwise compact top tab bar; inline header at content width >= 820; banners and
+  toasts render in normal flow (no overlay); `two_pane` >= 840; metric/card grids
+  reflow 4/2/1; custom-painted pills/dots; branched DNS/proxy/logs/filter rows;
+  sidebar scroll with pinned status card; work at 360x320 through 1180px+.
+- Real vector icons hand-drawn via egui painter (`icons.rs`) and clean teal shield
+  SVG app icon; demo placeholder domains removed from UI hints and runtime data.
+- Packaging metadata: `packaging/icons/io.github.kusal630.RethinkRoot.svg`,
+  `.desktop`, `.metainfo.xml` (AppStream validation passes), Flatpak manifest
+  (`packaging/flatpak/...`, standard/limited mode only) and launcher; `build-deb.sh`
+  installs desktop/metainfo/icon and refreshes caches.
+- Verified: `cargo test --workspace` (17 pass), `make smoke`, `make deb`
+  (`dist/rethinkd_0.2.0_amd64.deb` 3.8 MB, `rethinkd_0.2.0_linux_amd64.tar.gz`,
+  `SHA256SUMS.txt`), full 24/24 e2e suite against release daemon (auth, four DNS
+  block modes over UDP+TCP, live DoH/DoT/plain/system resolution, proxy import +
+  local CONNECT tunnel, bypass probe/activate/disable, stats/activity), and tiling
+  captures at 360x320, 520x760, 760x600, 900x700, 1180x800.
+- Not verifiable in automated shell: interactive polkit password prompt for root
+  setup, real iptables rules with root, real FortiGate network, and windowed
+  Windows/macOS builds (cross-platform cfg + GitHub Actions workflow added after
+  Linux release).

@@ -1,0 +1,525 @@
+//! Typed configuration with atomic persistence, token handling and safe import.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:8777";
+pub const BLOCK_MODES: &[&str] = &["sinkhole", "nxdomain", "servfail", "refused"];
+pub const MODES: &[&str] = &["both", "dns", "firewall"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsConfig {
+    pub enabled: bool,
+    pub listen: Vec<String>,
+    pub hijack: bool,
+    pub upstream: UpstreamConfig,
+    pub block_mode: String,
+    pub log_size: usize,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen: vec!["127.0.0.1:5300".into(), "127.0.0.42:53".into()],
+            hijack: true,
+            upstream: UpstreamConfig::default(),
+            block_mode: "sinkhole".into(),
+            log_size: 500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpstreamConfig {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub url: String,
+}
+
+impl Default for UpstreamConfig {
+    fn default() -> Self {
+        Self {
+            kind: "system".into(),
+            url: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomList {
+    pub id: String,
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlocklistsConfig {
+    pub categories: BTreeMap<String, bool>,
+    pub custom: Vec<CustomList>,
+}
+
+impl Default for BlocklistsConfig {
+    fn default() -> Self {
+        Self {
+            categories: BTreeMap::new(),
+            custom: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DomainsConfig {
+    pub block: Vec<String>,
+    pub allow: Vec<String>,
+}
+
+impl Default for DomainsConfig {
+    fn default() -> Self {
+        Self {
+            block: Vec::new(),
+            allow: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FirewallConfig {
+    pub enabled: bool,
+    pub policy: String,
+    pub apps: BTreeMap<String, String>,
+}
+
+impl Default for FirewallConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            policy: "allow".into(),
+            apps: BTreeMap::new(),
+        }
+    }
+}
+
+/// A saved upstream proxy profile (imported from a list, URL or JSON).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProxyProfile {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub bypass_lan: bool,
+    pub bypass_domains: Vec<String>,
+}
+
+impl Default for ProxyProfile {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: "http".into(),
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+            password: String::new(),
+            bypass_lan: true,
+            bypass_domains: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyConfig {
+    pub enabled: bool,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    /// Local transparent-listener / redirect port. 0 means "reuse port" for
+    /// compatibility with existing configurations.
+    pub local_port: u16,
+    pub username: String,
+    pub password: String,
+    pub bypass_lan: bool,
+    pub bypass_domains: Vec<String>,
+    /// Imported proxy list shown on the Proxy page.
+    pub profiles: Vec<ProxyProfile>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            kind: "http".into(),
+            host: String::new(),
+            port: 0,
+            local_port: 0,
+            username: String::new(),
+            password: String::new(),
+            bypass_lan: true,
+            bypass_domains: Vec::new(),
+            profiles: Vec::new(),
+        }
+    }
+}
+
+impl ProxyConfig {
+    pub fn listen_port(&self) -> u16 {
+        if self.local_port != 0 {
+            self.local_port
+        } else {
+            self.port
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BypassConfig {
+    pub enabled: bool,
+    pub auto_select: bool,
+    /// doh | dot | plain | system
+    pub prefer: String,
+    /// auto | cloudflare | google | quad9 | adguard | custom
+    pub provider: String,
+    pub custom_doh: String,
+    pub custom_dot: String,
+    pub probe_on_start: bool,
+    pub last_selected: String,
+    pub last_probe_at: i64,
+}
+
+impl Default for BypassConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_select: true,
+            prefer: "doh".into(),
+            provider: "auto".into(),
+            custom_doh: String::new(),
+            custom_dot: String::new(),
+            probe_on_start: false,
+            last_selected: String::new(),
+            last_probe_at: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsConfig {
+    pub theme: String,
+    pub start_protected: bool,
+    pub log_level: String,
+    pub listen: String,
+}
+
+impl Default for SettingsConfig {
+    fn default() -> Self {
+        Self {
+            theme: "dark".into(),
+            start_protected: true,
+            log_level: "info".into(),
+            listen: DEFAULT_LISTEN.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigData {
+    pub protected: bool,
+    pub dns: DnsConfig,
+    pub blocklists: BlocklistsConfig,
+    pub domains: DomainsConfig,
+    pub firewall: FirewallConfig,
+    pub proxy: ProxyConfig,
+    pub bypass: BypassConfig,
+    pub settings: SettingsConfig,
+}
+
+impl Default for ConfigData {
+    fn default() -> Self {
+        Self {
+            protected: true,
+            dns: DnsConfig::default(),
+            blocklists: BlocklistsConfig::default(),
+            domains: DomainsConfig::default(),
+            firewall: FirewallConfig::default(),
+            proxy: ProxyConfig::default(),
+            bypass: BypassConfig::default(),
+            settings: SettingsConfig::default(),
+        }
+    }
+}
+
+pub struct ConfigStore {
+    path: PathBuf,
+    token_path: PathBuf,
+    lock: Mutex<ConfigData>,
+}
+
+impl ConfigStore {
+    pub fn new(path: impl Into<PathBuf>, token_path: Option<PathBuf>) -> Self {
+        let path = path.into();
+        let token_path = token_path.unwrap_or_else(|| path.parent().unwrap_or(Path::new(".")).join("token"));
+        let store = Self {
+            path,
+            token_path,
+            lock: Mutex::new(ConfigData::default()),
+        };
+        store.load();
+        store
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn token_path(&self) -> &Path {
+        &self.token_path
+    }
+
+    fn load(&self) {
+        let mut data = match fs::read_to_string(&self.path) {
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(value) => serde_json::from_value::<ConfigData>(value).unwrap_or_default(),
+                Err(_) => ConfigData::default(),
+            },
+            Err(_) => ConfigData::default(),
+        };
+        // Seed every built-in category so the UI always sees it.
+        for cat in crate::blocklists::CATEGORIES {
+            data.blocklists
+                .categories
+                .entry(cat.id.to_string())
+                .or_insert(cat.default);
+        }
+        *self.lock.lock().unwrap() = data;
+    }
+
+    pub fn save_locked(&self, data: &ConfigData) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
+        }
+        let text = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+        let tmp = self.path.with_extension("tmp");
+        fs::write(&tmp, text).map_err(|e| format!("write config: {e}"))?;
+        set_private_mode(&tmp);
+        preserve_group(&self.path, &tmp);
+        fs::rename(&tmp, &self.path).map_err(|e| format!("replace config: {e}"))?;
+        Ok(())
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let guard = self.lock.lock().unwrap();
+        self.save_locked(&guard)
+    }
+
+    pub fn snapshot(&self) -> ConfigData {
+        self.lock.lock().unwrap().clone()
+    }
+
+    pub fn with<R>(&self, f: impl FnOnce(&ConfigData) -> R) -> R {
+        let guard = self.lock.lock().unwrap();
+        f(&guard)
+    }
+
+    /// Mutate the config and persist it atomically.
+    pub fn update(&self, f: impl FnOnce(&mut ConfigData)) -> Result<(), String> {
+        let mut guard = self.lock.lock().unwrap();
+        let mut next = guard.clone();
+        f(&mut next);
+        self.save_locked(&next)?;
+        *guard = next;
+        Ok(())
+    }
+
+    /// Mutate without persisting (used for multi-step updates).
+    pub fn update_memory(&self, f: impl FnOnce(&mut ConfigData)) {
+        let mut guard = self.lock.lock().unwrap();
+        f(&mut guard);
+    }
+
+    /// Export configuration as JSON (never includes the API token).
+    pub fn export_value(&self) -> Value {
+        serde_json::to_value(self.snapshot()).unwrap_or_else(|_| Value::Object(Default::default()))
+    }
+
+    /// Merge a partial/exported configuration, validating keys and types.
+    pub fn import_value(&self, payload: &Value) -> Result<(), String> {
+        let obj = payload.as_object().ok_or_else(|| "config must be a JSON object".to_string())?;
+        let allowed = ["protected", "dns", "blocklists", "domains", "firewall", "proxy", "bypass", "settings"];
+        for key in obj.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(format!("unknown config keys: {key}"));
+            }
+        }
+        if let Some(v) = obj.get("protected") {
+            if !v.is_boolean() {
+                return Err("protected must be a boolean".into());
+            }
+        }
+        for key in ["dns", "blocklists", "domains", "firewall", "proxy", "bypass", "settings"] {
+            if let Some(v) = obj.get(key) {
+                if !v.is_object() {
+                    return Err(format!("{key} must be a JSON object"));
+                }
+            }
+        }
+        let mut guard = self.lock.lock().unwrap();
+        let mut merged = serde_json::to_value(&*guard).map_err(|e| e.to_string())?;
+        let mo = merged.as_object_mut().unwrap();
+        for (k, v) in obj {
+            if k == "settings" {
+                let incoming = v.as_object().unwrap();
+                let settings = mo.entry("settings").or_insert_with(|| serde_json::json!({}));
+                let so = settings.as_object_mut().unwrap();
+                for field in ["theme", "log_level", "start_protected"] {
+                    if let Some(val) = incoming.get(field) {
+                        so.insert(field.to_string(), val.clone());
+                    }
+                }
+            } else {
+                mo.insert(k.clone(), v.clone());
+            }
+        }
+        let mut next: ConfigData = serde_json::from_value(merged).map_err(|e| format!("invalid config: {e}"))?;
+        next.settings.listen = guard.settings.listen.clone();
+        if !BLOCK_MODES.contains(&next.dns.block_mode.as_str()) {
+            next.dns.block_mode = "sinkhole".into();
+        }
+        for cat in crate::blocklists::CATEGORIES {
+            next.blocklists
+                .categories
+                .entry(cat.id.to_string())
+                .or_insert(cat.default);
+        }
+        // Preserve runtime-only listen rules
+        self.save_locked(&next)?;
+        *guard = next;
+        Ok(())
+    }
+
+    pub fn data(&self) -> MutexGuard<'_, ConfigData> {
+        self.lock.lock().unwrap()
+    }
+
+    pub fn token(&self) -> String {
+        if let Ok(existing) = fs::read_to_string(&self.token_path) {
+            let trimmed = existing.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        let value = random_token(32);
+        if let Some(parent) = self.token_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        write_token_file(&self.token_path, &value);
+        value
+    }
+
+    pub fn rotate_token(&self) -> String {
+        let value = random_token(32);
+        write_token_file(&self.token_path, &value);
+        value
+    }
+}
+
+fn write_token_file(path: &Path, value: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, format!("{value}\n")).is_ok() {
+        set_private_mode(&tmp);
+        preserve_group(path, &tmp);
+        if fs::rename(&tmp, path).is_ok() {
+            return;
+        }
+    }
+    let _ = fs::write(path, format!("{value}\n"));
+    set_private_mode(path);
+}
+
+/// Restrict a config/token file to owner+group read/write on Unix.
+pub fn set_private_mode(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o640));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Keep the group of an existing file when atomically replacing it, so a root
+/// daemon does not cut off the desktop user that shares the config directory.
+pub fn preserve_group(existing: &Path, replacement: &Path) {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::metadata(existing) {
+            let gid = meta.gid();
+            if gid != 0 {
+                if let Ok(cpath) = CString::new(replacement.as_os_str().as_bytes()) {
+                    unsafe {
+                        let _ = libc::chown(cpath.as_ptr(), u32::MAX, gid);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (existing, replacement);
+    }
+}
+
+pub fn random_token(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    let ok = fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf)).is_ok();
+    if !ok {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+            ^ (std::process::id() as u128) << 32;
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((seed.wrapping_mul(i as u128 + 1) >> ((i % 16) * 8)) & 0xff) as u8;
+        }
+    }
+    let mut out = String::with_capacity(bytes * 2);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn now_secs() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
