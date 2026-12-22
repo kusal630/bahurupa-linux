@@ -33,8 +33,18 @@ pub fn read_token() -> Result<String, String> {
     }
     candidates.push(PathBuf::from("/etc/rethinkd/token"));
     candidates.push(PathBuf::from("/var/lib/rethinkd/token"));
-    if let Ok(home) = std::env::var("HOME") {
-        candidates.push(PathBuf::from(home).join(".config/rethinkd/token"));
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            candidates.push(PathBuf::from(appdata).join("rethinkd").join("token"));
+        }
+    }
+    if let Some(home) = util::home_dir() {
+        candidates.push(home.join(".config").join("rethinkd").join("token"));
+    }
+    // The config directory's sibling token (already pushed above) is the
+    // authoritative location; fall back to the platform default as well.
+    if let Some(dir) = util::default_config_path().parent() {
+        candidates.push(dir.join("token"));
     }
     for path in candidates {
         if let Ok(text) = std::fs::read_to_string(&path) {

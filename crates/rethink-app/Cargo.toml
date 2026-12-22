@@ -14,4 +14,4 @@ serde_json.workspace = true
 eframe.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { workspace = true, features = ["wayland"] }
+eframe = { workspace = true, features = ["x11", "wayland"] }

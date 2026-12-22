@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 const SO_ORIGINAL_DST: i32 = 80;
 
 pub fn base64_encode(data: &[u8]) -> String {

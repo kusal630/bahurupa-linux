@@ -20,6 +20,9 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 }
 
 fn install_signals() {
+    // POSIX signal handlers only exist on Unix. On Windows the default console
+    // handler terminates the process (the OS closes the sockets), which is fine
+    // for a foreground daemon; run it under a service manager to keep it alive.
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);

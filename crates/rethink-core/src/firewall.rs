@@ -18,6 +18,10 @@ pub const CHAIN_DNS: &str = "RETHINK_DNS";
 pub const CHAIN_PROXY: &str = "RETHINK_PROXY";
 pub const JUMP_COMMENT: &str = "rethink-root";
 
+/// Returned when a real (non-dry-run) apply is attempted away from Linux.
+pub const NON_LINUX_FIREWALL: &str =
+    "kernel firewall (iptables) is only supported on Linux; DNS filtering still works";
+
 pub const PRIVATE_V4: &[&str] = &[
     "10.0.0.0/8",
     "172.16.0.0/12",
@@ -128,17 +132,22 @@ pub fn listen_port(listen: &[String], default: u16) -> u16 {
 }
 
 fn find_binary(name: &str) -> String {
-    let path = std::env::var("PATH").unwrap_or_default();
-    for dir in path.split(':') {
-        let p = Path::new(dir).join(name);
-        if p.exists() {
-            return p.to_string_lossy().to_string();
+    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    if let Some(path) = std::env::var_os("PATH") {
+        // `split_paths` handles `:` on Unix and `;` on Windows.
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join(&exe);
+            if p.exists() {
+                return p.to_string_lossy().to_string();
+            }
         }
     }
-    for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
-        let p = Path::new(dir).join(name);
-        if p.exists() {
-            return p.to_string_lossy().to_string();
+    if cfg!(unix) {
+        for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
+            let p = Path::new(dir).join(&exe);
+            if p.exists() {
+                return p.to_string_lossy().to_string();
+            }
         }
     }
     name.to_string()
@@ -261,6 +270,11 @@ impl Firewall {
     }
 
     pub fn available() -> bool {
+        // iptables/ip6tables chains only exist on Linux. Other platforms are
+        // honest about it: no firewall, DNS filtering still works.
+        if !crate::util::has_kernel_firewall() {
+            return false;
+        }
         euid() == 0 || has_capability(12)
     }
 
@@ -357,6 +371,12 @@ impl Firewall {
 
     pub fn apply(&self) -> Result<Vec<Vec<String>>, String> {
         let _guard = self.lock.lock().unwrap();
+        // Dry-run keeps generating and reporting the rule set on every platform
+        // (nothing is executed); a real apply needs the Linux kernel hooks.
+        if !cfg!(target_os = "linux") && !self.dry_run {
+            *self.last_error.lock().unwrap() = Some(NON_LINUX_FIREWALL.into());
+            return Err(NON_LINUX_FIREWALL.into());
+        }
         let mut executed = Vec::new();
         let own_uid = euid();
         let conf = self.cfg.snapshot();

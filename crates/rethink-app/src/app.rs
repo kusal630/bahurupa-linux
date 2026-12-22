@@ -94,6 +94,15 @@ impl Page {
     }
 }
 
+/// Human-readable label for the daemon mode value.
+fn mode_label(mode: &str) -> &'static str {
+    match mode {
+        "dns" => "DNS only",
+        "firewall" => "Firewall only",
+        _ => "DNS + firewall",
+    }
+}
+
 struct Toast {
     text: String,
     ok: bool,
@@ -109,7 +118,7 @@ pub struct RethinkApp {
     initialized: bool,
     applied_theme: String,
     applied_resolved: String,
-    last_snapshot: Instant,
+    ctx: egui::Context,
     countries_requested_at: Option<Instant>,
     started_at: Instant,
     offline_ticks: u32,
@@ -186,7 +195,7 @@ impl RethinkApp {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (msg_tx, msg_rx) = mpsc::channel();
         let (elevate_tx, elevate_rx) = mpsc::channel();
-        crate::state::spawn_worker(cmd_rx, msg_tx);
+        crate::state::spawn_worker(cmd_rx, msg_tx, cc.egui_ctx.clone());
         Self {
             page,
             snapshot: Snapshot::default(),
@@ -196,7 +205,7 @@ impl RethinkApp {
             initialized: false,
             applied_theme: "dark".into(),
             applied_resolved: "dark".into(),
-            last_snapshot: Instant::now(),
+            ctx: cc.egui_ctx.clone(),
             countries_requested_at: None,
             started_at: Instant::now(),
             offline_ticks: 0,
@@ -253,10 +262,14 @@ impl RethinkApp {
             path: path.into(),
             body,
         });
+        // Wake the UI immediately after any action; the worker also wakes us
+        // again as soon as the result and fresh snapshot arrive.
+        self.ctx.request_repaint();
     }
 
     fn refresh(&self) {
         let _ = self.cmd_tx.send(UiCommand::Refresh);
+        self.ctx.request_repaint();
     }
 
     fn toast(&mut self, text: impl Into<String>, ok: bool) {
@@ -279,7 +292,6 @@ impl RethinkApp {
                     if self.snapshot.countries.as_object().map_or(true, |o| o.is_empty()) {
                         self.snapshot.countries = previous_countries;
                     }
-                    self.last_snapshot = Instant::now();
                     if self.snapshot.connected {
                         self.offline_ticks = 0;
                         if !was_connected && self.elevating {
@@ -674,6 +686,44 @@ fn segmented(ui: &mut Ui, options: &[(&str, &str)], current: &str) -> Option<Str
     chosen
 }
 
+/// Mode selector (Both / DNS / Firewall) with explanatory hover hints.
+fn mode_segmented(ui: &mut Ui, current: &str) -> Option<String> {
+    let p = pal();
+    let mut chosen = None;
+    Frame::new()
+        .fill(p.card2)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(10)
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+                for (value, label, hint) in [
+                    ("both", "Both", "DNS + firewall filtering"),
+                    ("dns", "DNS", "DNS filtering only"),
+                    ("firewall", "Firewall", "Per-app firewall only"),
+                ] {
+                    let active = current.eq_ignore_ascii_case(value);
+                    let b = egui::Button::new(
+                        RichText::new(label)
+                            .size(12.0)
+                            .strong()
+                            .color(if active { p.accent_fg } else { p.dim }),
+                    )
+                    .fill(if active { p.accent } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(8)
+                    .min_size(egui::vec2(0.0, 26.0));
+                    if ui.add(b).on_hover_text(hint).clicked() && !active {
+                        chosen = Some(value.to_string());
+                    }
+                }
+            });
+        });
+    chosen
+}
+
 fn kv(ui: &mut Ui, key: &str, value: &str) {
     let p = pal();
     let width = ui.available_width();
@@ -932,9 +982,9 @@ fn card_grid(
     grid_with_cols(ui, count, fit.min(max_cols).min(count), add);
 }
 
-fn compact_nav_button(ui: &mut Ui, page: Page, selected: bool) -> egui::Response {
+fn compact_nav_button(ui: &mut Ui, page: Page, selected: bool, width: f32) -> egui::Response {
     let p = pal();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::click());
     let painter = ui.painter_at(rect);
     if selected {
         painter.rect_filled(rect, CornerRadius::same(8), alpha(p.accent, 34));
@@ -1291,7 +1341,7 @@ impl eframe::App for RethinkApp {
                     ui.add_space(14.0);
                     // Keep navigation scrollable and the status card pinned at
                     // the bottom so short sidebar tiles never overlap.
-                    let bottom_h = if self.snapshot.connected { 112.0 } else { 58.0 };
+                    let bottom_h = if self.snapshot.connected { 76.0 } else { 72.0 };
                     let nav_h = (ui.available_height() - bottom_h - 8.0).max(60.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), nav_h),
@@ -1331,64 +1381,66 @@ impl eframe::App for RethinkApp {
                     ui.add_space(8.0);
                     if self.snapshot.connected {
                         let protected = self.snapshot.protected();
+                        let admin = self.snapshot.privileged();
+                        let status_color = if protected { p.good } else { p.bad };
                         Frame::new()
-                            .fill(if protected { alpha(p.good, 18) } else { alpha(p.bad, 18) })
-                            .stroke(Stroke::new(1.0, alpha(if protected { p.good } else { p.bad }, 100)))
+                            .fill(p.card2)
+                            .stroke(Stroke::new(1.0, p.border))
                             .corner_radius(10)
-                            .inner_margin(Margin::same(10))
+                            .inner_margin(Margin::symmetric(11, 9))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    let (r, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), Sense::hover());
-                                    ui.painter().circle_filled(
-                                        r.center(),
-                                        4.0,
-                                        if protected { p.good } else { p.bad },
-                                    );
+                                    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), Sense::hover());
+                                    ui.painter().circle_filled(r.center(), 3.5, status_color);
                                     ui.label(
                                         RichText::new(if protected { "Protected" } else { "Unprotected" })
-                                            .size(12.0)
+                                            .size(12.5)
                                             .strong()
-                                            .color(if protected { p.good } else { p.bad }),
+                                            .color(status_color),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
-                                            RichText::new(self.snapshot.mode())
+                                            RichText::new(mode_label(self.snapshot.mode()))
                                                 .size(10.5)
-                                                .monospace()
                                                 .color(p.dim),
                                         );
                                     });
                                 });
-                                ui.add_space(2.0);
-                                let admin = self.snapshot.privileged();
-                                ui.label(
-                                    RichText::new(if admin {
-                                        "Administrator mode".to_string()
-                                    } else {
-                                        "Standard mode (limited)".to_string()
+                                ui.add_space(3.0);
+                                let priv_row = ui
+                                    .horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(if admin {
+                                                "Administrator mode"
+                                            } else {
+                                                "Standard mode (limited)"
+                                            })
+                                            .size(10.5)
+                                            .color(if admin { p.accent } else { p.warn }),
+                                        );
                                     })
-                                    .size(10.5)
-                                    .color(if admin { p.accent } else { p.warn }),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "auto-refresh {}s ago",
-                                        self.last_snapshot.elapsed().as_secs()
-                                    ))
-                                    .size(10.5)
-                                    .color(p.mute),
-                                );
+                                    .response;
+                                priv_row.on_hover_text(if admin {
+                                    "Firewall and port-53 hijack are active."
+                                } else {
+                                    "Firewall and port-53 hijack need administrator setup (rethinkctl setup)."
+                                });
                             });
                     } else {
                         Frame::new()
-                            .fill(alpha(p.bad, 18))
-                            .stroke(Stroke::new(1.0, alpha(p.bad, 100)))
+                            .fill(p.card2)
+                            .stroke(Stroke::new(1.0, p.border))
                             .corner_radius(10)
-                            .inner_margin(Margin::same(10))
+                            .inner_margin(Margin::symmetric(11, 9))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
-                                ui.label(RichText::new("Daemon offline").size(12.0).strong().color(p.bad));
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), Sense::hover());
+                                    ui.painter().circle_filled(r.center(), 3.5, p.bad);
+                                    ui.label(RichText::new("Daemon offline").size(12.5).strong().color(p.text));
+                                });
+                                ui.add_space(3.0);
                                 ui.label(RichText::new("Start rethinkd to connect").size(10.5).color(p.dim));
                             });
                     }
@@ -1402,30 +1454,14 @@ impl eframe::App for RethinkApp {
                         .inner_margin(Margin::symmetric(8, 6)),
                 )
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
-                        ui.painter().rect_filled(logo_rect, CornerRadius::same(8), alpha(p.accent, 26));
-                        icons::draw_icon(&ui.painter_at(logo_rect), logo_rect.shrink(6.0), Icon::Logo, p.accent);
-                        ui.add_space(2.0);
-                        // Scrollable icon tabs guarantee no clipping at any tile width.
-                        let avail = (ui.available_width() - 74.0).max(60.0);
-                        ScrollArea::horizontal()
-                            .id_salt("compact_tabs")
-                            .max_width(avail)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.0;
-                                    for page in Page::ALL {
-                                        if compact_nav_button(ui, page, self.page == page).clicked() {
-                                            self.page = page;
-                                        }
-                                    }
-                                });
-                            });
-                        if self.snapshot.connected {
-                            let protected = self.snapshot.protected();
+                    let (connected, protected, mode, privileged) = (
+                        self.snapshot.connected,
+                        self.snapshot.protected(),
+                        self.snapshot.mode().to_string(),
+                        self.snapshot.privileged(),
+                    );
+                    let status_dot = |ui: &mut Ui| {
+                        if connected {
                             let (r, resp) = ui.allocate_exact_size(egui::vec2(14.0, 22.0), Sense::hover());
                             ui.painter().circle_filled(
                                 r.center(),
@@ -1435,18 +1471,79 @@ impl eframe::App for RethinkApp {
                             resp.on_hover_text(format!(
                                 "{} · {} · {}",
                                 if protected { "Protected" } else { "Unprotected" },
-                                self.snapshot.mode(),
-                                if self.snapshot.privileged() { "Administrator mode" } else { "Standard mode (limited)" }
+                                mode_label(&mode),
+                                if privileged { "Administrator" } else { "Standard (limited)" }
                             ));
                         } else {
                             let (r, resp) = ui.allocate_exact_size(egui::vec2(14.0, 22.0), Sense::hover());
                             ui.painter().circle_filled(r.center(), 4.5, p.bad);
                             resp.on_hover_text("Daemon offline");
                         }
-                        if icon_button(ui, Icon::Refresh, "", 0).on_hover_text("Refresh now (Ctrl+R / F5)").clicked() {
-                            self.refresh();
-                        }
-                    });
+                    };
+                    if ui.available_width() < 434.0 {
+                        // Tiny tiles: the title bar and the page tabs get their
+                        // own rows so all nine tabs stay visible at once instead
+                        // of hiding behind a horizontal scroll.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::hover());
+                            ui.painter().rect_filled(logo_rect, CornerRadius::same(8), alpha(p.accent, 26));
+                            icons::draw_icon(&ui.painter_at(logo_rect), logo_rect.shrink(5.5), Icon::Logo, p.accent);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Rethink Root").size(13.5).strong().color(p.text),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button(ui, Icon::Refresh, "", 0).on_hover_text("Refresh now (Ctrl+R / F5)").clicked() {
+                                    self.refresh();
+                                }
+                                status_dot(ui);
+                            });
+                        });
+                        ui.add_space(5.0);
+                        let gap = 3.0f32;
+                        let total = ui.available_width().max(160.0);
+                        let n = Page::ALL.len() as f32;
+                        let bw = ((total - gap * (n - 1.0)) / n).clamp(24.0, 36.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for page in Page::ALL {
+                                if compact_nav_button(ui, page, self.page == page, bw).clicked() {
+                                    self.page = page;
+                                }
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
+                            ui.painter().rect_filled(logo_rect, CornerRadius::same(8), alpha(p.accent, 26));
+                            icons::draw_icon(&ui.painter_at(logo_rect), logo_rect.shrink(6.0), Icon::Logo, p.accent);
+                            ui.add_space(2.0);
+                            // All nine tabs fit in one row at this width.
+                            let avail = (ui.available_width() - 74.0).max(60.0);
+                            ScrollArea::horizontal()
+                                .id_salt("compact_tabs")
+                                .max_width(avail)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        for page in Page::ALL {
+                                            if compact_nav_button(ui, page, self.page == page, 32.0).clicked() {
+                                                self.page = page;
+                                            }
+                                        }
+                                    });
+                                });
+                            status_dot(ui);
+                            if icon_button(ui, Icon::Refresh, "", 0).on_hover_text("Refresh now (Ctrl+R / F5)").clicked() {
+                                self.refresh();
+                            }
+                        });
+                    }
                 });
         }
 
@@ -1483,7 +1580,7 @@ impl eframe::App for RethinkApp {
                                 self.send("POST", "/api/protected", Some(json!({"on": !protected})));
                             }
                             ui.add_space(4.0);
-                            if let Some(mode) = segmented(ui, &[("both", "Both"), ("dns", "DNS"), ("firewall", "Firewall")], self.snapshot.mode()) {
+                            if let Some(mode) = mode_segmented(ui, self.snapshot.mode()) {
                                 self.send("POST", "/api/mode", Some(json!({"mode": mode})));
                             }
                             ui.add_space(4.0);
@@ -1505,7 +1602,7 @@ impl eframe::App for RethinkApp {
                             if ui.add(protect_btn()).clicked() {
                                 self.send("POST", "/api/protected", Some(json!({"on": !protected})));
                             }
-                            if let Some(mode) = segmented(ui, &[("both", "Both"), ("dns", "DNS"), ("firewall", "Firewall")], self.snapshot.mode()) {
+                            if let Some(mode) = mode_segmented(ui, self.snapshot.mode()) {
                                 self.send("POST", "/api/mode", Some(json!({"mode": mode})));
                             }
                             if icon_button(ui, Icon::Refresh, "", 0)
@@ -1597,8 +1694,16 @@ impl eframe::App for RethinkApp {
                     });
             });
 
-        // Keep the "refresh Ns ago" indicator live without busy-looping.
-        ctx.request_repaint_after(Duration::from_millis(1000));
+        // Event-driven repaint scheduling: the background worker wakes the UI
+        // via `ctx.request_repaint()` after every snapshot/action result, and
+        // egui repaints on input. Only keep a short timer while there is
+        // transient state (elevation spinner, offline / auto-start grace, toast
+        // expiry) so an idle connected window uses no periodic wakeups.
+        if self.elevating {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        } else if !self.snapshot.connected || self.toast.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
     }
 }
 

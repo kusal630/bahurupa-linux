@@ -78,6 +78,14 @@ fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "setup" => {
+            if !cfg!(target_os = "linux") {
+                println!(
+                    "Administrator service setup is only available on Linux (systemd + iptables).\n\
+                     On this platform run `rethinkd --config {}` manually; DNS filtering on a high port still works.",
+                    config_path().display()
+                );
+                return Ok(0);
+            }
             let dry = args.iter().any(|a| a == "--dry-run");
             let force_standard = args.iter().any(|a| a == "--standard");
             let Some(bin) = find_rethinkd() else {
@@ -133,6 +141,10 @@ fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "autostart" => {
+            if !cfg!(target_os = "linux") {
+                println!("autostart is only supported on Linux (systemd/XDG); start `rethinkd --config PATH` manually on this platform.");
+                return Ok(0);
+            }
             let sub = args.get(1).map(|s| s.as_str()).unwrap_or("status");
             let base = std::env::var("XDG_CONFIG_HOME")
                 .ok()
@@ -177,10 +189,8 @@ fn run(args: &[String]) -> Result<i32, String> {
         "ui" => {
             let url = ui_url();
             println!("{url}");
-            if args.iter().any(|a| a == "--open")
-                && (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some())
-            {
-                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+            if args.iter().any(|a| a == "--open") {
+                open_in_browser(&url);
             }
             Ok(0)
         }
@@ -650,20 +660,44 @@ fn which(name: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+/// Open a URL in the platform's default browser (only when a desktop session
+/// looks available — never from a headless shell/test).
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    }
+}
+
 fn find_rethinkd() -> Option<std::path::PathBuf> {
+    let exe = format!("rethinkd{}", std::env::consts::EXE_SUFFIX);
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(path) = std::env::var("RETHINK_RETHINKD") {
         if !path.trim().is_empty() {
             candidates.push(std::path::PathBuf::from(path));
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("rethinkd"));
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(dir) = exe_path.parent() {
+            candidates.push(dir.join(&exe));
         }
     }
-    candidates.push(std::path::PathBuf::from("/usr/bin/rethinkd"));
-    candidates.push(std::path::PathBuf::from("/usr/local/bin/rethinkd"));
+    candidates.push(std::path::PathBuf::from("/usr/bin").join(&exe));
+    candidates.push(std::path::PathBuf::from("/usr/local/bin").join(&exe));
     candidates.into_iter().find(|p| p.is_file())
 }
 

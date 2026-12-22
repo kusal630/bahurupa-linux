@@ -10,7 +10,7 @@ use rethink_core::dns::wire::qtype_name;
 use rethink_core::firewall::{discover_apps, Firewall};
 use rethink_core::geo::Geo;
 use rethink_core::proxy::{parse_proxies, profiles_contain, verify_tunnel, TransparentProxy};
-use rethink_core::util::{euid, has_admin_privileges, has_capability, kernel_release, now_secs, os_name};
+use rethink_core::util::{euid, has_admin_privileges, has_capability, has_kernel_firewall, kernel_release, now_secs, os_name};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -924,6 +924,12 @@ impl Daemon {
             .unwrap_or(listen.clone());
         let admin_available = has_admin_privileges();
         let privileged = admin_available && !self.dry_run;
+        // POSIX uid only exists on Unix; keep the string honest elsewhere.
+        let running_as = if cfg!(unix) {
+            format!("{} (uid {})", if euid() == 0 { "root" } else { "user" }, euid())
+        } else {
+            "user".to_string()
+        };
         json!({
             "authed": true,
             "version": VERSION,
@@ -934,15 +940,16 @@ impl Daemon {
             "admin_available": admin_available,
             "dry_run": self.dry_run,
             "limited": !privileged,
+            // "linux" / "macos" / "windows" — matches std::env::consts::OS.
             "platform": std::env::consts::OS,
             "features": {
-                "linux_firewall": cfg!(target_os = "linux") && privileged,
-                "dns_hijack": cfg!(target_os = "linux") && privileged,
-                "transparent_proxy": cfg!(target_os = "linux") && privileged,
+                "linux_firewall": has_kernel_firewall() && privileged,
+                "dns_hijack": has_kernel_firewall() && privileged,
+                "transparent_proxy": has_kernel_firewall() && privileged,
                 "encrypted_dns": true,
                 "local_proxy": true
             },
-            "running_as": format!("{} (uid {})", if euid() == 0 { "root" } else { "user" }, euid()),
+            "running_as": running_as,
             "dns": {
                 "enabled": conf.dns.enabled,
                 "listening": endpoints,

@@ -14,7 +14,9 @@ fn free_port() -> u16 {
 }
 
 fn daemon_binary() -> Option<PathBuf> {
-    let path = Path::new(CTL).parent()?.join("rethinkd");
+    let path = Path::new(CTL)
+        .parent()?
+        .join(format!("rethinkd{}", std::env::consts::EXE_SUFFIX));
     if path.exists() { Some(path) } else { None }
 }
 

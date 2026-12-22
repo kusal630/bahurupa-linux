@@ -117,10 +117,23 @@ pub enum WorkerMsg {
     Countries(Value),
 }
 
-pub fn spawn_worker(cmd_rx: Receiver<UiCommand>, msg_tx: Sender<WorkerMsg>) {
+/// Background worker thread. `ctx` is woken after every message it emits so the
+/// egui UI repaints immediately (action results, mode/protection toggles and
+/// background snapshots all show up within milliseconds instead of waiting on
+/// an artificial UI timer).
+pub fn spawn_worker(
+    cmd_rx: Receiver<UiCommand>,
+    msg_tx: Sender<WorkerMsg>,
+    ctx: eframe::egui::Context,
+) {
     thread::Builder::new()
         .name("api-worker".into())
         .spawn(move || {
+            let send = |msg: WorkerMsg| -> bool {
+                let ok = msg_tx.send(msg).is_ok();
+                ctx.request_repaint();
+                ok
+            };
             let mut immediate = true;
             let mut last_connected = true;
             loop {
@@ -134,7 +147,7 @@ pub fn spawn_worker(cmd_rx: Receiver<UiCommand>, msg_tx: Sender<WorkerMsg>) {
                             // GeoIP is lazy: only load the range dump when the
                             // Statistics page is open, keeping idle RAM low.
                             if let Ok(value) = call("GET", "/api/stats/countries", None) {
-                                let _ = msg_tx.send(WorkerMsg::Countries(value));
+                                let _ = send(WorkerMsg::Countries(value));
                             }
                         }
                         Ok(UiCommand::Action { method, path, body }) => {
@@ -149,10 +162,10 @@ pub fn spawn_worker(cmd_rx: Receiver<UiCommand>, msg_tx: Sender<WorkerMsg>) {
                                         .unwrap_or_else(|| {
                                             if ok { "Done".to_string() } else { "Action failed".to_string() }
                                         });
-                                    let _ = msg_tx.send(WorkerMsg::ActionResult { ok, message });
+                                    let _ = send(WorkerMsg::ActionResult { ok, message });
                                 }
                                 Err(err) => {
-                                    let _ = msg_tx.send(WorkerMsg::ActionResult { ok: false, message: err });
+                                    let _ = send(WorkerMsg::ActionResult { ok: false, message: err });
                                 }
                             }
                         }
@@ -166,13 +179,13 @@ pub fn spawn_worker(cmd_rx: Receiver<UiCommand>, msg_tx: Sender<WorkerMsg>) {
                         if let UiCommand::Action { method, path, body } = cmd {
                             match call(method, &path, body.as_ref()) {
                                 Ok(_) => {
-                                    let _ = msg_tx.send(WorkerMsg::ActionResult {
+                                    let _ = send(WorkerMsg::ActionResult {
                                         ok: true,
                                         message: "Done".to_string(),
                                     });
                                 }
                                 Err(err) => {
-                                    let _ = msg_tx.send(WorkerMsg::ActionResult { ok: false, message: err });
+                                    let _ = send(WorkerMsg::ActionResult { ok: false, message: err });
                                 }
                             }
                         }
@@ -180,12 +193,8 @@ pub fn spawn_worker(cmd_rx: Receiver<UiCommand>, msg_tx: Sender<WorkerMsg>) {
                 }
                 let snap = Snapshot::load();
                 last_connected = snap.connected;
-                if msg_tx.send(WorkerMsg::Snapshot(Box::new(snap))).is_err() {
+                if !send(WorkerMsg::Snapshot(Box::new(snap))) {
                     break;
-                }
-                // Tighten refresh cadence right after an action.
-                if did_action {
-                    thread::sleep(Duration::from_millis(150));
                 }
             }
         })

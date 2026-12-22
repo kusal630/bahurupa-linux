@@ -237,6 +237,16 @@ fn write_user_autostart_desktop(bin: &Path, config: &Path) -> Result<PathBuf, St
 /// Root-only installer. Copies binaries into the prefix, creates the default
 /// config and token, and enables the system service at boot.
 pub fn install_system(enable: bool, plan_only: bool) -> i32 {
+    // systemd + /etc layout is Linux-only; elsewhere tell the user to run the
+    // daemon manually rather than pretending a service was installed.
+    if !cfg!(target_os = "linux") {
+        let _ = (enable, plan_only);
+        print_result(
+            false,
+            "--install-system is only supported on Linux; start the daemon manually with `rethinkd --config PATH`",
+        );
+        return 1;
+    }
     let source = match std::env::current_exe().and_then(|p| p.canonicalize()) {
         Ok(p) => p,
         Err(e) => {
@@ -363,11 +373,30 @@ pub fn install_system(enable: bool, plan_only: bool) -> i32 {
         let _ = Command::new(&systemctl).arg("daemon-reload").output();
         if enable {
             let out = Command::new(&systemctl)
-                .args(["enable", "--now", UNIT_NAME])
+                .args(["enable", UNIT_NAME])
                 .output();
             match out {
                 Ok(o) if o.status.success() => {
-                    println!("rethinkd: installed {} and enabled {UNIT_NAME} for boot", service_bin.display());
+                    // Always restart after installing a new binary so an
+                    // already-running service loads the updated executable
+                    // (enable --now does not restart an active unit).
+                    let restart = Command::new(&systemctl)
+                        .args(["restart", UNIT_NAME])
+                        .output();
+                    match restart {
+                        Ok(r) if r.status.success() => {
+                            println!("rethinkd: installed {} and enabled {UNIT_NAME} for boot", service_bin.display());
+                        }
+                        Ok(r) => {
+                            let stderr = String::from_utf8_lossy(&r.stderr);
+                            eprintln!("rethinkd: systemctl restart failed: {}", stderr.trim());
+                            return 1;
+                        }
+                        Err(e) => {
+                            print_result(false, &format!("systemctl restart: {e}"));
+                            return 1;
+                        }
+                    }
                 }
                 Ok(o) => {
                     let stderr = String::from_utf8_lossy(&o.stderr);
@@ -391,6 +420,13 @@ pub fn install_system(enable: bool, plan_only: bool) -> i32 {
 /// Enable a per-user login autostart (standard/unprivileged mode). Uses a
 /// systemd user unit when available, with an XDG autostart fallback.
 pub fn install_user_autostart(bin: &Path, config: &Path, enable: bool, plan_only: bool) -> Result<String, String> {
+    if !cfg!(target_os = "linux") {
+        let _ = (bin, config, enable, plan_only);
+        return Err(format!(
+            "login autostart is only supported on Linux (systemd/XDG); start the daemon manually with `rethinkd --config {}`",
+            config.display()
+        ));
+    }
     if plan_only {
         let base = home_dir()
             .map(|h| h.join(".config"))

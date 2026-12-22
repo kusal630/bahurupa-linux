@@ -54,6 +54,7 @@ fn config_defaults_seed_categories_and_save_atomically() {
 }
 
 #[test]
+#[cfg(unix)]
 fn config_token_created_stable_rotated_and_group_readable() {
     use std::os::unix::fs::PermissionsExt;
     let dir = temp_dir("tok");

@@ -6,20 +6,69 @@ pub fn now_secs() -> i64 {
 
 /// Resolve the daemon config path using the same rules as the original app:
 /// `$RETHINK_CONFIG`, then `/etc/rethinkd/config.json` for root, otherwise
-/// `~/.config/rethinkd/config.json`.
+/// `~/.config/rethinkd/config.json`. On Windows the per-user directory is
+/// `%APPDATA%\rethinkd\config.json` because `/etc` does not exist there.
 pub fn default_config_path() -> std::path::PathBuf {
     if let Ok(path) = std::env::var("RETHINK_CONFIG") {
         if !path.trim().is_empty() {
             return std::path::PathBuf::from(path);
         }
     }
-    if euid() == 0 {
-        return std::path::PathBuf::from("/etc/rethinkd/config.json");
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                return std::path::PathBuf::from(appdata).join("rethinkd").join("config.json");
+            }
+        }
+        if let Some(home) = home_dir() {
+            return home.join("AppData").join("Roaming").join("rethinkd").join("config.json");
+        }
+        return std::path::PathBuf::from("rethinkd").join("config.json");
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| "/tmp".into());
-    std::path::PathBuf::from(home).join(".config/rethinkd/config.json")
+    #[cfg(not(windows))]
+    {
+        if euid() == 0 {
+            return std::path::PathBuf::from("/etc/rethinkd/config.json");
+        }
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| "/tmp".into());
+        std::path::PathBuf::from(home).join(".config/rethinkd/config.json")
+    }
+}
+
+/// Per-user home directory: `$HOME` on Unix, `%USERPROFILE%` on Windows.
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    for key in ["HOME", "USERPROFILE"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.trim().is_empty() {
+                return Some(std::path::PathBuf::from(value));
+            }
+        }
+    }
+    None
+}
+
+/// Per-user cache directory (`$XDG_CACHE_HOME`, else `~/.cache`, else the
+/// platform temp dir) with `app` appended.
+pub fn cache_dir(app: &str) -> std::path::PathBuf {
+    if let Ok(base) = std::env::var("XDG_CACHE_HOME") {
+        if !base.trim().is_empty() {
+            return std::path::PathBuf::from(base).join(app);
+        }
+    }
+    if let Some(home) = home_dir() {
+        return home.join(".cache").join(app);
+    }
+    std::env::temp_dir().join(app)
+}
+
+/// Whether this platform has the Linux kernel hooks the daemon relies on for
+/// real firewalling, port-53 hijacking and transparent proxying. Other
+/// platforms still run DNS filtering and a local (non-transparent) proxy.
+pub fn has_kernel_firewall() -> bool {
+    cfg!(target_os = "linux")
 }
 
 pub fn euid() -> u32 {
@@ -61,19 +110,22 @@ pub fn has_capability(bit: u32) -> bool {
 }
 
 /// Whether this process can apply the real firewall, bind privileged DNS ports
-/// and use transparent proxy redirection.
+/// and use transparent proxy redirection. Only Linux has those kernel hooks;
+/// every other platform reports limited/standard mode honestly.
 pub fn has_admin_privileges() -> bool {
-    if euid() == 0 && cfg!(unix) {
-        return true;
-    }
     #[cfg(target_os = "linux")]
     {
+        if euid() == 0 {
+            return true;
+        }
         return has_capability(CAP_NET_ADMIN)
             && has_capability(CAP_NET_BIND_SERVICE)
             && has_capability(CAP_NET_RAW);
     }
-    #[allow(unreachable_code)]
-    false
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 pub fn os_name() -> String {

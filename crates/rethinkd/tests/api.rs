@@ -680,6 +680,7 @@ fn daemon_proxy_import_use_and_tunnel_test() {
 }
 
 #[test]
+#[cfg(unix)]
 fn daemon_rejects_bad_requests_and_stops_on_sigterm() {
     let mut d = start_daemon("sigterm");
     let p = d.port;

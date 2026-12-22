@@ -22,13 +22,7 @@ pub const URLS: &[&str] = &[
 ];
 
 fn cache_dir() -> PathBuf {
-    if let Ok(base) = std::env::var("XDG_CACHE_HOME") {
-        if !base.trim().is_empty() {
-            return PathBuf::from(base).join("rethinkd");
-        }
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".cache/rethinkd")
+    crate::util::cache_dir("rethinkd")
 }
 
 use std::cmp::Ord;

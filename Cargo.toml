@@ -15,7 +15,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 webpki-roots = "1"
 libc = "0.2"
 flate2 = "1"
-eframe = { version = "0.31", default-features = false, features = ["glow", "x11", "default_fonts"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 
 [profile.release]
 opt-level = 3

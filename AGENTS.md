@@ -352,3 +352,65 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
   setup, real iptables rules with root, real FortiGate network, and windowed
   Windows/macOS builds (cross-platform cfg + GitHub Actions workflow added after
   Linux release).
+
+## 12. Cross-platform compile support + release CI (2026-12-22)
+
+- Workspace now compiles on Windows and macOS while keeping Linux behavior
+  identical:
+  - `rethink-core`: `util::default_config_path` uses `%APPDATA%\rethinkd\config.json`
+    on Windows (Linux root/`~/.config` rules unchanged); added portable
+    `util::home_dir()`, `util::cache_dir()` (used by `geo.rs`),
+    `util::has_kernel_firewall()`. `has_admin_privileges()` is Linux-only (false
+    elsewhere). `firewall.rs`: `find_binary` uses `split_paths` + `EXE_SUFFIX`,
+    `Firewall::available()` false off Linux, real `apply()` returns
+    `NON_LINUX_FIREWALL` (dry-run still emits the rule plan, never execs).
+    `proxy.rs`: `SO_ORIGINAL_DST` const is `cfg(target_os = "linux")`; non-Linux
+    `original_dst()` returns an honest error (transparent proxy unavailable).
+    `client.rs` token lookup includes `%APPDATA%` + default config dir.
+  - `rethinkd`: `install_system`/`install_user_autostart` return a clear
+    "Linux-only" message off Linux; non-Unix signal handling is a documented no-op;
+    status `platform` = `std::env::consts::OS` (`linux`/`macos`/`windows`),
+    `running_as` has no fake uid off Unix; `features.*` Linux flags stay false.
+  - `rethinkctl`: `setup`/`autostart` explain Linux-only off Linux; `--open`
+    uses `xdg-open`/`open`/`cmd /C start`; `find_rethinkd` honors `EXE_SUFFIX`.
+  - `rethink-app`: eframe features split — workspace base = `glow, default_fonts`;
+    `x11, wayland` only on `cfg(target_os = "linux")`.
+  - Tests: permission-mode test (`core.rs`) and SIGTERM test (`api.rs`) are
+    `#[cfg(unix)]`; CLI/selftest helpers look for `rethinkd{EXE_SUFFIX}`.
+- `.github/workflows/release.yml`: on `v*` tags or `workflow_dispatch` (optional
+  `tag` input) builds Linux x86_64 (`make deb`/`build-deb.sh` + tests), Windows
+  x86_64 (zip + sha256), macOS `macos-15-intel` + `macos-latest` (tar.gz + sha256),
+  then a release job using `gh release upload --clobber` / `gh release create`
+  (updates existing releases, never deletes them).
+- Not verified locally: Windows/macOS compilation (no rustup/cross targets on
+  this machine); only Linux `cargo check --workspace` and `cargo test --workspace`
+  were run. Workflow YAML validated with `yq`.
+
+## 13. UI responsiveness/polish + live campus bypass test (2026-12-22)
+
+- Located UI toggle lag: worker emitted WorkerMsg without waking egui, and app
+  only scheduled a 1s repaint timer. `state::spawn_worker` now takes an
+  `egui::Context` and calls `ctx.request_repaint()` after every snapshot/action
+  result/countries message; all commands/refresh wake immediately. Removed the
+  unconditional 1s repaint loop (event-driven now; timers only while elevating,
+  offline or a toast is expiring), cutting idle UI wakeups to near zero.
+- Replaced debug-looking sidebar footer: removed `auto-refresh Ns ago`; clean
+  neutral two-line status card with Protected/Unprotected dot + mode label
+  (`DNS + firewall` / `DNS only` / `Firewall only`) and a subtle privilege line
+  (`Administrator mode` or `Standard mode (limited)`) with hover explanation.
+  Added clearer `mode_segmented` buttons + hover hints. Verified tiling captures
+  at 360x320, 900x700 and 1180x800 after changes.
+- `install.rs` now runs `systemctl enable` then `systemctl restart` so upgrades
+  restart an already-active service and load the newly installed binary instead
+  of continuing with the old in-memory executable.
+- Live SNUC college Wi-Fi bypass test (SSID SNUC, 10.59.x): probe showed Google
+  & Quad9 DoH blocked (TLS/timeouts), Google/Quad9/AdGuard DoT timed out,
+  Cloudflare DoH (~113 ms), AdGuard DoH (~547 ms), Cloudflare DoT (~17 ms)
+  working. Activating bypass selected Cloudflare DoH, installed `RETHINK_DNS`,
+  `RETHINK_PROXY`, `RETHINK_APPS` iptables chains, redirected UDP/TCP 53, and
+  served system DNS + HTTPS (`example.com`, `reddit.com` HTTP 200). Config
+  restored to pre-test state (protected off, bypass off, upstream system).
+  This proves encrypted-DNS/port-53 bypass on this network; does not prove
+  bypass of full TLS deep inspection or SNI/URL filtering.
+- Final checks after fixes: `cargo test --workspace --offline` = 21 passed;
+  `make smoke` ok; `make deb` rebuilt new assets; release workflow YAML valid.

@@ -95,12 +95,27 @@ for builds launched from a checkout or installed without root.
 
 ### Release downloads
 
-The GitHub release publishes `rethinkd_<version>_amd64.deb`,
-`rethinkd_<version>_linux_amd64.tar.gz` and `SHA256SUMS.txt`. The tarball builds
-the Rust workspace with `cargo build --release -p rethinkd -p rethinkctl -p rethink-app`.
-Windows and macOS builds are produced by the cross-platform GitHub Actions workflow
-once their native toolchains are available; the Linux `.deb` remains the primary
-supported package.
+Pushing a `v*` tag (or manually running the **Release** GitHub Actions workflow
+with a tag) builds and publishes:
+
+- Linux x86_64: `rethinkd_<version>_amd64.deb`, `rethinkd_<version>_linux_amd64.tar.gz`, `SHA256SUMS.txt`
+- Windows x86_64: `rethinkd_<version>_windows_x86_64.zip` (+ `.sha256`)
+- macOS: `rethinkd_<version>_macos_arm64.tar.gz` and `rethinkd_<version>_macos_x86_64.tar.gz` (+ `.sha256`)
+
+Existing releases are updated in place (assets re-uploaded), never deleted. The source
+tarball builds the Rust workspace with `cargo build --release -p rethinkd -p rethinkctl -p rethink-app`.
+The Linux `.deb` remains the primary supported package.
+
+### Windows & macOS (limited mode)
+
+The workspace compiles natively on Windows and macOS (`cargo build --release -p rethinkd -p rethinkctl -p rethink-app`),
+where `status.platform` reports `windows` or `macos`. DNS filtering on the configured
+high port (default `127.0.0.1:5300`) and encrypted upstreams (DoH/DoT) work; the
+iptables kernel firewall, port-53 hijack and transparent proxy redirection are
+Linux-only, so those features report unavailable, `--dry-run` remains a safe no-op,
+and the daemon runs in **standard (limited)** mode. On Windows the config lives in
+`%APPDATA%\rethinkd\config.json`; `rethinkctl setup`/`autostart` explain that admin
+setup is Linux-only.
 
 ### Responsive tiling and low resource use
 
