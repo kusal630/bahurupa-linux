@@ -378,7 +378,7 @@ fn daemon_api_end_to_end() {
     let (status, s) = api(p, &d.token, "GET", "/api/status", None);
     assert_eq!(status, 200);
     assert_eq!(s["authed"], true);
-    assert_eq!(s["version"], "0.3.2");
+    assert_eq!(s["version"], "0.4.0");
     assert_eq!(s["protected"], true);
     assert_eq!(s["mode"], "both");
     assert_eq!(s["firewall"]["dry_run"], true);
@@ -407,6 +407,57 @@ fn daemon_api_end_to_end() {
     assert_eq!(api(p, &d.token, "POST", "/api/dns/domain", Some(&json!({"domain": "x.test", "action": "explode"}))).0, 400);
     assert_eq!(api(p, &d.token, "POST", "/api/blocklists/test", Some(&json!({}))).0, 400);
     assert_eq!(api(p, &d.token, "DELETE", "/api/dns/domain/good.blocked.test", None).0, 200);
+
+    // --- wildcard / regex rules and local DNS rewrites ---
+    assert_eq!(api(p, &d.token, "POST", "/api/dns/domain", Some(&json!({"domain": "*.wildblock.test", "action": "block"}))).0, 200);
+    let (_, body) = api(p, &d.token, "POST", "/api/blocklists/test", Some(&json!({"domain": "x.wildblock.test"})));
+    assert_eq!(body["blocked"], true, "{body}");
+    let (_, body) = api(p, &d.token, "POST", "/api/blocklists/test", Some(&json!({"domain": "wildblock.test"})));
+    assert_eq!(body["blocked"], false, "{body}");
+    assert_eq!(api(p, &d.token, "POST", "/api/dns/domain", Some(&json!({"domain": "re:^ad\\d+\\.regex\\.test$", "action": "block"}))).0, 200);
+    let (_, body) = api(p, &d.token, "POST", "/api/blocklists/test", Some(&json!({"domain": "ad42.regex.test"})));
+    assert_eq!(body["blocked"], true, "{body}");
+    assert_eq!(api(p, &d.token, "POST", "/api/dns/domain", Some(&json!({"domain": "re:[", "action": "block"}))).0, 400);
+    let (status, body) = api(p, &d.token, "POST", "/api/dns/rewrite", Some(&json!({"domain": "*.local.test", "target": "192.0.2.9"})));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(api(p, &d.token, "POST", "/api/dns/rewrite", Some(&json!({"domain": "lan.test", "target": "192.0.2.10"}))).0, 200);
+    assert_eq!(api(p, &d.token, "POST", "/api/dns/rewrite", Some(&json!({"domain": "lan.test", "target": "not-an-ip"}))).0, 400);
+    let (_, dns_rules) = api(p, &d.token, "GET", "/api/dns", None);
+    assert_eq!(dns_rules["rewrites"]["*.local.test"], "192.0.2.9");
+    let rewritten = dns_query(d.dns_port, "host.local.test", 1);
+    assert_eq!(rewritten[3] & 0x0f, 0);
+    assert_eq!(&rewritten[rewritten.len() - 4..], &[192, 0, 2, 9]);
+    assert_eq!(api(p, &d.token, "DELETE", "/api/dns/rewrite/lan.test", None).0, 200);
+    assert_eq!(api(p, &d.token, "DELETE", "/api/dns/rewrite/lan.test", None).0, 400);
+
+    // --- advanced firewall options + per-app usage monitor ---
+    let (status, body) = api(p, &d.token, "POST", "/api/firewall", Some(&json!({
+        "block_quic": true, "ip_denylist": "203.0.113.0/24\n2001:db8::/32"
+    })));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["block_quic"], true);
+    assert_eq!(body["ip_denylist"], json!(["203.0.113.0/24", "2001:db8::/32"]));
+    let (_, s) = api(p, &d.token, "GET", "/api/status", None);
+    assert_eq!(s["firewall"]["block_quic"], true);
+    assert_eq!(s["firewall"]["ip_denylist"].as_array().unwrap().len(), 2);
+    assert!(s["service"]["root"]["installed"].is_boolean());
+    assert_eq!(api(p, &d.token, "POST", "/api/firewall", Some(&json!({"ip_denylist": ["not-a-cidr"]}))).0, 400);
+    assert_eq!(api(p, &d.token, "POST", "/api/firewall", Some(&json!({"block_quic": "yes"}))).0, 400);
+    assert_eq!(api(p, &d.token, "POST", "/api/firewall", Some(&json!({}))).0, 400);
+    let (status, usage) = api(p, &d.token, "GET", "/api/apps/usage", None);
+    assert_eq!(status, 200);
+    assert!(usage["apps"].is_array());
+    assert!(usage["samples"].is_array());
+    assert!(usage["note"].as_str().unwrap_or("").contains("iptables"));
+    let (status, svc) = api(p, &d.token, "GET", "/api/service", None);
+    assert_eq!(status, 200);
+    assert!(svc["user"]["autostart"].is_boolean());
+    assert_eq!(api(p, &d.token, "POST", "/api/service/autostart", Some(&json!({"target": "bogus", "enabled": true}))).0, 400);
+    let (status, svc) = api(p, &d.token, "POST", "/api/service/autostart", Some(&json!({"target": "root", "enabled": false})));
+    assert_eq!(status, 200, "{svc}");
+    assert!(svc["message"].as_str().unwrap_or("").contains("root"));
+    // Restore defaults for the remaining assertions.
+    assert_eq!(api(p, &d.token, "POST", "/api/firewall", Some(&json!({"block_quic": false, "ip_denylist": []}))).0, 200);
 
     // --- DNS wire replies against the live server ---
     let sink = dns_query(d.dns_port, "blocked.test", 1);
@@ -558,7 +609,7 @@ fn daemon_api_end_to_end() {
 
     // --- settings ---
     let (_, settings) = api(p, &d.token, "GET", "/api/settings", None);
-    assert_eq!(settings["version"], "0.3.2");
+    assert_eq!(settings["version"], "0.4.0");
     assert_eq!(settings["dry_run"], true);
     assert_eq!(settings["token_hint"].as_str().unwrap().len(), 8);
     assert_eq!(api(p, &d.token, "POST", "/api/settings", Some(&json!({"listen": "127.0.0.1:9"}))).0, 400);

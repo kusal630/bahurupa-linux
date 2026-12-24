@@ -5,8 +5,10 @@
 
 use crate::config::CustomList;
 use crate::http_client;
+use regex_lite::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -264,6 +266,67 @@ pub fn normalise(domain: &str) -> Option<String> {
     Some(d)
 }
 
+/// Validate and canonicalise a per-domain rule. Supported forms:
+/// - plain domain (`example.com`) with suffix walk-up
+/// - wildcard subdomains (`*.example.com`) matching subdomains only
+/// - regex (`re:^ads\\d+\\.example\\.com$`) matched against the full name
+pub fn normalise_domain_rule(raw: &str) -> Result<String, String> {
+    let rule = raw.trim();
+    if rule.is_empty() {
+        return Err("domain rule must not be empty".into());
+    }
+    if rule.len() > 256 {
+        return Err("domain rule is too long".into());
+    }
+    if let Some(expr) = rule.strip_prefix("re:") {
+        let expr = expr.trim();
+        if expr.is_empty() {
+            return Err("regex rule must not be empty".into());
+        }
+        if expr.len() > 200 {
+            return Err("regex rule is too long (max 200 chars)".into());
+        }
+        Regex::new(expr).map_err(|e| format!("invalid regex: {e}"))?;
+        return Ok(format!("re:{expr}"));
+    }
+    if let Some(rest) = rule.strip_prefix("*.") {
+        let domain = normalise(rest).ok_or_else(|| "invalid wildcard domain".to_string())?;
+        return Ok(format!("*.{domain}"));
+    }
+    normalise(rule).ok_or_else(|| "invalid domain rule".to_string())
+}
+
+/// Validate a rewrite target (single IPv4 or IPv6 address).
+pub fn normalise_rewrite_target(raw: &str) -> Result<String, String> {
+    let target = raw.trim();
+    target
+        .parse::<IpAddr>()
+        .map(|ip| ip.to_string())
+        .map_err(|_| "rewrite target must be an IPv4 or IPv6 address".to_string())
+}
+
+/// Canonical key for a rewrite rule: plain domain or `*.domain`.
+pub fn normalise_rewrite_domain(raw: &str) -> Result<String, String> {
+    let rule = raw.trim();
+    if let Some(rest) = rule.strip_prefix("*.") {
+        let domain = normalise(rest).ok_or_else(|| "invalid wildcard domain".to_string())?;
+        return Ok(format!("*.{domain}"));
+    }
+    normalise(rule).ok_or_else(|| "invalid rewrite domain".to_string())
+}
+
+fn regex_match(regexes: &[Regex], name: &str) -> bool {
+    regexes.iter().any(|r| r.is_match(name))
+}
+
+fn wildcard_match(suffixes: &[String], name: &str) -> bool {
+    suffixes.iter().any(|suffix| {
+        name.len() > suffix.len() + 1
+            && name.ends_with(suffix)
+            && name.as_bytes()[name.len() - suffix.len() - 1] == b'.'
+    })
+}
+
 pub fn parse_list(text: &str, fmt: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     for raw in text.lines() {
@@ -400,6 +463,12 @@ struct Inner {
     enabled_custom: HashSet<String>,
     domain_block: HashSet<String>,
     domain_allow: HashSet<String>,
+    block_wildcards: Vec<String>,
+    allow_wildcards: Vec<String>,
+    block_regex: Vec<Regex>,
+    allow_regex: Vec<Regex>,
+    rewrites_exact: BTreeMap<String, String>,
+    rewrites_wildcard: Vec<(String, String)>,
     builtin: HashSet<String>,
 }
 
@@ -420,6 +489,12 @@ impl BlocklistManager {
             enabled_custom: HashSet::new(),
             domain_block: HashSet::new(),
             domain_allow: HashSet::new(),
+            block_wildcards: Vec::new(),
+            allow_wildcards: Vec::new(),
+            block_regex: Vec::new(),
+            allow_regex: Vec::new(),
+            rewrites_exact: BTreeMap::new(),
+            rewrites_wildcard: Vec::new(),
             builtin: BUILTIN.iter().map(|s| s.to_string()).collect(),
         };
         Self {
@@ -478,6 +553,7 @@ impl BlocklistManager {
         custom: &[CustomList],
         domain_block: &[String],
         domain_allow: &[String],
+        rewrites: &BTreeMap<String, String>,
     ) {
         let mut g = self.inner.lock().unwrap();
         g.enabled_categories = categories
@@ -490,8 +566,84 @@ impl BlocklistManager {
             let meta = g.meta.entry(entry.id.clone()).or_default();
             meta.url = entry.url.clone();
         }
-        g.domain_block = domain_block.iter().filter_map(|d| normalise(d)).collect();
-        g.domain_allow = domain_allow.iter().filter_map(|d| normalise(d)).collect();
+        let compile = |rules: &[String]| -> (HashSet<String>, Vec<String>, Vec<Regex>) {
+            let mut exact = HashSet::new();
+            let mut wild = Vec::new();
+            let mut regex = Vec::new();
+            for raw in rules {
+                match normalise_domain_rule(raw) {
+                    Ok(rule) => {
+                        if let Some(expr) = rule.strip_prefix("re:") {
+                            if let Ok(r) = Regex::new(expr) {
+                                regex.push(r);
+                            }
+                        } else if let Some(suffix) = rule.strip_prefix("*.") {
+                            wild.push(suffix.to_string());
+                        } else {
+                            exact.insert(rule);
+                        }
+                    }
+                    Err(_) => {
+                        // Tolerate legacy/plain entries that normalise() used to
+                        // accept; ignore anything malformed.
+                        if let Some(d) = normalise(raw) {
+                            exact.insert(d);
+                        }
+                    }
+                }
+            }
+            (exact, wild, regex)
+        };
+        let (block, block_wild, block_re) = compile(domain_block);
+        let (allow, allow_wild, allow_re) = compile(domain_allow);
+        g.domain_block = block;
+        g.block_wildcards = block_wild;
+        g.block_regex = block_re;
+        g.domain_allow = allow;
+        g.allow_wildcards = allow_wild;
+        g.allow_regex = allow_re;
+        g.rewrites_exact.clear();
+        g.rewrites_wildcard.clear();
+        for (domain, target) in rewrites {
+            let Ok(key) = normalise_rewrite_domain(domain) else { continue };
+            let Ok(ip) = normalise_rewrite_target(target) else { continue };
+            if let Some(suffix) = key.strip_prefix("*.") {
+                g.rewrites_wildcard.push((suffix.to_string(), ip));
+            } else {
+                g.rewrites_exact.insert(key, ip);
+            }
+        }
+        // Longest suffix first so `*.sub.example.com` wins over `*.example.com`.
+        g.rewrites_wildcard
+            .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.0.cmp(&b.0)));
+    }
+
+    /// Local DNS rewrite target for `name` (exact/parent domain or wildcard).
+    pub fn rewrite_target(&self, name: &str) -> Option<String> {
+        let d = normalise(name)?;
+        let g = self.inner.lock().unwrap();
+        if g.rewrites_exact.is_empty() && g.rewrites_wildcard.is_empty() {
+            return None;
+        }
+        if let Some(ip) = g.rewrites_exact.get(&d) {
+            return Some(ip.clone());
+        }
+        let parts: Vec<&str> = d.split('.').collect();
+        for i in 1..parts.len() {
+            let candidate = parts[i..].join(".");
+            if let Some(ip) = g.rewrites_exact.get(&candidate) {
+                return Some(ip.clone());
+            }
+        }
+        for (suffix, ip) in &g.rewrites_wildcard {
+            if d.len() > suffix.len() + 1
+                && d.ends_with(suffix)
+                && d.as_bytes()[d.len() - suffix.len() - 1] == b'.'
+            {
+                return Some(ip.clone());
+            }
+        }
+        None
     }
 
     pub fn set_enabled(&self, id: &str, enabled: bool) {
@@ -606,10 +758,16 @@ impl BlocklistManager {
     pub fn check(&self, name: &str) -> Option<String> {
         let d = normalise(name)?;
         let g = self.inner.lock().unwrap();
-        if walk_hit(&d, &g.domain_allow) {
+        if walk_hit(&d, &g.domain_allow)
+            || wildcard_match(&g.allow_wildcards, &d)
+            || regex_match(&g.allow_regex, &d)
+        {
             return None;
         }
-        if walk_hit(&d, &g.domain_block) {
+        if walk_hit(&d, &g.domain_block)
+            || wildcard_match(&g.block_wildcards, &d)
+            || regex_match(&g.block_regex, &d)
+        {
             return Some("domain:block".into());
         }
         if walk_hit(&d, &g.builtin) {

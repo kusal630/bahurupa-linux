@@ -68,6 +68,16 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.4.0" date="2026-12-24">
+      <description>
+        <p>One-time root setup with persistent root-at-login and a user-controlled login autostart toggle, modern bundled Inter/JetBrains Mono typography, and further Android parity.</p>
+        <ul>
+          <li>First launch asks for administrator approval once; once granted the daemon runs as a root systemd service at every boot without asking again. Declining still starts standard limited mode; both root and per-user login autostart can be toggled in Configure, CLI or API.</li>
+          <li>Modern material-inspired UI with bundled Inter and JetBrains Mono fonts; confusing administrator/standard label removed from the sidebar.</li>
+          <li>Wildcard and regex per-domain rules, local DNS rewrites, QUIC (UDP/443) blocking, destination IP/CIDR denylist, and a per-app connection/process monitor.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.2" date="2026-12-24">
       <description>
         <p>WARP pool expansion, resilient public-IP rotation fallback, preset/custom DNS blocklists that populate automatically, and automatic WireGuard helper installation for Proton VPN configs.</p>

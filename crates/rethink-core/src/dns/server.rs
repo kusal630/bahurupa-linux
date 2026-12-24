@@ -14,11 +14,15 @@ use std::time::Duration;
 pub type Matcher = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub type QueryHook = Arc<dyn Fn(&str, u16, &str, bool, Option<&str>) + Send + Sync>;
 pub type AnswersHook = Arc<dyn Fn(&str, Vec<String>) + Send + Sync>;
+pub type RewriteHook = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 pub struct DnsHooks {
     pub matcher: Matcher,
     pub on_query: QueryHook,
     pub on_answers: Option<AnswersHook>,
+    /// Optional local rewrite lookup (returns an IP address string). Checked
+    /// before block rules so user overrides always win.
+    pub rewrite: Option<RewriteHook>,
 }
 
 enum Job {
@@ -242,6 +246,17 @@ pub fn handle_query(
         Err(_) => return None,
     };
     let (name, qtype, _qclass) = parsed.questions.first()?.clone();
+    if let Some(rewrite) = &hooks.rewrite {
+        if let Some(target) = rewrite(&name) {
+            (hooks.on_query)(&name, qtype, client, false, None);
+            if let Ok(reply) = wire::rewrite_reply(query, &target) {
+                if let Some(cb) = &hooks.on_answers {
+                    cb(&name, wire::answer_ips(&reply));
+                }
+                return Some(reply);
+            }
+        }
+    }
     let reason = (hooks.matcher)(&name);
     if let Some(reason) = reason {
         (hooks.on_query)(&name, qtype, client, true, Some(&reason));

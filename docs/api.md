@@ -1,4 +1,4 @@
-# rethinkd HTTP API contract (v0.3)
+# rethinkd HTTP API contract (v0.4)
 
 Base URL: `http://127.0.0.1:8777` (configurable). All API routes are JSON.
 
@@ -17,13 +17,13 @@ Errors everywhere else: `{"error": "<message>"}` with 4xx/5xx.
 ## Endpoints
 
 ### GET /api/session
-`{"authed": true|false, "version": "0.3.2"}` — no auth required; lets the UI decide
+`{"authed": true|false, "version": "0.4.0"}` — no auth required; lets the UI decide
 whether to show the token screen.
 
 ### GET /api/status
 ```json
 {
-  "authed": true, "version": "0.3.2", "uptime_s": 1234,
+  "authed": true, "version": "0.4.0", "uptime_s": 1234,
   "protected": true, "mode": "both",
   "privileged": false, "limited": true, "admin_available": false,
   "dry_run": true, "platform": "linux",
@@ -41,6 +41,7 @@ whether to show the token screen.
     "system_nameservers": ["1.1.1.1", "10.0.0.53"]
   },
   "firewall": {"enabled": true, "policy": "allow", "apps_blocked": 3, "dropped_packets": 1234,
+               "block_quic": false, "ip_denylist": [],
                "error": null, "dry_run": false, "available": true},
   "proxy": {"enabled": false, "type": null, "endpoint": null, "active_conns": 0, "relayed": 0,
             "last_error": null},
@@ -99,6 +100,42 @@ Powers the Stats world map + contacted-provider rows.
 * `POST /api/policy` `{"policy":"block"}` → `{"ok":true}`
 * `POST /api/apps/refresh` → `{"ok":true}` (rescan /proc for sockets/processes)
 
+### GET /api/apps/usage
+Per-app connection/process monitor sampled from `/proc` on a 5 s timer and kept in a
+short in-memory ring (120 samples / ~10 minutes).
+```json
+{"sample_interval_s": 5, "samples": [{"t": 1690000000, "app_count": 12,
+  "total_conns": 41, "total_processes": 230, "apps": [...]}],
+ "apps": [{"uid": 1000, "name": "firefox", "action": "allow", "conns": 5,
+           "processes": 12, "packets": 123, "bytes": 45600}],
+ "note": "Connections/processes sampled from /proc; packets/bytes are iptables counters for apps with explicit rules."}
+```
+`packets`/`bytes` come from the `RETHINK_APPS` iptables counters when available; the
+socket/process counts show live sampled activity for all discovered applications.
+
+### Advanced firewall filters
+* `POST /api/firewall` accepts `block_quic` (boolean — drop outbound UDP/443 so browsers
+  fall back to TCP through the transparent proxy) and/or `ip_denylist` (array or
+  newline/comma-separated string of IPv4/IPv6 addresses or CIDRs, max 512; family
+  separated into iptables/ip6tables drops before app policy). Returns the updated
+  apps status (`policy`, `apps`, `block_quic`, `ip_denylist`, counters). An empty body,
+  unknown types, or any invalid CIDR → `400` without saving.
+
+### Service / login autostart
+* `GET /api/service` → `{"root":{"installed","enabled","active","unit"},
+  "user":{"autostart","unit_path","desktop_path"},"platform"}` — read-only status of the
+  root systemd service and per-user login autostart.
+* `POST /api/service/autostart` `{"target":"root"|"user","enabled":true|false}` →
+  service status plus `ok`/`message`. `target:"root"` is only accepted from a
+  privileged (root) daemon; `target:"user"` updates per-user systemd/XDG autostart.
+  Invalid target/body → `400`. Turning root boot autostart off does not stop the
+  currently running daemon; it only controls future boots.
+* The native app's one-time administrator decision is stored per user in
+  `$XDG_CONFIG_HOME/rethinkd/ui-state.json` (`root_prompt`: `granted`|`declined`).
+  Once recorded, the app never prompts automatically at login again; explicit
+  Configure actions (`rethinkd --install-system --enable`,
+  `rethinkd --service-autostart on|off`) can still request admin permission.
+
 ### GET /api/blocklists
 ```json
 {"categories": [{"id":"ads","name":"Ads","description":"Ad networks and advertising domains …",
@@ -142,14 +179,30 @@ synchronously.
  "queries": 12345, "blocked": 678,
  "log": [{"t":1690000000,"name":"example.com","type":"A","blocked":false,
           "reason":null,"client":"127.0.0.1"}],
- "allow": [], "block": ["bad.example.com"]}
+ "allow": [], "block": ["bad.example.com", "*.ads.example", "re:^track\\d+\\."],
+ "rewrites": {"printer.lan": "192.168.1.20", "*.home.test": "fd00::10"}}
 ```
+
+Per-domain rule syntax (`domains.block`/`domains.allow`):
+* `example.com` — exact domain plus suffix walk-up matching.
+* `*.example.com` — wildcard subdomains only (`x.example.com`, not `example.com`).
+* `re:<pattern>` — regular expression matched case-insensitively against the queried
+  domain (`regex-lite` syntax; invalid regex → `400`).
+
+Allow rules take priority over block rules. `rewrites` maps a domain (exact or
+`*.domain`) to a fixed IPv4/IPv6 address. Rewrites are answered locally before block
+rules and upstream resolution and return A/AAAA records matching the target family
+(or clean NODATA for the other family).
 
 * `POST /api/dns/upstream` `{"type":"system"|"doh"|"dot"|"plain","url":"…"}` → `{"ok":true}`
   (`system` ignores `url`; `plain` takes comma-separated IPs; `doh` requires `https://…`;
   `dot` requires `tls://host[:port]`)
-* `POST /api/dns/domain` `{"domain":"example.com","action":"block"|"allow"}` → `{"ok":true}`
+* `POST /api/dns/domain` `{"domain":"example.com|*.example.com|re:^pattern","action":"block"|"allow"}`
+  → `{"ok":true}` (wildcard/regex validation errors → `400`)
 * `DELETE /api/dns/domain/<domain>` → `{"ok":true}`
+* `POST /api/dns/rewrite` `{"domain":"printer.lan|*.home.test","target":"192.168.1.20"|"fd00::10"}`
+  → `{"ok":true}` (invalid domain or IP target → `400`)
+* `DELETE /api/dns/rewrite/<domain>` → `{"ok":true}` (missing → `400`)
 * `POST /api/dns/hijack` `{"enabled":true}` → `{"ok":true}`
 * `POST /api/dns/blockmode` `{"mode":"sinkhole"|"nxdomain"|"servfail"|"refused"}` →
   `{"ok":true,"block_mode":"nxdomain"}` — the reply sent for every blocked domain
@@ -274,7 +327,7 @@ Unknown mode → `400`.
 ```json
 {"theme":"dark","start_protected":true,"log_level":"info",
  "listen":"127.0.0.1:8777","token_hint":"a1b2c3d4",
- "version":"0.3.2","uptime_s":120,"dry_run":false}
+ "version":"0.4.0","uptime_s":120,"dry_run":false}
 ```
 * `POST /api/settings` → `{"ok":true}`
 

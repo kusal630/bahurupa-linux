@@ -232,7 +232,7 @@ fn cli_commands_against_live_daemon() {
     let out = fx.ctl(&[]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("protection : ON"));
-    assert!(fx.ctl_ok(&["status"]).contains("rethinkd 0.3.2"));
+    assert!(fx.ctl_ok(&["status"]).contains("rethinkd 0.4.0"));
 
     // on/off
     assert!(fx.ctl_ok(&["off"]).contains("protection disabled"));
@@ -249,6 +249,26 @@ fn cli_commands_against_live_daemon() {
     assert!(fx.ctl_ok(&["unblock", "ctl.test"]).contains("removed rule"));
     let missing = fx.ctl(&["block"]);
     assert!(!missing.status.success());
+
+    // wildcard rules, rewrites, QUIC/IP denylist and usage commands
+    assert!(fx.ctl_ok(&["block", "*.ctlwild.test"]).contains("blocked *.ctlwild.test"));
+    let out = fx.ctl_ok(&["test", "x.ctlwild.test"]);
+    assert!(out.contains("BLOCKED"), "{out}");
+    assert!(fx.ctl_ok(&["unblock", "*.ctlwild.test"]).contains("removed rule"));
+    assert!(fx.ctl_ok(&["rewrite", "printer.lan", "192.0.2.55"]).contains("rewrite printer.lan -> 192.0.2.55"));
+    let out = fx.ctl_ok(&["rewrite", "list"]);
+    assert!(out.contains("printer.lan -> 192.0.2.55"), "{out}");
+    assert!(fx.ctl_ok(&["unrewrite", "printer.lan"]).contains("removed rewrite"));
+    assert!(fx.ctl_ok(&["quic", "on"]).contains("QUIC block: on"));
+    assert!(fx.ctl_ok(&["quic", "status"]).contains("QUIC block: on"));
+    assert!(fx.ctl_ok(&["quic", "off"]).contains("QUIC block: off"));
+    assert!(fx.ctl_ok(&["ipblock", "add", "203.0.113.0/24"]).contains("ipblock add 203.0.113.0/24"));
+    assert!(fx.ctl_ok(&["ipblock", "list"]).contains("203.0.113.0/24"));
+    assert!(fx.ctl_ok(&["ipblock", "remove", "203.0.113.0/24"]).contains("ipblock remove 203.0.113.0/24"));
+    let out = fx.ctl_ok(&["app", "usage"]);
+    assert!(out.contains("iptables"), "{out}");
+    let out = fx.ctl_ok(&["root-autostart", "status"]);
+    assert!(out.contains("root service:"), "{out}");
 
     // app rules
     let out = fx.ctl_ok(&["app", "list"]);

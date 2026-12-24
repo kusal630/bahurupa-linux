@@ -1,7 +1,10 @@
 //! Daemon wiring: config -> DNS, firewall, proxy, activity, HTTP API.
 
 use rethink_core::activity::Activity;
-use rethink_core::blocklists::{normalise, BlocklistManager, CATEGORIES};
+use rethink_core::blocklists::{
+    normalise, normalise_domain_rule, normalise_rewrite_domain, normalise_rewrite_target,
+    BlocklistManager, CATEGORIES,
+};
 use rethink_core::bypass::{ProbeResult, BypassManager};
 use rethink_core::config::{
     random_token, rotation_cooldown_secs, BypassRollback, ConfigStore, ProxyProfile,
@@ -10,7 +13,7 @@ use rethink_core::config::{
 use rethink_core::dns::server::{DnsHooks, DnsServer};
 use rethink_core::dns::upstream::{system_nameservers, Upstream};
 use rethink_core::dns::wire::qtype_name;
-use rethink_core::firewall::{discover_apps, Firewall};
+use rethink_core::firewall::{discover_apps, normalize_cidr, Firewall};
 use rethink_core::geo::Geo;
 use rethink_core::proxy::{
     fetch_public_ip_direct, fetch_public_ip_via_proxy, is_transport_proxy_error, parse_proxies,
@@ -43,10 +46,17 @@ pub struct Daemon {
     pub last_proxy_test: Mutex<Option<Value>>,
     pub public_ip: Mutex<Option<Value>>,
     rotation_busy: AtomicBool,
+    usage: Mutex<AppUsageMonitor>,
     pub started: i64,
     pub dry_run: bool,
     pub verbose: bool,
     stop: AtomicBool,
+}
+
+#[derive(Default)]
+struct AppUsageMonitor {
+    last_sample: i64,
+    samples: Vec<Value>,
 }
 
 impl Daemon {
@@ -89,6 +99,7 @@ impl Daemon {
             last_proxy_test: Mutex::new(None),
             public_ip: Mutex::new(None),
             rotation_busy: AtomicBool::new(false),
+            usage: Mutex::new(AppUsageMonitor::default()),
             started: now_secs(),
             dry_run,
             verbose,
@@ -251,6 +262,7 @@ impl Daemon {
             &conf.blocklists.custom,
             &conf.domains.block,
             &conf.domains.allow,
+            &conf.domains.rewrites,
         );
     }
 
@@ -314,6 +326,14 @@ impl Daemon {
             Arc::new(move |_name: &str, ips: Vec<String>| {
                 on_answers_geo.record(&ips);
             });
+        let rewrite_lists = self.blocklists.clone();
+        let cfg_rewrite = self.cfg.clone();
+        let rewrite: rethink_core::dns::server::RewriteHook = Arc::new(move |name: &str| {
+            if !cfg_rewrite.with(|c| c.protected) {
+                return None;
+            }
+            rewrite_lists.rewrite_target(name)
+        });
         let server = DnsServer::new(
             endpoints.clone(),
             self.upstream.clone(),
@@ -321,6 +341,7 @@ impl Daemon {
                 matcher,
                 on_query,
                 on_answers: Some(on_answers),
+                rewrite: Some(rewrite),
             },
             &conf.dns.block_mode,
         );
@@ -406,14 +427,14 @@ impl Daemon {
         if action != "block" && action != "allow" {
             return Err("action must be block|allow".into());
         }
-        let domain = normalise(domain).ok_or_else(|| "invalid domain".to_string())?;
+        let rule = normalise_domain_rule(domain)?;
         self.cfg.update(|c| {
-            c.domains.block.retain(|d| d != &domain);
-            c.domains.allow.retain(|d| d != &domain);
+            c.domains.block.retain(|d| d != &rule);
+            c.domains.allow.retain(|d| d != &rule);
             if action == "block" {
-                c.domains.block.push(domain.clone());
+                c.domains.block.push(rule.clone());
             } else {
-                c.domains.allow.push(domain.clone());
+                c.domains.allow.push(rule.clone());
             }
         })?;
         self.reconfigure_blocklists();
@@ -421,12 +442,34 @@ impl Daemon {
     }
 
     pub fn remove_domain_rule(&self, domain: &str) {
-        let domain = normalise(domain).unwrap_or_else(|| domain.trim().to_ascii_lowercase());
+        let rule = normalise_domain_rule(domain)
+            .unwrap_or_else(|_| domain.trim().to_ascii_lowercase());
         let _ = self.cfg.update(|c| {
-            c.domains.block.retain(|d| d != &domain);
-            c.domains.allow.retain(|d| d != &domain);
+            c.domains.block.retain(|d| d != &rule);
+            c.domains.allow.retain(|d| d != &rule);
         });
         self.reconfigure_blocklists();
+    }
+
+    pub fn set_rewrite(&self, domain: &str, target: &str) -> Result<String, String> {
+        let key = normalise_rewrite_domain(domain)?;
+        let ip = normalise_rewrite_target(target)?;
+        self.cfg.update(|c| {
+            c.domains.rewrites.insert(key.clone(), ip.clone());
+        })?;
+        self.reconfigure_blocklists();
+        Ok(key)
+    }
+
+    pub fn remove_rewrite(&self, domain: &str) -> Result<(), String> {
+        let key = normalise_rewrite_domain(domain)
+            .unwrap_or_else(|_| domain.trim().to_ascii_lowercase());
+        let mut removed = false;
+        self.cfg.update(|c| {
+            removed = c.domains.rewrites.remove(&key).is_some();
+        })?;
+        self.reconfigure_blocklists();
+        if removed { Ok(()) } else { Err("rewrite not found".into()) }
     }
 
     pub fn set_hijack(&self, enabled: bool) -> Result<(), String> {
@@ -439,7 +482,7 @@ impl Daemon {
     pub fn apps(&self) -> Value {
         let conf = self.cfg.snapshot();
         let policy = conf.firewall.policy.clone();
-        let explicit = conf.firewall.apps;
+        let explicit = conf.firewall.apps.clone();
         let mut apps = discover_apps(&policy, &explicit);
         let counters = self.firewall.counters();
         for app in apps.iter_mut() {
@@ -452,7 +495,159 @@ impl Daemon {
                 obj.insert("bytes".into(), json!(bytes));
             }
         }
-        json!({"policy": policy, "apps": apps})
+        json!({
+            "policy": policy,
+            "apps": apps,
+            "block_quic": conf.firewall.block_quic,
+            "ip_denylist": conf.firewall.ip_denylist
+        })
+    }
+
+    /// Update firewall-wide options (QUIC block, IP denylist).
+    pub fn configure_firewall(&self, payload: &Map<String, Value>) -> Result<(), String> {
+        let mut block_quic = None;
+        if let Some(v) = payload.get("block_quic") {
+            let b = v.as_bool().ok_or_else(|| "block_quic must be a boolean".to_string())?;
+            block_quic = Some(b);
+        }
+        let mut denylist = None;
+        if let Some(v) = payload.get("ip_denylist") {
+            let list = parse_string_list(v, "ip_denylist")?;
+            let mut normalized = Vec::new();
+            for raw in list {
+                let (_, cidr) = normalize_cidr(&raw)
+                    .ok_or_else(|| format!("invalid IP/CIDR in ip_denylist: {raw}"))?;
+                if !normalized.contains(&cidr) {
+                    normalized.push(cidr);
+                }
+            }
+            if normalized.len() > 512 {
+                return Err("ip_denylist supports at most 512 entries".into());
+            }
+            denylist = Some(normalized);
+        }
+        if block_quic.is_none() && denylist.is_none() {
+            return Err("expected block_quic and/or ip_denylist".into());
+        }
+        self.cfg.update(|c| {
+            if let Some(v) = block_quic {
+                c.firewall.block_quic = v;
+            }
+            if let Some(list) = &denylist {
+                c.firewall.ip_denylist = list.clone();
+            }
+        })?;
+        let _ = self.firewall.apply();
+        Ok(())
+    }
+
+    /// Root/systemd and per-user login autostart status.
+    pub fn service_status(&self) -> Value {
+        crate::install::service_status_value()
+    }
+
+    /// Turn the root system service boot autostart or per-user login autostart
+    /// on/off. Root changes require this daemon to run as root; the app uses
+    /// `pkexec rethinkd --service-autostart on|off` when the API daemon is not
+    /// privileged.
+    pub fn configure_service_autostart(&self, payload: &Map<String, Value>) -> Result<Value, String> {
+        let target = payload
+            .get("target")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if target != "root" && target != "user" {
+            return Err("target must be root|user".into());
+        }
+        let enabled = payload
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| "enabled must be a boolean".to_string())?;
+        let message = if target == "root" {
+            crate::install::set_system_service_autostart(enabled, self.dry_run)?
+        } else {
+            if cfg!(unix) && euid() == 0 && !self.dry_run {
+                return Err(
+                    "per-user login autostart must be changed from the desktop user session".into(),
+                );
+            }
+            if enabled {
+                let bin = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.canonicalize().ok())
+                    .unwrap_or_else(|| PathBuf::from("rethinkd"));
+                let config = self.cfg.path().to_path_buf();
+                crate::install::install_user_autostart(&bin, &config, true, self.dry_run)?
+            } else {
+                crate::install::disable_user_autostart(self.dry_run)?
+            }
+        };
+        Ok(json!({"ok": true, "message": message, "service": self.service_status()}))
+    }
+
+    /// Sample per-app connection/process counts and firewall byte counters at
+    /// most once every 5 seconds, keeping a 10-minute ring for the UI.
+    pub fn sample_app_usage(&self, now: i64, force: bool) -> bool {
+        {
+            let u = self.usage.lock().unwrap();
+            if !force && u.last_sample > 0 && now - u.last_sample < 5 {
+                return false;
+            }
+        }
+        let current = self.apps();
+        let all = current["apps"].as_array().cloned().unwrap_or_default();
+        let apps: Vec<Value> = all
+            .iter()
+            .take(24)
+            .map(|a| {
+                json!({
+                    "uid": a["uid"], "name": a["name"], "action": a["action"],
+                    "conns": a["conns"], "processes": a["processes"],
+                    "packets": a["packets"], "bytes": a["bytes"]
+                })
+            })
+            .collect();
+        let total_conns: u64 = all
+            .iter()
+            .map(|a| a["conns"].as_u64().unwrap_or(0))
+            .sum();
+        let mut u = self.usage.lock().unwrap();
+        u.last_sample = now;
+        u.samples.push(json!({
+            "ts": now,
+            "total_conns": total_conns,
+            "app_count": all.len(),
+            "apps": apps
+        }));
+        if u.samples.len() > 120 {
+            let skip = u.samples.len() - 120;
+            u.samples.drain(0..skip);
+        }
+        true
+    }
+
+    pub fn usage_tick(&self, now: i64) {
+        let _ = self.sample_app_usage(now, false);
+    }
+
+    /// Per-app network monitor: active sockets/processes sampled from `/proc`
+    /// plus kernel firewall packet/byte counters for explicit app rules.
+    /// Linux does not expose per-UID byte counters for unruled traffic without
+    /// eBPF/nft accounting, so bytes are honestly reported as counter data.
+    pub fn apps_usage(&self) -> Value {
+        let now = now_secs();
+        self.sample_app_usage(now, false);
+        let current = self.apps();
+        let u = self.usage.lock().unwrap();
+        json!({
+            "timestamp": now,
+            "sample_interval_s": 5,
+            "history_capacity": 120,
+            "note": "Connections/processes sampled from /proc; packets/bytes are iptables counters for apps with explicit rules",
+            "apps": current["apps"],
+            "samples": u.samples
+        })
     }
 
     pub fn set_app_rule(&self, uid: u32, action: &str) -> Result<(), String> {
@@ -625,7 +820,8 @@ impl Daemon {
             "blocked": stats.get("blocked").cloned().unwrap_or(json!(0)),
             "log": self.activity.log(conf.dns.log_size),
             "allow": conf.domains.allow,
-            "block": conf.domains.block
+            "block": conf.domains.block,
+            "rewrites": conf.domains.rewrites
         })
     }
 
@@ -2426,11 +2622,14 @@ impl Daemon {
                 "enabled": conf.firewall.enabled && conf.protected,
                 "policy": conf.firewall.policy,
                 "apps_blocked": apps_blocked,
+                "block_quic": conf.firewall.block_quic,
+                "ip_denylist": conf.firewall.ip_denylist,
                 "dropped_packets": activity_dropped + fw_packets,
                 "error": self.firewall.last_error(),
                 "dry_run": self.dry_run,
                 "available": Firewall::available()
             },
+            "service": crate::install::service_status_value(),
             "proxy": {
                 "enabled": conf.proxy.enabled,
                 "type": if conf.proxy.enabled { Some(conf.proxy.kind.clone()) } else { None },
@@ -2888,6 +3087,26 @@ fn profile_matches_active(
         && proxy.host.eq_ignore_ascii_case(&profile.host)
         && proxy.port == profile.port
         && proxy.username == profile.username
+}
+
+fn parse_string_list(value: &Value, field: &str) -> Result<Vec<String>, String> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("{field} must be an array of non-empty strings"))
+            })
+            .collect(),
+        Value::String(text) => Ok(text
+            .split(|c| c == ',' || c == '\n' || c == '\r')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()),
+        _ => Err(format!("{field} must be a string or array of strings")),
+    }
 }
 
 fn parse_u64_value(value: &Value) -> Option<u64> {

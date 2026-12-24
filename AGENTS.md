@@ -554,3 +554,54 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
 - Legacy Python edits under `src/`, `tests/`, `bin/` remain uncommitted user work.
   Committed non-legacy files on `main` (`703e25c`), pushed and tagged `v0.3.2`;
   GitHub release v0.3.2 published with deb/tar/SHA256, older releases preserved.
+
+
+## 18. v0.4.0 one-time root setup, modern fonts, remaining parity (2026-12-24)
+
+- **Root lifecycle / autostart**:
+  - `crates/rethink-app/src/app.rs`: first-launch decision persisted per user in
+    `$XDG_CONFIG_HOME/rethinkd/ui-state.json` (`root_prompt: granted|declined`,
+    `root_prompt_at`). After a recorded decision the app never auto-prompts at login
+    again; a declined decision starts standard mode directly. Explicit Configure
+    actions can still request admin permission.
+  - Configure page **Root service & start at login**: shows root service
+    installed/enabled/active + per-user autostart status, buttons to enable/repair the
+    root service (pkexec once), toggle root boot autostart and toggle standard-mode
+    user login autostart. Sidebar privilege label removed (only Protected/Unprotected
+    + module mode remains).
+  - `crates/rethinkd/src/install.rs`: public `system_service_installed/active/enabled`,
+    `user_autostart_installed`, `disable_user_autostart`,
+    `set_system_service_autostart`, `service_status_value`.
+  - `crates/rethinkd/src/main.rs`: `rethinkd --service-autostart on|off|status [--dry-run]`.
+  - API: `GET /api/service`, `POST /api/service/autostart` (root/user target);
+    status includes `service`. CLI: `rethinkctl root-autostart on|off|status`, status
+    prints root/user autostart state. Turning root boot autostart off does not stop
+    the running daemon. `.deb` postinst still enables root service automatically.
+- **Modern UI**: bundled `assets/fonts/Inter-{Regular,Medium,SemiBold}.otf` +
+  `JetBrainsMono-Regular.ttf` (+ license files) under `crates/rethink-app/assets/fonts`,
+  embedded via `theme::install_fonts` and called from `app.rs`; refined dark palette,
+  radius/margins/typography; verified via Xephyr at 1180x800.
+- **Android parity backend + surfacing**:
+  - Wildcard/regex per-domain rules: `normalise_domain_rule` accepts plain,
+    `*.domain`, `re:<regex>`; `regex-lite` dependency; blocklists match wildcard
+    subdomains and case-insensitive regex; allow wins; DNS page hint/input updated.
+  - Local DNS rewrites: `DomainsConfig.rewrites`, `normalise_rewrite_domain/target`,
+    `rewrite_target()` exact + wildcard suffix lookup, `dns::wire::rewrite_reply`
+    (A/AAAA or clean NODATA), `DnsHooks.rewrite` checked before block rules; API
+    `POST /api/dns/rewrite`, `DELETE /api/dns/rewrite/<domain>`; DNS page section;
+    CLI `rewrite`, `unrewrite`.
+  - QUIC + IP denylist: `FirewallConfig.block_quic`, `FirewallConfig.ip_denylist`;
+    `firewall::app_rules_full` emits per-family UDP/443 drop and destination CIDR drops
+    before app policy; API `POST /api/firewall` validates booleans/up to 512 CIDRs;
+    Firewall page Advanced network filters section with multiline denylist; CLI `quic
+    on|off|status`, `ipblock list|add|remove`.
+  - Per-app monitor: `AppUsageMonitor` samples `/proc` sockets/processes every 5 s
+    plus `RETHINK_APPS` counters into 120-sample ring; `GET /api/apps/usage`; Firewall
+    page panel with connection sparkline and per-app rows; CLI `app usage`.
+  - Tests added in core/api/cli; `cargo test --workspace --offline` 45 pass, 0 warnings.
+- **Version/docs/release**: bumped to **0.4.0** in VERSION/Cargo workspace+lock/tests,
+  README, docs/api.md, docs/android-parity.md, metainfo (new 0.4.0 release entry
+  preserving 0.3.2+), PROJECT_STATUS.md, AGENTS.md. Release packaging
+  (`make deb`, smoke, metadata validation) and GitHub v0.4.0 release published while
+  preserving older releases. Legacy Python edits under `src/`, `tests/`, `bin/` remain
+  untouched/uncommitted.

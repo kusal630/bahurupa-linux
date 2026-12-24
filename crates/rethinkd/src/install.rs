@@ -423,7 +423,11 @@ pub fn install_system(enable: bool, plan_only: bool) -> i32 {
     0
 }
 
-fn system_service_active() -> bool {
+pub fn system_service_installed() -> bool {
+    existing_system_unit().is_some()
+}
+
+pub fn system_service_active() -> bool {
     if !cfg!(target_os = "linux") {
         return false;
     }
@@ -434,7 +438,7 @@ fn system_service_active() -> bool {
         .unwrap_or(false)
 }
 
-fn system_service_enabled() -> bool {
+pub fn system_service_enabled() -> bool {
     if !cfg!(target_os = "linux") {
         return false;
     }
@@ -463,6 +467,121 @@ fn system_service_enabled() -> bool {
 fn remove_user_autostart_files(home: &Path) {
     let _ = fs::remove_file(home.join(".config/systemd/user").join(UNIT_NAME));
     let _ = fs::remove_file(home.join(".config/autostart/rethink-root-daemon.desktop"));
+}
+
+fn user_config_base() -> Option<PathBuf> {
+    std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".config")))
+}
+
+/// True when a per-user login autostart (systemd user unit or XDG desktop
+/// entry) is present for the desktop user.
+pub fn user_autostart_installed() -> bool {
+    let Some(base) = user_config_base() else { return false };
+    base.join("systemd/user").join(UNIT_NAME).is_file()
+        || base.join("autostart/rethink-root-daemon.desktop").is_file()
+}
+
+/// Remove/disable per-user login autostart without killing the currently
+/// running daemon (so this session keeps working until logout/reboot).
+pub fn disable_user_autostart(plan_only: bool) -> Result<String, String> {
+    if !cfg!(target_os = "linux") {
+        return Err("login autostart is only supported on Linux".into());
+    }
+    if plan_only {
+        return Ok("disable per-user login autostart (systemd --user + XDG autostart files)".into());
+    }
+    if let Some(systemctl) = which("systemctl") {
+        let _ = Command::new(systemctl)
+            .args(["--user", "disable", UNIT_NAME])
+            .output();
+    }
+    if let Some(home) = home_dir() {
+        // Respect a custom XDG_CONFIG_HOME for the XDG desktop entry.
+        if let Some(base) = user_config_base() {
+            let _ = fs::remove_file(base.join("systemd/user").join(UNIT_NAME));
+            let _ = fs::remove_file(base.join("autostart/rethink-root-daemon.desktop"));
+        }
+        remove_user_autostart_files(&home);
+    }
+    Ok("disabled per-user login autostart (current session keeps running)".into())
+}
+
+/// Toggle boot autostart of the root system service. Must run as root (invoked
+/// directly by the root daemon or through pkexec from the app/CLI).
+pub fn set_system_service_autostart(enable: bool, plan_only: bool) -> Result<String, String> {
+    if !cfg!(target_os = "linux") {
+        return Err("system service autostart is only supported on Linux".into());
+    }
+    if plan_only {
+        return Ok(format!(
+            "would {} root service rethinkd.service for future boots",
+            if enable { "enable and start" } else { "disable" }
+        ));
+    }
+    if euid() != 0 {
+        return Err("administrator permission required".into());
+    }
+    let Some(systemctl) = which("systemctl") else {
+        return Err("systemctl not found".into());
+    };
+    if enable && !system_service_installed() {
+        return Err("system service unit is not installed; run `rethinkctl setup` first".into());
+    }
+    let _ = Command::new(&systemctl).args(["daemon-reload"]).output();
+    if enable {
+        let out = Command::new(&systemctl).args(["enable", UNIT_NAME]).output()
+            .map_err(|e| format!("systemctl enable: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("systemctl enable failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        if !system_service_active() {
+            let start = Command::new(&systemctl).args(["start", UNIT_NAME]).output()
+                .map_err(|e| format!("systemctl start: {e}"))?;
+            if !start.status.success() {
+                return Err(format!("systemctl start failed: {}", String::from_utf8_lossy(&start.stderr).trim()));
+            }
+        }
+        Ok("root service rethinkd.service enabled and running (starts at every boot)".into())
+    } else {
+        let out = Command::new(&systemctl).args(["disable", UNIT_NAME]).output()
+            .map_err(|e| format!("systemctl disable: {e}"))?;
+        if !out.status.success() {
+            // Already disabled is fine.
+            let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+            if !stderr.contains("not loaded") && !stderr.contains("no such file") {
+                return Err(format!("systemctl disable failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+        }
+        Ok("root service boot autostart disabled (current daemon keeps running until stopped/rebooted)".into())
+    }
+}
+
+/// Status of root *and* per-user login autostart, exposed through the API and
+/// CLI. Purely read-only.
+pub fn service_status_value() -> serde_json::Value {
+    let installed = system_service_installed();
+    let enabled = if installed { system_service_enabled() } else { false };
+    let active = if installed { system_service_active() } else { false };
+    let user_auto = user_autostart_installed();
+    let base = user_config_base().unwrap_or_else(|| PathBuf::from("~/.config"));
+    serde_json::json!({
+        "root": {
+            "installed": installed,
+            "enabled": enabled,
+            "active": active,
+            "unit": UNIT_NAME,
+        },
+        "user": {
+            "autostart": user_auto,
+            "unit_path": base.join("systemd/user").join(UNIT_NAME).display().to_string(),
+            "desktop_path": base.join("autostart/rethink-root-daemon.desktop").display().to_string(),
+        },
+        "platform": if cfg!(target_os = "linux") { "linux" } else { std::env::consts::OS },
+    })
 }
 
 /// Enable a per-user login autostart (standard/unprivileged mode). Uses a
@@ -505,11 +624,15 @@ pub fn install_user_autostart(bin: &Path, config: &Path, enable: bool, plan_only
             .map(|h| h.join(".config"))
             .unwrap_or_else(|| PathBuf::from("~/.config"));
         return Ok(format!(
-            "user autostart plan (standard mode): {} + {} (config {})",
+            "{} user autostart plan (standard mode): {} + {} (config {})",
+            if enable { "enable" } else { "disable" },
             base.join("systemd/user/rethinkd.service").display(),
             base.join("autostart/rethink-root-daemon.desktop").display(),
             config.display()
         ));
+    }
+    if !enable {
+        return disable_user_autostart(false);
     }
     if let Some(parent) = config.parent() {
         let _ = fs::create_dir_all(parent);

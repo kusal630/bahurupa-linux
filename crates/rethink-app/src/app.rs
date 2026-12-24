@@ -179,6 +179,12 @@ pub struct RethinkApp {
     bypass_probe_on_start: bool,
     bypass_full_probe: bool,
 
+    // Firewall advanced + DNS rewrite forms
+    fw_denylist_text: String,
+    fw_denylist_dirty: bool,
+    rewrite_domain: String,
+    rewrite_target: String,
+
     // Settings / configure
     settings_dirty: bool,
     settings_theme: String,
@@ -194,6 +200,7 @@ pub struct RethinkApp {
 
 impl RethinkApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_page: &str) -> Self {
+        theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, "dark");
         let page = match initial_page.trim().to_ascii_lowercase().as_str() {
             "firewall" => Page::Firewall,
@@ -271,6 +278,10 @@ impl RethinkApp {
             bypass_auto_select: true,
             bypass_probe_on_start: false,
             bypass_full_probe: false,
+            fw_denylist_text: String::new(),
+            fw_denylist_dirty: false,
+            rewrite_domain: String::new(),
+            rewrite_target: String::new(),
             settings_dirty: false,
             settings_theme: "dark".into(),
             settings_start_protected: true,
@@ -410,6 +421,7 @@ impl RethinkApp {
         }
         std::thread::spawn(move || {
             let result = elevate_and_start(auto);
+            save_root_decision(if result.0 { "granted" } else { "declined" });
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -449,10 +461,23 @@ impl RethinkApp {
             self.refresh();
             return;
         }
+        // The administrator prompt is a one-time first-launch decision,
+        // persisted in the user's profile. If the user already declined (or
+        // the decision was recorded), never ask again automatically — start
+        // in normal user mode instead. Explicit buttons in Configure can still
+        // request admin permission later.
+        if load_root_decision().is_some() {
+            self.toast(
+                "Starting in standard mode (root setup was already declined or disabled; enable it anytime in Configure)",
+                false,
+            );
+            self.start_standard_daemon();
+            return;
+        }
         self.request_admin_mode(ctx, true);
     }
 
-    fn request_standard_autostart(&mut self, ctx: &egui::Context) {
+    fn request_standard_autostart(&mut self, ctx: &egui::Context, enable: bool) {
         if self.elevating {
             return;
         }
@@ -460,9 +485,46 @@ impl RethinkApp {
         let tx = self.elevate_tx.clone();
         let ctx = ctx.clone();
         ctx.request_repaint();
-        self.toast("Configuring standard-mode login autostart…", true);
+        self.toast(
+            if enable { "Configuring standard-mode login autostart…" } else { "Disabling standard-mode login autostart…" },
+            true,
+        );
         std::thread::spawn(move || {
-            let result = install_user_autostart_only();
+            let result = configure_user_autostart(enable);
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Toggle root-service boot autostart: use the running privileged daemon
+    /// API when available, otherwise ask polkit once via pkexec, or update the
+    /// per-user autostart directly (no administrator rights required).
+    fn request_service_toggle(&mut self, ctx: &egui::Context, target: &'static str, enable: bool) {
+        if target == "root" && self.snapshot.connected && self.snapshot.privileged() {
+            self.send(
+                "POST",
+                "/api/service/autostart",
+                Some(json!({"target": "root", "enabled": enable})),
+            );
+            return;
+        }
+        if target == "user" {
+            self.request_standard_autostart(ctx, enable);
+            return;
+        }
+        if self.elevating {
+            return;
+        }
+        self.elevating = true;
+        let tx = self.elevate_tx.clone();
+        let ctx = ctx.clone();
+        ctx.request_repaint();
+        self.toast(
+            if enable { "Requesting administrator permission to enable root boot start…" } else { "Requesting administrator permission to disable root boot start…" },
+            true,
+        );
+        std::thread::spawn(move || {
+            let result = configure_root_autostart(enable);
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -540,6 +602,17 @@ impl RethinkApp {
             self.bypass_custom_dot = c["custom_dot"].as_str().unwrap_or("").to_string();
             self.bypass_auto_select = c["auto_select"].as_bool().unwrap_or(true);
             self.bypass_probe_on_start = c["probe_on_start"].as_bool().unwrap_or(false);
+        }
+        if !self.fw_denylist_dirty {
+            self.fw_denylist_text = snap.apps["ip_denylist"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
         }
         if !self.settings_dirty || !self.initialized {
             self.settings_theme = snap.settings["theme"].as_str().unwrap_or("dark").to_string();
@@ -1032,6 +1105,19 @@ fn input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> bool {
         TextEdit::singleline(value)
             .hint_text(hint)
             .desired_width(w)
+            .margin(Margin::symmetric(8, 6)),
+    )
+    .changed()
+}
+
+fn input_multiline(ui: &mut Ui, value: &mut String, hint: &str, width: f32, rows: usize) -> bool {
+    let w = width.min(ui.available_width().max(120.0));
+    ui.add(
+        TextEdit::multiline(value)
+            .hint_text(hint)
+            .font(egui::TextStyle::Monospace)
+            .desired_width(w)
+            .desired_rows(rows)
             .margin(Margin::symmetric(8, 6)),
     )
     .changed()
@@ -1531,39 +1617,162 @@ fn user_autostart_installed() -> bool {
         || base.join("autostart/rethink-root-daemon.desktop").is_file()
 }
 
-fn install_user_autostart_only() -> (bool, String) {
+fn user_config_base() -> PathBuf {
+    if let Ok(base) = std::env::var("XDG_CONFIG_HOME") {
+        if !base.trim().is_empty() {
+            return PathBuf::from(base);
+        }
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".config")
+}
+
+fn user_daemon_config() -> PathBuf {
+    if let Ok(path) = std::env::var("RETHINK_CONFIG") {
+        if !path.trim().is_empty() {
+            return PathBuf::from(path);
+        }
+    }
+    default_user_config()
+}
+
+fn ui_state_path() -> PathBuf {
+    user_config_base().join("rethinkd").join("ui-state.json")
+}
+
+/// The first-launch administrator decision is stored per user so the app
+/// asks for root permission once. `None` means the user has not decided yet.
+fn load_root_decision() -> Option<String> {
+    let text = std::fs::read_to_string(ui_state_path()).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("root_prompt")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn save_root_decision(decision: &str) {
+    let path = ui_state_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut state = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    if let Some(obj) = state.as_object_mut() {
+        obj.insert("root_prompt".into(), json!(decision));
+        obj.insert("root_prompt_at".into(), json!(now_secs()));
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, serde_json::to_vec_pretty(&state).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn configure_user_autostart(enable: bool) -> (bool, String) {
     let Some(bin) = find_rethinkd() else {
         return (false, "rethinkd binary not found — install the package first".into());
     };
-    let cfg = if let Ok(path) = std::env::var("RETHINK_CONFIG") {
-        if !path.trim().is_empty() {
-            PathBuf::from(path)
-        } else {
-            default_user_config()
-        }
-    } else {
-        default_user_config()
-    };
+    let cfg = user_daemon_config();
     if let Some(parent) = cfg.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    match std::process::Command::new(&bin)
+    let mut command = std::process::Command::new(&bin);
+    command
         .arg("--install-user-autostart")
-        .arg("--enable")
         .arg("--config")
         .arg(&cfg)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-    {
+        .stderr(std::process::Stdio::null());
+    if enable {
+        command.arg("--enable");
+    }
+    match command.status() {
         Ok(st) if st.success() => (
             true,
-            format!("Standard-mode login autostart enabled ({})", cfg.display()),
+            if enable {
+                format!("Standard-mode login autostart enabled ({})", cfg.display())
+            } else {
+                "Standard-mode login autostart disabled".into()
+            },
         ),
-        Ok(_) => (false, "Could not enable standard-mode login autostart".into()),
-        Err(e) => (false, format!("Could not enable login autostart: {e}")),
+        Ok(_) => (
+            false,
+            if enable {
+                "Could not enable standard-mode login autostart".into()
+            } else {
+                "Could not disable standard-mode login autostart".into()
+            },
+        ),
+        Err(e) => (
+            false,
+            format!(
+                "Could not {} login autostart: {e}",
+                if enable { "enable" } else { "disable" }
+            ),
+        ),
     }
+}
+
+fn configure_root_autostart(enable: bool) -> (bool, String) {
+    let Some(bin) = find_rethinkd() else {
+        return (false, "rethinkd binary not found — install the package first".into());
+    };
+    let action = if enable { "on" } else { "off" };
+    let root = cfg!(unix) && rethink_core::util::euid() == 0;
+    let mut command = if root {
+        std::process::Command::new(&bin)
+    } else {
+        match std::process::Command::new("pkexec") {
+            _ if which_in_path("pkexec").is_none() => {
+                return (
+                    false,
+                    "pkexec/polkit is not available — run `sudo rethinkd --service-autostart on|off`".into(),
+                );
+            }
+            _ => {
+                let mut c = std::process::Command::new("pkexec");
+                c.arg(&bin);
+                c
+            }
+        }
+    };
+    command
+        .arg("--service-autostart")
+        .arg(action)
+        .stdin(std::process::Stdio::null());
+    match command.output() {
+        Ok(out) if out.status.success() => (
+            true,
+            format!(
+                "Root service boot autostart {}",
+                if enable { "enabled (starts at every boot)" } else { "disabled" }
+            ),
+        ),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            (
+                false,
+                if stderr.is_empty() {
+                    "Administrator permission was not granted; boot autostart unchanged".into()
+                } else {
+                    format!("Boot autostart unchanged: {stderr}")
+                },
+            )
+        }
+        Err(e) => (false, format!("Could not update root autostart: {e}")),
+    }
+}
+
+fn which_in_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths).map(|dir| dir.join(name)).find(|p| p.is_file())
 }
 
 /// Request administrator permission through pkexec; on decline or failure start
@@ -1670,8 +1879,7 @@ fn elevate_and_start(_auto: bool) -> (bool, String) {
 }
 
 fn default_user_config() -> PathBuf {
-    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".config").join("rethinkd").join("config.json")
+    user_config_base().join("rethinkd").join("config.json")
 }
 
 fn find_rethinkd() -> Option<PathBuf> {
@@ -1825,13 +2033,12 @@ impl eframe::App for RethinkApp {
                     ui.add_space(8.0);
                     if self.snapshot.connected {
                         let protected = self.snapshot.protected();
-                        let admin = self.snapshot.privileged();
                         let status_color = if protected { p.good } else { p.bad };
                         Frame::new()
                             .fill(p.card)
                             .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(theme::RADIUS_MD)
-                            .inner_margin(Margin::symmetric(12, 10))
+                            .corner_radius(theme::RADIUS_LG)
+                            .inner_margin(Margin::symmetric(13, 11))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
@@ -1850,25 +2057,6 @@ impl eframe::App for RethinkApp {
                                                 .color(p.dim),
                                         );
                                     });
-                                });
-                                ui.add_space(4.0);
-                                let priv_row = ui
-                                    .horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(if admin {
-                                                "Administrator mode"
-                                            } else {
-                                                "Standard mode (limited)"
-                                            })
-                                            .size(10.5)
-                                            .color(if admin { p.accent } else { p.warn }),
-                                        );
-                                    })
-                                    .response;
-                                priv_row.on_hover_text(if admin {
-                                    "Firewall and port-53 hijack are active."
-                                } else {
-                                    "Firewall and port-53 hijack need administrator setup (rethinkctl setup)."
                                 });
                             });
                     } else {
@@ -1898,11 +2086,10 @@ impl eframe::App for RethinkApp {
                         .inner_margin(Margin::symmetric(8, 6)),
                 )
                 .show(ctx, |ui| {
-                    let (connected, protected, mode, privileged) = (
+                    let (connected, protected, mode) = (
                         self.snapshot.connected,
                         self.snapshot.protected(),
                         self.snapshot.mode().to_string(),
-                        self.snapshot.privileged(),
                     );
                     let status_dot = |ui: &mut Ui| {
                         if connected {
@@ -1913,10 +2100,9 @@ impl eframe::App for RethinkApp {
                                 if protected { p.good } else { p.bad },
                             );
                             resp.on_hover_text(format!(
-                                "{} · {} · {}",
+                                "{} · {}",
                                 if protected { "Protected" } else { "Unprotected" },
                                 mode_label(&mode),
-                                if privileged { "Administrator" } else { "Standard (limited)" }
                             ));
                         } else {
                             let (r, resp) = ui.allocate_exact_size(egui::vec2(14.0, 22.0), Sense::hover());
@@ -2548,6 +2734,131 @@ impl RethinkApp {
             }
         });
 
+        // Advanced network filters: QUIC fallback + destination IP denylist
+        let quic_on = self.snapshot.apps["block_quic"].as_bool().unwrap_or(false);
+        let denylist_count = self.snapshot.apps["ip_denylist"].as_array().map(|a| a.len()).unwrap_or(0);
+        section_sub(ui, "Advanced network filters", Some("Firewall-wide rules applied before per-application policy (Linux iptables/ip6tables)"), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mut val = quic_on;
+                if switch(ui, &mut val).changed() {
+                    self.send("POST", "/api/firewall", Some(json!({"block_quic": val})));
+                }
+                ui.add(egui::Label::new(RichText::new("Block outbound QUIC (UDP/443)").size(12.5).color(p.text)).wrap());
+            });
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Drops UDP/443 so browsers fall back to TCP and pass through the transparent proxy. Has no effect on the daemon's own exempt UID.")
+                        .size(11.5)
+                        .color(p.dim),
+                )
+                .wrap(),
+            );
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Destination IP denylist").size(12.5).strong().color(p.text));
+                pill(ui, &format!("{denylist_count} CIDR(s)"), if denylist_count > 0 { p.bad } else { p.dim });
+            });
+            ui.add_space(3.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new("One IPv4/IPv6 address or CIDR per line. Rules are emitted to the matching address family and dropped before app policy.")
+                        .size(11.5)
+                        .color(p.dim),
+                )
+                .wrap(),
+            );
+            ui.add_space(5.0);
+            if input_multiline(ui, &mut self.fw_denylist_text, "e.g. 203.0.113.0/24\n2001:db8::/32", 160.0, 4) {
+                self.fw_denylist_dirty = true;
+            }
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(primary_button("Save IP denylist")).clicked() {
+                    let text = self.fw_denylist_text.clone();
+                    self.fw_denylist_dirty = false;
+                    self.send("POST", "/api/firewall", Some(json!({"ip_denylist": text})));
+                }
+                if ui.add(secondary_button("Clear denylist")).clicked() {
+                    self.fw_denylist_text.clear();
+                    self.fw_denylist_dirty = false;
+                    self.send("POST", "/api/firewall", Some(json!({"ip_denylist": []})));
+                }
+                if self.fw_denylist_dirty {
+                    ui.label(RichText::new("unsaved changes").size(11.0).color(p.warn));
+                }
+            });
+        });
+
+        // Per-app monitor: /proc socket + process sample history from daemon.
+        let usage = self.snapshot.usage.clone();
+        let u_samples = usage["samples"].as_array().cloned().unwrap_or_default();
+        let u_apps = usage["apps"].as_array().cloned().unwrap_or_default();
+        let conn_series: Vec<f32> = u_samples
+            .iter()
+            .filter_map(|s| s["total_conns"].as_f64().map(|v| v as f32))
+            .collect();
+        let latest_conns = conn_series.last().copied().unwrap_or(0.0) as u64;
+        let latest_apps = u_samples
+            .last()
+            .and_then(|s| s["app_count"].as_u64())
+            .unwrap_or(u_apps.len() as u64);
+        section_sub(ui, "Per-app network monitor", Some("Live connection/process sampling from /proc with a rolling 10-minute history"), |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(usage["note"].as_str().unwrap_or("Connections/processes sampled from /proc; packets/bytes are iptables counters for apps with explicit rules."))
+                        .size(11.0)
+                        .color(p.dim),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                pill_dot(ui, &format!("{latest_apps} active apps"), p.accent);
+                pill_dot(ui, &format!("{latest_conns} sockets"), p.accent2);
+                pill_dot(ui, &format!("{} samples buffered", u_samples.len()), p.dim);
+                ui.label(RichText::new(format!("sample every {}s", usage["sample_interval_s"].as_u64().unwrap_or(5))).size(11.0).color(p.mute));
+            });
+            if conn_series.len() > 1 {
+                ui.add_space(4.0);
+                sparkline(ui, &conn_series, p.accent, ui.available_width().min(520.0), 42.0);
+            }
+            ui.add_space(6.0);
+            if u_apps.is_empty() {
+                ui.label(RichText::new("No active applications sampled yet.").size(12.0).color(p.dim));
+            } else {
+                ScrollArea::vertical().max_height(230.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for app in u_apps.iter().take(24) {
+                        Frame::new()
+                            .fill(p.card2)
+                            .corner_radius(theme::RADIUS_SM)
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    let name = app["name"].as_str().unwrap_or("?");
+                                    let action = app["action"].as_str().unwrap_or("allow");
+                                    ui.label(RichText::new(format!("{} ({})", name, app["uid"].as_u64().unwrap_or(0))).size(12.0).strong().color(p.text));
+                                    pill(ui, action, if action == "block" { p.bad } else { p.good });
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} conns · {} procs · {} packets · {} bytes",
+                                            app["conns"].as_u64().unwrap_or(0),
+                                            app["processes"].as_u64().unwrap_or(0),
+                                            app["packets"].as_u64().unwrap_or(0),
+                                            app["bytes"].as_u64().unwrap_or(0)
+                                        ))
+                                        .size(11.0)
+                                        .color(p.dim),
+                                    );
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+            }
+        });
+
         // Applications list
         section(ui, &format!("Applications ({})", apps_all.len()), |ui| {
             let filter = self.app_filter.trim().to_ascii_lowercase();
@@ -2844,11 +3155,11 @@ impl RethinkApp {
             );
         });
 
-        section_sub(ui, "Per-domain rules", Some("Overrides take priority over blocklists and the default policy"), |ui| {
+        section_sub(ui, "Per-domain rules", Some("Exact domains, wildcard subdomains (*.example.com) and regex (re:^ads\\d+\\.example\\.com) take priority over blocklists"), |ui| {
             let w = ui.available_width();
             if w >= 490.0 {
                 ui.horizontal(|ui| {
-                    let _ = input(ui, &mut self.domain_input, "Enter domain", 240.0);
+                    let _ = input(ui, &mut self.domain_input, "domain, *.domain or re:regex", 240.0);
                     if let Some(action) = segmented(ui, &[("block", "Block"), ("allow", "Allow")], &self.domain_action) {
                         self.domain_action = action;
                     }
@@ -2901,6 +3212,70 @@ impl RethinkApp {
                     }
                 });
             }
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(RichText::new("Local DNS rewrites").size(12.5).strong().color(p.text));
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Answer a domain or wildcard subdomain (*.example.com) with a fixed IPv4/IPv6 address on this machine, before block rules and upstream resolution.")
+                        .size(11.5)
+                        .color(p.dim),
+                )
+                .wrap(),
+            );
+            ui.add_space(5.0);
+            let rw = ui.available_width();
+            if rw >= 560.0 {
+                ui.horizontal(|ui| {
+                    let _ = input(ui, &mut self.rewrite_domain, "domain or *.domain", 230.0);
+                    let _ = input(ui, &mut self.rewrite_target, "IPv4 or IPv6", 180.0);
+                    if ui.add(primary_button("Add rewrite")).clicked() {
+                        let d = self.rewrite_domain.trim().to_string();
+                        let t = self.rewrite_target.trim().to_string();
+                        if !d.is_empty() && !t.is_empty() {
+                            self.send("POST", "/api/dns/rewrite", Some(json!({"domain": d, "target": t})));
+                            self.rewrite_domain.clear();
+                            self.rewrite_target.clear();
+                        }
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    let _ = input(ui, &mut self.rewrite_domain, "domain or *.domain", (rw * 0.52).max(100.0));
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let _ = input(ui, &mut self.rewrite_target, "IPv4 or IPv6", (rw * 0.52).max(100.0));
+                    if ui.add(primary_button("Add rewrite")).clicked() {
+                        let d = self.rewrite_domain.trim().to_string();
+                        let t = self.rewrite_target.trim().to_string();
+                        if !d.is_empty() && !t.is_empty() {
+                            self.send("POST", "/api/dns/rewrite", Some(json!({"domain": d, "target": t})));
+                            self.rewrite_domain.clear();
+                            self.rewrite_target.clear();
+                        }
+                    }
+                });
+            }
+            let rewrites = dns["rewrites"].as_object().cloned().unwrap_or_default();
+            ui.add_space(6.0);
+            if rewrites.is_empty() {
+                ui.label(RichText::new("No local rewrites configured.").size(11.5).color(p.dim));
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    for (domain, target) in rewrites {
+                        let label = format!("{domain} → {}", target.as_str().unwrap_or("?"));
+                        if remove_chip(ui, &label, p.accent2)
+                            .on_hover_text("click to remove rewrite")
+                            .clicked()
+                        {
+                            self.send("DELETE", format!("/api/dns/rewrite/{domain}"), None);
+                        }
+                    }
+                });
+            }
+
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(6.0);
@@ -5460,7 +5835,8 @@ impl RethinkApp {
         });
 
         let mut enable_root = false;
-        let mut enable_standard = false;
+        let mut toggle_root: Option<bool> = None;
+        let mut toggle_user: Option<bool> = None;
         {
             let p = pal();
             section_sub(ui, "Root service & start at login", Some("One administrator approval installs rethinkd as a root systemd service that starts at every boot. After that the app connects with the stored token and never asks for a password again."), |ui| {
@@ -5482,6 +5858,13 @@ impl RethinkApp {
                     if user_auto {
                         pill_dot(ui, "standard login autostart on", p.accent2);
                     }
+                    if let Some(decision) = load_root_decision() {
+                        pill_dot(
+                            ui,
+                            if decision == "granted" { "permission granted once" } else { "permission declined once" },
+                            if decision == "granted" { p.good } else { p.dim },
+                        );
+                    }
                 });
                 ui.add_space(6.0);
                 ui.add(
@@ -5489,9 +5872,9 @@ impl RethinkApp {
                         RichText::new(if admin {
                             "Running as root: firewall, port-53 hijack and transparent proxy are available, and the service starts with the system at every login without another password prompt."
                         } else if sys_installed {
-                            "The root service is installed. If it is not running, start it once with the button below or `rethinkctl setup`; it will then start at every login automatically."
+                            "The root service is installed. Start/repair it below if it is not running. Boot autostart can be turned on or off at any time — the app never asks for permission again automatically."
                         } else {
-                            "You have not enabled the root service yet. Approve the admin prompt once now, and rethinkd will run at root level from every login without asking again. If you decline, standard (limited) mode can autostart at login without firewall or port-53 hijack."
+                            "You have not enabled the root service yet. Approve the admin prompt once now, and rethinkd will run at root level from every login without asking again. If you decline, standard (limited) mode still works and can autostart at login without firewall or port-53 hijack."
                         })
                         .size(12.0)
                         .color(p.dim),
@@ -5502,28 +5885,53 @@ impl RethinkApp {
                 ui.horizontal_wrapped(|ui| {
                     let label = if sys_installed && !admin {
                         "Start / repair root service (asks once)"
+                    } else if sys_installed {
+                        "Repair / reinstall root service"
                     } else {
                         "Enable root service + start at login (asks once)"
                     };
                     if ui.add(primary_button(label)).clicked() {
                         enable_root = true;
                     }
-                    if ui.add(secondary_button("Enable standard login autostart")).clicked() {
-                        enable_standard = true;
+                    if sys_installed {
+                        if sys_enabled {
+                            if ui.add(secondary_button("Turn off root boot autostart")).clicked() {
+                                toggle_root = Some(false);
+                            }
+                        } else if ui.add(secondary_button("Turn on root boot autostart")).clicked() {
+                            toggle_root = Some(true);
+                        }
+                    }
+                    if user_auto {
+                        if ui.add(secondary_button("Turn off standard login autostart")).clicked() {
+                            toggle_user = Some(false);
+                        }
+                    } else if ui.add(secondary_button("Enable standard login autostart")).clicked() {
+                        toggle_user = Some(true);
                     }
                     if !connected {
                         ui.label(RichText::new("Daemon is offline").size(11.5).color(p.warn));
                     }
                 });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Boot autostart only controls start-at-login; turning it off does not stop the daemon that is running now.")
+                        .size(11.0)
+                        .color(p.mute),
+                );
             });
         }
         if enable_root {
             let ctx = ui.ctx().clone();
             self.request_admin_mode(&ctx, false);
         }
-        if enable_standard {
+        if let Some(enable) = toggle_root {
             let ctx = ui.ctx().clone();
-            self.request_standard_autostart(&ctx);
+            self.request_service_toggle(&ctx, "root", enable);
+        }
+        if let Some(enable) = toggle_user {
+            let ctx = ui.ctx().clone();
+            self.request_service_toggle(&ctx, "user", enable);
         }
 
         section_sub(ui, "Configuration backup (export / import)", Some("Exported JSON never contains the API token. Import keeps settings.listen unchanged."), |ui| {

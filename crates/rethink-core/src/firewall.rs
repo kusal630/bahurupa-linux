@@ -33,11 +33,44 @@ pub const PRIVATE_V4: &[&str] = &[
 pub const PRIVATE_V6: &[&str] = &["fc00::/7", "fe80::/10", "::1/128", "ff00::/8"];
 
 pub fn app_rules(policy: &str, apps: &BTreeMap<String, String>, exempt_uid: u32) -> Vec<Vec<String>> {
+    app_rules_full(policy, apps, exempt_uid, &[], false, 4)
+}
+
+/// Complete filter-chain rules: own-UID exemption, optional QUIC block and IP
+/// denylist drops, then per-app allow/block policy. CIDRs are filtered by
+/// address family so ip6tables never receives an IPv4 destination (and vice
+/// versa).
+pub fn app_rules_full(
+    policy: &str,
+    apps: &BTreeMap<String, String>,
+    exempt_uid: u32,
+    ip_denylist: &[String],
+    block_quic: bool,
+    family: u8,
+) -> Vec<Vec<String>> {
     let mut rules: Vec<Vec<String>> = vec![vec![
         "-m".into(), "comment".into(), "--comment".into(), "rethink-exempt".into(),
         "-m".into(), "owner".into(), "--uid-owner".into(), exempt_uid.to_string(),
         "-j".into(), "RETURN".into(),
     ]];
+    if block_quic {
+        rules.push(vec![
+            "-m".into(), "comment".into(), "--comment".into(), "rethink-quic".into(),
+            "-p".into(), "udp".into(), "--dport".into(), "443".into(),
+            "-j".into(), "DROP".into(),
+        ]);
+    }
+    for cidr in ip_denylist {
+        if let Some((f, normalized)) = normalize_cidr(cidr) {
+            if f == family {
+                rules.push(vec![
+                    "-m".into(), "comment".into(), "--comment".into(), format!("rethink-ip-block:{normalized}"),
+                    "-d".into(), normalized,
+                    "-j".into(), "DROP".into(),
+                ]);
+            }
+        }
+    }
     if policy == "block" {
         for (uid, action) in apps {
             if action == "allow" {
@@ -441,8 +474,15 @@ impl Firewall {
         }
 
         if conf.firewall.enabled {
-            let rules = app_rules(&conf.firewall.policy, &conf.firewall.apps, own_uid);
             for binary in [&self.iptables, &self.ip6tables] {
+                let rules = app_rules_full(
+                    &conf.firewall.policy,
+                    &conf.firewall.apps,
+                    own_uid,
+                    &conf.firewall.ip_denylist,
+                    conf.firewall.block_quic,
+                    family_of(binary),
+                );
                 for rule in &rules {
                     let mut argv: Vec<String> = vec![
                         binary.clone(), "-w".into(), "-t".into(), "filter".into(),

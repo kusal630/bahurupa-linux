@@ -1,16 +1,21 @@
 //! Unit/integration tests for rethink-core public behaviour.
 
 use rethink_core::activity::Activity;
-use rethink_core::blocklists::{normalise, parse_auto, parse_list, BlocklistManager, BUILTIN, CATEGORIES, PRESETS};
+use rethink_core::blocklists::{
+    normalise, normalise_domain_rule, normalise_rewrite_domain, normalise_rewrite_target,
+    parse_auto, parse_list, BlocklistManager, BUILTIN, CATEGORIES, PRESETS,
+};
 use rethink_core::bypass::{candidates, BypassManager};
 use rethink_core::config::{
     rotation_cooldown_secs, BypassConfig, ConfigStore, CustomList, ProxyRotationConfig,
 };
 use rethink_core::dns::wire::{
     answer_ips, build_query, build_reply, parse_query, qtype_id, qtype_name, rcode_of,
+    rewrite_reply,
 };
 use rethink_core::firewall::{
-    app_rules, dns_rules, family_of, is_lan_ip, listen_port, proxy_rules, Firewall,
+    app_rules, app_rules_full, dns_rules, family_of, is_lan_ip, listen_port, proxy_rules,
+    Firewall,
 };
 use rethink_core::proxy::{
     domain_matches, fetch_public_ip_via_proxy, is_public_ip, is_transport_proxy_error,
@@ -212,6 +217,7 @@ fn blocklists_normalise_parse_and_match() {
         ],
         &block,
         &allow,
+        &BTreeMap::new(),
     );
     assert!(BUILTIN.contains(&"doubleclick.net"));
     assert_eq!(mgr.check("doubleclick.net").as_deref(), Some("builtin"));
@@ -271,6 +277,18 @@ fn firewall_rule_generation_separates_families_and_dry_run() {
     let last = block_policy.last().unwrap();
     assert!(last.contains(&"DROP".to_string()));
     assert!(last.iter().any(|x| x == "rethink-default"));
+
+    let denylist = vec!["203.0.113.0/24".to_string(), "2001:db8::/32".to_string()];
+    let adv4 = app_rules_full("allow", &apps, 0, &denylist, true, 4);
+    assert!(adv4.iter().any(|r| r.iter().any(|x| x == "rethink-quic")));
+    assert!(adv4.iter().any(|r| r.contains(&"203.0.113.0/24".to_string())));
+    assert!(!adv4.iter().any(|r| r.contains(&"2001:db8::/32".to_string())));
+    let adv6 = app_rules_full("allow", &apps, 0, &denylist, true, 6);
+    assert!(adv6.iter().any(|r| r.contains(&"2001:db8::/32".to_string())));
+    assert!(!adv6.iter().any(|r| r.contains(&"203.0.113.0/24".to_string())));
+    assert!(!app_rules_full("allow", &apps, 0, &denylist, false, 4)
+        .iter()
+        .any(|r| r.iter().any(|x| x == "rethink-quic")));
 
     let dns4 = dns_rules(5300, 0, 4);
     assert!(dns4.iter().any(|r| r.contains(&"127.0.0.0/8".to_string())));
@@ -999,4 +1017,59 @@ fn bypass_candidates_preferences_and_status() {
     let text = status["limitations"].to_string();
     assert!(text.contains("deep inspection"));
     assert!(text.contains("ECH"));
+}
+
+
+#[test]
+fn wildcard_regex_rules_and_dns_rewrites() {
+    assert_eq!(normalise_domain_rule("*.Ads.Test").unwrap(), "*.ads.test");
+    assert_eq!(normalise_domain_rule("plain.test").unwrap(), "plain.test");
+    assert!(normalise_domain_rule("re:[").is_err());
+    assert!(normalise_domain_rule("re:").is_err());
+    assert_eq!(normalise_rewrite_domain("*.Home.Test").unwrap(), "*.home.test");
+    assert_eq!(normalise_rewrite_target("192.0.2.9").unwrap(), "192.0.2.9");
+    assert!(normalise_rewrite_target("999.1.1.1").is_err());
+
+    let dir = temp_dir("rules");
+    let mgr = BlocklistManager::new(dir.join("cache"));
+    let mut cats = BTreeMap::new();
+    for cat in CATEGORIES {
+        cats.insert(cat.id.to_string(), cat.default);
+    }
+    let block = vec![
+        "*.ads.test".to_string(),
+        "re:^track\\d+\\.example\\.test$".to_string(),
+    ];
+    let allow = vec!["ok.ads.test".to_string()];
+    let mut rewrites = BTreeMap::new();
+    rewrites.insert("printer.lan".to_string(), "192.168.1.20".to_string());
+    rewrites.insert("*.home.test".to_string(), "fd00::10".to_string());
+    mgr.configure(&cats, &[], &block, &allow, &rewrites);
+    assert_eq!(mgr.check("x.ads.test").as_deref(), Some("domain:block"));
+    assert_eq!(mgr.check("deep.x.ads.test").as_deref(), Some("domain:block"));
+    assert_eq!(mgr.check("ads.test"), None);
+    assert_eq!(mgr.check("ok.ads.test"), None);
+    assert_eq!(mgr.check("sub.ok.ads.test"), None);
+    assert_eq!(mgr.check("track12.example.test").as_deref(), Some("domain:block"));
+    assert_eq!(mgr.check("trackx.example.test"), None);
+    assert_eq!(mgr.rewrite_target("printer.lan").as_deref(), Some("192.168.1.20"));
+    assert_eq!(mgr.rewrite_target("laser.printer.lan").as_deref(), Some("192.168.1.20"));
+    assert_eq!(mgr.rewrite_target("nas.home.test").as_deref(), Some("fd00::10"));
+    assert_eq!(mgr.rewrite_target("a.b.home.test").as_deref(), Some("fd00::10"));
+    assert_eq!(mgr.rewrite_target("home.test"), None);
+    assert_eq!(mgr.rewrite_target("unrelated.test"), None);
+
+    let q = build_query(7, "printer.lan", 1);
+    let reply = rewrite_reply(&q, "192.168.1.20").unwrap();
+    assert_eq!(rcode_of(&reply), 0);
+    assert_eq!(answer_ips(&reply), vec!["192.168.1.20".to_string()]);
+    let q6 = build_query(8, "nas.home.test", 28);
+    let reply6 = rewrite_reply(&q6, "fd00::10").unwrap();
+    assert_eq!(answer_ips(&reply6), vec!["fd00::10".to_string()]);
+    // A query against an IPv6-only rewrite target is clean NODATA.
+    let mismatch = rewrite_reply(&q, "fd00::10").unwrap();
+    assert_eq!(rcode_of(&mismatch), 0);
+    assert!(answer_ips(&mismatch).is_empty());
+    assert!(rewrite_reply(&q, "not-an-ip").is_err());
+    std::fs::remove_dir_all(dir).ok();
 }

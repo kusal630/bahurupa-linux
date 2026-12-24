@@ -34,8 +34,8 @@ fn install_signals() {
 fn usage() {
     eprintln!(
         "rethinkd {VERSION} — Rethink Root daemon\n\n\
-         USAGE:\n    rethinkd [--config PATH] [--dry-run] [--verbose] [--version] [--help]\n    rethinkd --install-system [--enable] [--dry-run] [--prefix PATH]\n    rethinkd --install-user-autostart [--enable] [--config PATH] [--dry-run]\n\n\
-         OPTIONS:\n    --config PATH              Configuration file (default: $RETHINK_CONFIG, /etc/rethinkd/config.json for root, ~/.config/rethinkd/config.json)\n    --dry-run                  Never invoke iptables; with install flags only print the plan\n    --verbose                  Log API requests to stderr\n    --install-system           Install binaries + system service (requires root / pkexec)\n    --install-user-autostart   Configure per-user login autostart (standard mode)\n    --enable                   Enable and start the service/autostart\n    --prefix PATH              Install prefix for --install-system (default /usr/local)\n    --version                  Print version and exit"
+         USAGE:\n    rethinkd [--config PATH] [--dry-run] [--verbose] [--version] [--help]\n    rethinkd --install-system [--enable] [--dry-run] [--prefix PATH]\n    rethinkd --install-user-autostart [--enable] [--config PATH] [--dry-run]\n    rethinkd --service-autostart on|off|status [--dry-run]\n\n\
+         OPTIONS:\n    --config PATH              Configuration file (default: $RETHINK_CONFIG, /etc/rethinkd/config.json for root, ~/.config/rethinkd/config.json)\n    --dry-run                  Never invoke iptables; with install flags only print the plan\n    --verbose                  Log API requests to stderr\n    --install-system           Install binaries + system service (requires root / pkexec)\n    --install-user-autostart   Configure per-user login autostart (standard mode)\n    --service-autostart MODE   Enable/disable root system service boot autostart (needs root)\n    --enable                   Enable and start the service/autostart\n    --prefix PATH              Install prefix for --install-system (default /usr/local)\n    --version                  Print version and exit"
     );
 }
 
@@ -47,12 +47,24 @@ fn main() {
     let mut install_system = false;
     let mut install_user = false;
     let mut enable = false;
+    let mut service_autostart: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--install-system" => install_system = true,
             "--install-user-autostart" => install_user = true,
             "--enable" => enable = true,
+            "--service-autostart" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("rethinkd: --service-autostart requires on|off|status");
+                    std::process::exit(2);
+                }
+                service_autostart = Some(args[i].clone());
+            }
+            arg if arg.starts_with("--service-autostart=") => {
+                service_autostart = Some(arg["--service-autostart=".len()..].to_string());
+            }
             "--prefix" => {
                 i += 1;
                 if i >= args.len() {
@@ -92,6 +104,34 @@ fn main() {
             }
         }
         i += 1;
+    }
+    if let Some(action) = service_autostart {
+        match action.as_str() {
+            "status" => {
+                match serde_json::to_string_pretty(&install::service_status_value()) {
+                    Ok(text) => println!("{text}"),
+                    Err(err) => eprintln!("rethinkd: {err}"),
+                }
+                return;
+            }
+            "on" | "off" => {
+                let enable = action == "on";
+                match install::set_system_service_autostart(enable, dry_run) {
+                    Ok(msg) => {
+                        println!("rethinkd: {msg}");
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("rethinkd: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            other => {
+                eprintln!("rethinkd: unknown --service-autostart action: {other} (use on|off|status)");
+                std::process::exit(2);
+            }
+        }
     }
     if install_system {
         std::process::exit(install::install_system(enable, dry_run));
@@ -142,7 +182,9 @@ fn main() {
         }
         // Automatic public-IP rotation: evaluates the config schedule once per
         // tick and is a no-op unless enabled with a due next_at.
-        daemon.rotation_tick(now_secs());
+        let now = now_secs();
+        daemon.rotation_tick(now);
+        daemon.usage_tick(now);
     }
     daemon.request_stop();
     api.shutdown();

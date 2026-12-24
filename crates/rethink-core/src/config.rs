@@ -85,8 +85,13 @@ impl Default for BlocklistsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DomainsConfig {
+    /// Blocked rules: plain domains (`example.com`, suffix walk-up),
+    /// wildcard subdomains (`*.example.com`) or regex rules (`re:^ads\d+\.`).
     pub block: Vec<String>,
+    /// Allowed rules using the same syntax; takes priority over blocking.
     pub allow: Vec<String>,
+    /// Local DNS rewrites: domain (or `*.domain`) -> IPv4/IPv6 address.
+    pub rewrites: BTreeMap<String, String>,
 }
 
 impl Default for DomainsConfig {
@@ -94,6 +99,7 @@ impl Default for DomainsConfig {
         Self {
             block: Vec::new(),
             allow: Vec::new(),
+            rewrites: BTreeMap::new(),
         }
     }
 }
@@ -104,6 +110,11 @@ pub struct FirewallConfig {
     pub enabled: bool,
     pub policy: String,
     pub apps: BTreeMap<String, String>,
+    /// Drop outbound QUIC (UDP/443) so applications fall back to TCP when
+    /// the transparent proxy is active.
+    pub block_quic: bool,
+    /// Destination IPv4/IPv6 CIDRs dropped in the firewall chain.
+    pub ip_denylist: Vec<String>,
 }
 
 impl Default for FirewallConfig {
@@ -112,6 +123,8 @@ impl Default for FirewallConfig {
             enabled: true,
             policy: "allow".into(),
             apps: BTreeMap::new(),
+            block_quic: false,
+            ip_denylist: Vec::new(),
         }
     }
 }

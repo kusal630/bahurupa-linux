@@ -1,10 +1,10 @@
 # Rethink Root (Linux) — Project Status & Handoff
 
 > **Single source of truth for what is done, what is in progress, what is broken, and what remains.**
-> Update this file at the end of every work session. Last updated: **2026-12-24 (v0.3.1)**.
+> Update this file at the end of every work session. Last updated: **2026-12-24 (v0.4.0)**.
 > Repo: `/home/kusal/Documents/Code_Projects/projects_opencode/rethink-root-linux`
 > Remote: `https://github.com/kusal630/rethink-root-linux` · branch `main`
-> Package: **`v0.3.1`** built and installed locally (`dist/rethinkd_0.3.1_amd64.deb`); GitHub releases `v0.1.0`–`v0.1.4`, `v0.2.0`, `v0.3.0` preserved, never delete.
+> Package: **`v0.4.0`** built locally (`dist/rethinkd_0.4.0_amd64.deb`); GitHub releases `v0.1.0`–`v0.1.4`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.3.2` preserved, never delete. Installed system binaries may still be the previous package until admin approval (`sudo dpkg -i dist/rethinkd_0.4.0_amd64.deb`).
 
 ---
 
@@ -230,3 +230,10 @@ README.md, AGENTS.md, PROJECT_STATUS.md (this file)
   - Version 0.3.2; `cargo test --workspace --offline` 44 pass; `make smoke` ok; `make deb` built `.deb`/tar.gz/SHA256SUMS. Docs README/API/AGENTS/PROJECT_STATUS/metainfo updated. Legacy Python edits remain uncommitted.
   - Committed non-legacy files on `main` (`703e25c`), pushed, tagged `v0.3.2`; GitHub release v0.3.2 published with Linux deb/tar/SHA256 while preserving all older releases. Earlier 0.3.2 build is installed live (protected, Cloudflare DoH, 39 profiles, wireproxy v1.1.3 ready); final rebuild with cooldown release is packaged/published, local install awaits admin approval (no polkit agent running).
   - Remaining: run `sudo dpkg -i dist/rethinkd_0.3.2_amd64.deb` (or approve polkit) to put final cooldown-release UI/API/CLI on laptop; Windows/macOS CI artifacts not built locally.
+
+
+- **2026-12-24 (v0.4.0)** — One-time root setup + persistent root-at-login + user-controlled autostart toggles, modern Inter/JetBrains Mono typography, remaining Android-parity work:
+  - **Root lifecycle**: first launch stores the administrator decision per user in `~/.config/rethinkd/ui-state.json` (`root_prompt: granted|declined`), so the pkexec prompt is shown once and never repeated automatically at login. Once granted, `rethinkd.service` runs as root and starts at every boot. Declining starts standard limited mode directly. Configure page gained **Root service & start at login** with root service repair/start, root boot-autostart toggle and standard-mode user login-autostart toggle; sidebar confusing "Administrator mode"/"Standard mode (limited)" label removed. API `GET /api/service`, `POST /api/service/autostart`; daemon flag `--service-autostart on|off|status`; CLI `rethinkctl root-autostart on|off|status`; status includes `service`; disabling boot autostart leaves the running daemon protected.
+  - **UI modernization**: bundled Inter Regular/Medium/SemiBold + JetBrains Mono (licenses included) under `crates/rethink-app/assets/fonts`, registered via `theme::install_fonts`, refined palette/spacing/radii; verified via Xephyr screenshots at 1180x800 (Home, Configure, Firewall, DNS pages). Fonts embedded, no external assets.
+  - **Android parity**: wildcard (`*.domain`) and regex (`re:<pattern>`, regex-lite) per-domain block/allow rules; local DNS A/AAAA rewrites for exact/wildcard domains (DNS hot path before blocks/upstream, API `/api/dns/rewrite`, CLI `rewrite`/`unrewrite`, DNS page UI); firewall QUIC/UDP-443 block and IPv4/IPv6 destination denylist (`POST /api/firewall`, CLI `quic`/`ipblock`, Firewall UI); per-app connection/process usage monitor sampled every 5 s into a 120-sample ring (`GET /api/apps/usage`, CLI `app usage`, Firewall UI sparkline + rows; honest about iptables packet/byte counters vs sampled sockets).
+  - Version bumped to **0.4.0** (VERSION, Cargo workspace/lock, tests, README, docs/api.md v0.4, docs/android-parity.md, AGENTS.md, metainfo 0.4.0 release preserving 0.3.2 and earlier). `cargo test --workspace --offline` 45 pass, 0 warnings; `make smoke`, `make deb`, metadata validation and release packaging verified; GitHub release `v0.4.0` published preserving all older releases. Legacy Python edits under `src/`/`tests/`/`bin/` remain untouched and uncommitted.

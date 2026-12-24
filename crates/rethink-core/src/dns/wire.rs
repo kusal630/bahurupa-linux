@@ -172,6 +172,46 @@ pub fn build_reply(query: &[u8], mode: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Build an authoritative local answer for a DNS rewrite target (IPv4/IPv6).
+/// Matching A/AAAA queries get the rewritten address; other record types get a
+/// clean NODATA (NOERROR, zero answers) reply.
+pub fn rewrite_reply(query: &[u8], target: &str) -> Result<Vec<u8>, String> {
+    let parsed = parse_query(query)?;
+    let (_, qtype, qclass) = parsed
+        .questions
+        .first()
+        .ok_or_else(|| "no question".to_string())?
+        .clone();
+    let ip: std::net::IpAddr = target
+        .parse()
+        .map_err(|_| format!("invalid rewrite target: {target}"))?;
+    let mut answers: Vec<u8> = Vec::new();
+    let matches = (qtype == 1 && ip.is_ipv4()) || (qtype == 28 && ip.is_ipv6());
+    if matches {
+        answers.extend_from_slice(&0xC00Cu16.to_be_bytes());
+        answers.extend_from_slice(&qtype.to_be_bytes());
+        answers.extend_from_slice(&qclass.to_be_bytes());
+        answers.extend_from_slice(&60u32.to_be_bytes());
+        let addr: Vec<u8> = match ip {
+            std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+            std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+        };
+        answers.extend_from_slice(&(addr.len() as u16).to_be_bytes());
+        answers.extend_from_slice(&addr);
+    }
+    let reply_flags = (parsed.flags | 0x8000 | 0x0080) & !0x000F;
+    let mut out = Vec::with_capacity(parsed.qend + answers.len());
+    out.extend_from_slice(&parsed.id.to_be_bytes());
+    out.extend_from_slice(&reply_flags.to_be_bytes());
+    out.extend_from_slice(&(parsed.questions.len() as u16).to_be_bytes());
+    out.extend_from_slice(&(if answers.is_empty() { 0u16 } else { 1u16 }).to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&query[12..parsed.qend]);
+    out.extend_from_slice(&answers);
+    Ok(out)
+}
+
 pub fn answer_ips(reply: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     if reply.len() < 12 {

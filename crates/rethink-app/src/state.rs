@@ -16,6 +16,7 @@ pub struct Snapshot {
     pub stats: Value,
     pub dns: Value,
     pub apps: Value,
+    pub usage: Value,
     pub blocklists: Value,
     pub proxy: Value,
     pub bypass: Value,
@@ -33,6 +34,7 @@ impl Default for Snapshot {
             stats: json!({}),
             dns: json!({}),
             apps: json!({"policy": "allow", "apps": []}),
+            usage: json!({"apps": [], "samples": [], "note": ""}),
             blocklists: json!({"categories": [], "custom": [], "totals": {}}),
             proxy: json!({}),
             bypass: json!({"config": {}, "probes": [], "techniques": []}),
@@ -61,6 +63,7 @@ impl Snapshot {
         snap.stats = get("/api/stats", &mut errors);
         snap.dns = get("/api/dns", &mut errors);
         snap.apps = get("/api/apps", &mut errors);
+        snap.usage = get("/api/apps/usage", &mut errors);
         snap.blocklists = get("/api/blocklists", &mut errors);
         snap.proxy = get("/api/proxy", &mut errors);
         snap.bypass = get("/api/bypass", &mut errors);

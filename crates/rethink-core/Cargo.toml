@@ -14,3 +14,4 @@ rustls.workspace = true
 webpki-roots.workspace = true
 libc.workspace = true
 flate2.workspace = true
+regex-lite = "0.1.9"

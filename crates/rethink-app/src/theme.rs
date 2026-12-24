@@ -6,7 +6,40 @@
 //! palette defines the same roles so widgets, charts and pages stay coherent
 //! across dark, true-black, light and the alternate "plus"/"frost" themes.
 
-use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle};
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontFamily, FontId, Stroke, TextStyle};
+use std::sync::Arc;
+
+// Modern, bundled typography: Inter for the interface and JetBrains Mono for
+// addresses, logs and configuration values. Fonts are embedded so the app has
+// a consistent look regardless of what the desktop environment ships.
+const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.otf");
+const INTER_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.otf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.otf");
+const JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+
+/// Register the bundled fonts with egui. Call once before applying a theme.
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("inter_regular".into(), Arc::new(FontData::from_static(INTER_REGULAR)));
+    fonts.font_data.insert("inter_medium".into(), Arc::new(FontData::from_static(INTER_MEDIUM)));
+    fonts.font_data.insert("inter_semibold".into(), Arc::new(FontData::from_static(INTER_SEMIBOLD)));
+    fonts.font_data.insert("jetbrains_mono".into(), Arc::new(FontData::from_static(JETBRAINS_MONO)));
+
+    let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
+    let mut new_prop = vec![
+        "inter_medium".to_owned(),
+        "inter_regular".to_owned(),
+        "inter_semibold".to_owned(),
+    ];
+    new_prop.extend(proportional.iter().cloned());
+    *proportional = new_prop;
+
+    let monospace = fonts.families.entry(FontFamily::Monospace).or_default();
+    let mut new_mono = vec!["jetbrains_mono".to_owned()];
+    new_mono.extend(monospace.iter().cloned());
+    *monospace = new_mono;
+    ctx.set_fonts(fonts);
+}
 
 pub const THEMES: &[&str] = &[
     "dark",
@@ -214,29 +247,29 @@ impl Palette {
             _ => Self {
                 name: "dark",
                 light: false,
-                bg: Color32::from_rgb(0x0b, 0x0f, 0x14),
-                bg_soft: Color32::from_rgb(0x0e, 0x13, 0x1a),
-                sidebar: Color32::from_rgb(0x09, 0x0d, 0x12),
-                card: Color32::from_rgb(0x12, 0x18, 0x21),
-                card2: Color32::from_rgb(0x17, 0x1f, 0x2a),
-                card3: Color32::from_rgb(0x1f, 0x29, 0x36),
-                border: Color32::from_rgb(0x23, 0x2e, 0x3c),
-                border_strong: Color32::from_rgb(0x35, 0x44, 0x57),
-                text: Color32::from_rgb(0xe8, 0xee, 0xf5),
-                dim: Color32::from_rgb(0x9d, 0xac, 0xbc),
-                mute: Color32::from_rgb(0x6d, 0x7d, 0x8e),
-                accent: Color32::from_rgb(0x2f, 0xd4, 0xc0),
-                accent_soft: Color32::from_rgb(0x0e, 0x2f, 0x2c),
-                accent_dark: Color32::from_rgb(0x0f, 0x5f, 0x59),
-                accent_fg: Color32::from_rgb(0x03, 0x21, 0x1d),
-                accent2: Color32::from_rgb(0x93, 0xa5, 0xff),
-                good: Color32::from_rgb(0x46, 0xd9, 0x9b),
-                good_soft: Color32::from_rgb(0x0d, 0x2a, 0x20),
-                bad: Color32::from_rgb(0xff, 0x8a, 0x97),
-                bad_soft: Color32::from_rgb(0x2f, 0x14, 0x1a),
-                warn: Color32::from_rgb(0xf3, 0xc9, 0x69),
-                warn_soft: Color32::from_rgb(0x2c, 0x24, 0x0e),
-                shadow: Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+                bg: Color32::from_rgb(0x0c, 0x12, 0x18),
+                bg_soft: Color32::from_rgb(0x10, 0x17, 0x1f),
+                sidebar: Color32::from_rgb(0x0a, 0x10, 0x15),
+                card: Color32::from_rgb(0x13, 0x1b, 0x24),
+                card2: Color32::from_rgb(0x19, 0x23, 0x2e),
+                card3: Color32::from_rgb(0x21, 0x2d, 0x3a),
+                border: Color32::from_rgb(0x24, 0x31, 0x40),
+                border_strong: Color32::from_rgb(0x35, 0x47, 0x5b),
+                text: Color32::from_rgb(0xec, 0xf3, 0xf7),
+                dim: Color32::from_rgb(0xa0, 0xb1, 0xc0),
+                mute: Color32::from_rgb(0x6f, 0x82, 0x94),
+                accent: Color32::from_rgb(0x45, 0xdf, 0xc8),
+                accent_soft: Color32::from_rgb(0x10, 0x33, 0x30),
+                accent_dark: Color32::from_rgb(0x10, 0x64, 0x5d),
+                accent_fg: Color32::from_rgb(0x03, 0x20, 0x1c),
+                accent2: Color32::from_rgb(0x9d, 0xb0, 0xff),
+                good: Color32::from_rgb(0x52, 0xe0, 0xa4),
+                good_soft: Color32::from_rgb(0x0e, 0x2c, 0x23),
+                bad: Color32::from_rgb(0xff, 0x93, 0xa0),
+                bad_soft: Color32::from_rgb(0x32, 0x16, 0x1d),
+                warn: Color32::from_rgb(0xf6, 0xcd, 0x70),
+                warn_soft: Color32::from_rgb(0x2e, 0x25, 0x0e),
+                shadow: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
             },
         }
     }
@@ -391,7 +424,7 @@ pub fn apply(ctx: &egui::Context, concrete: &str) -> Palette {
     style.visuals.panel_fill = p.bg;
     style.visuals.window_fill = p.card;
     style.visuals.window_stroke = Stroke::new(1.0, p.border);
-    style.visuals.window_corner_radius = CornerRadius::same(RADIUS_LG);
+    style.visuals.window_corner_radius = CornerRadius::same(RADIUS_LG + 2);
     style.visuals.menu_corner_radius = CornerRadius::same(RADIUS_MD);
     style.visuals.extreme_bg_color = if p.light { Color32::WHITE } else { p.card2 };
     style.visuals.faint_bg_color = p.card2;
@@ -440,8 +473,9 @@ pub fn apply(ctx: &egui::Context, concrete: &str) -> Palette {
     widgets.open.expansion = 0.0;
 
     style.spacing.item_spacing = egui::vec2(10.0, 10.0);
-    style.spacing.button_padding = egui::vec2(13.0, 7.0);
-    style.spacing.interact_size = egui::vec2(38.0, 32.0);
+    style.spacing.window_margin = egui::Margin::same(14);
+    style.spacing.button_padding = egui::vec2(15.0, 8.0);
+    style.spacing.interact_size = egui::vec2(40.0, 34.0);
     style.spacing.combo_width = 120.0;
     style.spacing.scroll = egui::style::ScrollStyle::floating();
     style.spacing.scroll.bar_width = 8.0;
@@ -450,7 +484,7 @@ pub fn apply(ctx: &egui::Context, concrete: &str) -> Palette {
 
     // A compact, consistent type ramp. Explicit sizes in pages follow the same
     // steps (10.5 / 11.5 / 12.5 / 13.5 / 15 / 20 / 26).
-    style.text_styles.insert(TextStyle::Heading, FontId::new(20.0, FontFamily::Proportional));
+    style.text_styles.insert(TextStyle::Heading, FontId::new(22.0, FontFamily::Proportional));
     style.text_styles.insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
     style.text_styles.insert(TextStyle::Button, FontId::new(13.0, FontFamily::Proportional));
     style.text_styles.insert(TextStyle::Small, FontId::new(11.5, FontFamily::Proportional));

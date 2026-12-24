@@ -5,7 +5,7 @@
 Rethink Root runs one small daemon that can own DNS for the whole system, installs dedicated `iptables`/`ip6tables` chains for per-app policy, and transparently routes outbound TCP through your own HTTP/SOCKS5 or TLS-wrapped proxy. Everything is controlled from the native desktop app, the local web UI on `127.0.0.1:8777`, or the `rethinkctl` CLI.
 
 * **Daemon**: `rethinkd` — Rust binary (std threads + blocking I/O, no async runtime), ~2.7 MB stripped, about 4 MB idle RSS in standard mode; the GeoIP range table loads lazily only while the Statistics page is open.
-* **Desktop app**: `rethink-app` — native `eframe`/`egui` window (no browser, no Python/GTK bindings needed): Home, Firewall, DNS & Blocklists, Fortinet Bypass, Proxy, Logs & Activity, Statistics, Configure, About. Layouts adapt from a 360×320 tile through half/quarter/stacked COSMIC/Pop!_OS tilings to full screen.
+* **Desktop app**: `rethink-app` — native `eframe`/`egui` window (no browser, no Python/GTK bindings needed) with bundled Inter and JetBrains Mono typography: Home, Firewall, DNS & Blocklists, Fortinet Bypass, Proxy, Logs & Activity, Statistics, Configure, About. Layouts adapt from a 360×320 tile through half/quarter/stacked COSMIC/Pop!_OS tilings to full screen.
 * **Web UI**: embedded vanilla HTML/CSS/JS served by the daemon itself — no CDN, no build step, works offline.
 * **CLI**: `rethinkctl` — terminal parity for every feature including `bypass`.
 * **Packaging**: `.deb` + systemd unit running with only `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, AppStream metainfo, desktop/icon assets, `rethink-warp-helper` for the verified WARP HTTP/2 exit pool, `rethink-wg-helper` auto-install for WireGuard `.conf` imports, and a Flatpak standard-mode manifest for COSMIC Store/Flathub metadata review.
@@ -19,10 +19,10 @@ Rethink Root runs one small daemon that can own DNS for the whole system, instal
 
 | Layer | How | What you get |
 | --- | --- | --- |
-| **DNS filtering** | UDP+TCP server on `127.0.0.1:5300` (+ `127.0.0.42:53` when privileged), all port-53 traffic nat-redirected into it | ad / tracker / malware / social / gambling / adult / crypto lists with descriptions, auto-fetch when enabled or missing at startup, one-click preset lists (HaGeZi, OISD, Phishing Army, StevenBlack), custom URL lists with format auto-detection, per-domain block & allow, sinkhole / NXDOMAIN / SERVFAIL / REFUSED replies, live query log |
+| **DNS filtering** | UDP+TCP server on `127.0.0.1:5300` (+ `127.0.0.42:53` when privileged), all port-53 traffic nat-redirected into it | ad / tracker / malware / social / gambling / adult / crypto lists with descriptions, auto-fetch when enabled or missing at startup, one-click preset lists (HaGeZi, OISD, Phishing Army, StevenBlack), custom URL lists with format auto-detection, per-domain block & allow with `*.wildcard` and `re:<regex>` rules, local DNS rewrites, sinkhole / NXDOMAIN / SERVFAIL / REFUSED replies, live query log |
 | **Encrypted DNS** | DoH (RFC 8484) + DoT (RFC 7858) over rustls with bootstrap IPs for well-known resolvers | system / plain / DoH / DoT upstreams; custom resolvers |
 | **Fortinet bypass** | Probes DoH/DoT/plain candidates, auto-selects the first working resolver, enables encrypted DNS + port-53 hijack; optional WARP/MASQUE HTTP/2 helper (`rethink-warp-helper`) supplies verified exits over TCP/443 when SNI/category filtering blocks sites | `rethinkctl bypass probe\|activate`, API and UI page; helper setup for filtered Wi-Fi; honest limitations listed in the app |
-| **Per-app firewall** | `RETHINK_APPS` chain jumped from `OUTPUT`, matched on `owner --uid-owner` | allow-list or block-list policy, per-app counters, app discovery from `/proc` |
+| **Per-app firewall** | `RETHINK_APPS` chain jumped from `OUTPUT`, matched on `owner --uid-owner` | allow-list or block-list policy, per-app counters, app discovery from `/proc`, optional QUIC/UDP-443 block, IPv4/IPv6 destination denylist, per-app connection/process monitor (`/api/apps/usage`) |
 | **Transparent proxy** | `RETHINK_PROXY` chain REDIRECTs outbound TCP to a local listener which dials via your proxy | HTTP CONNECT, SOCKS5, and TLS-wrapped `https` / `socks5s` on TCP/443; LAN/domain bypass rules; configurable redirect-exempt CIDRs (defaults cover WARP endpoints so local tunnel helpers never loop) |
 | **Public-IP rotation** | Cycles round-robin through saved proxy profiles and verifies the exit public IP through each tunnel | Manual “Rotate public IP” action + timed automatic rotation (1 s–30 days); prefers a fresh exit, probes profiles even while in cooldown so changed WARP IPs are noticed, never selects the current/same IP, and falls back to the least-recently-used distinct reachable IP when every exit is in cooldown; skips dead endpoints/siblings; keeps the previous proxy if no distinct IP is reachable; shows the real observed IP and an explicit reused-exit indicator; per-exit **Use again / Clear cooldown / Clear all cooldowns** controls (API `POST /api/proxy/rotation/release`, CLI `proxy-release`) let you take a public IP out of cooldown and optionally switch to it immediately |
 | **Activity & stats** | in-memory rolling hour + 24h | queries/min series, top blocked domains, DNS/firewall/proxy event feed, GeoIP country/ASN stats |
@@ -57,7 +57,7 @@ RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --ui          # p
 
 ```bash
 make deb
-sudo dpkg -i dist/rethinkd_0.3.2_amd64.deb
+sudo dpkg -i dist/rethinkd_0.4.0_amd64.deb
 sudo apt-get install -f        # pulls in iptables / xdg-utils if needed
 ```
 
@@ -74,25 +74,38 @@ rethinkctl status
 
 ### First run, admin mode and autostart
 
-The native app shows a **Set up administrator mode** action on Home. It asks for
-admin approval through the desktop policy agent (`pkexec`/polkit), then installs
-`rethinkd` as a system service and enables it at boot:
+On first launch the app offers to install `rethinkd` as a root systemd service and
+asks for administrator approval **once** through the desktop policy agent
+(`pkexec`/polkit). Once granted, the service is enabled and starts at every boot/login
+without another password prompt; the native UI itself still runs as your normal user
+and talks to the privileged daemon over the authenticated loopback API. The decision
+is remembered per user in `$XDG_CONFIG_HOME/rethinkd/ui-state.json` (`granted` or
+`declined`), so the app never re-prompts automatically at login.
+
+The **Configure → Root service & start at login** section shows the root service and
+standard-mode login autostart states with explicit on/off controls. Both can be
+changed at any time from the UI, API or CLI:
 
 ```bash
-rethinkctl setup              # prompt for admin, install/enable the system service
+rethinkctl setup              # prompt for admin, install/enable the root system service
 rethinkctl setup --standard   # no prompt: per-user login autostart, limited mode
-rethinkctl autostart on|off|status
+rethinkctl root-autostart on|off|status  # toggle root service boot start (asks admin if needed)
+rethinkctl autostart on|off|status       # per-user standard-mode login autostart
 ```
 
-If approval is declined or no policy agent is available, setup falls back to a
-per-user autostart and the app clearly reports **Standard mode (limited)**. In
-that mode DNS filtering works on the configured high port, but the daemon cannot
-own iptables or bind port 53, so system-wide hijack and per-app blocking are
-unavailable. Nothing is silently claimed as protected: the API/UI expose
-`privileged`, `limited`, `admin_available`, `dry_run`, `platform` and `features`.
+If approval is declined, the app does not ask again automatically and starts the
+standard per-user daemon; DNS filtering still works on the configured high port, but
+the daemon cannot own iptables or bind port 53, so system-wide hijack and per-app
+blocking are unavailable. You can enable root or standard login autostart later from
+Configure. Nothing is silently claimed as protected: the API/UI expose `privileged`,
+`limited`, `admin_available`, `dry_run`, `platform`, `features` and detailed
+`service` root/user state.
 
-The `.deb` post-install path enables the root service directly; the app prompt is
-for builds launched from a checkout or installed without root.
+Turning **root boot autostart off** disables the systemd unit for future boots without
+stopping the running protected daemon; stopping protection itself is still the
+separate protection switch. The `.deb` post-install path also enables the root service
+directly, and the package ships the privileged unit (`CAP_NET_ADMIN`,
+`CAP_NET_BIND_SERVICE`, `CAP_NET_RAW`).
 
 ### Release downloads
 
@@ -161,13 +174,18 @@ example on FortiGate Wi-Fi), the profile is saved inactive and the working exit 
 ```text
 rethinkctl status                       # uptime, DNS stats, firewall & proxy state
 rethinkctl setup [--standard] [--dry-run]  # install + enable system service (admin prompt) or per-user fallback
+rethinkctl root-autostart on|off|status  # root service boot autostart
 rethinkctl autostart on|off|status      # per-user login autostart for standard mode
 rethinkctl on | off                     # protection switch
-rethinkctl block <domain>               # block a domain (allow / unblock to undo)
-rethinkctl allow <domain>
-rethinkctl unblock <domain>
+rethinkctl block <domain|*.domain|re:regex>   # block a domain rule (allow / unblock to undo)
+rethinkctl allow <domain|*.domain|re:regex>
+rethinkctl unblock <domain|*.domain|re:regex>
+rethinkctl rewrite <domain|*.domain> <ip>     # local DNS A/AAAA rewrite (rewrite list | unrewrite <domain>)
 rethinkctl app list                     # per-app firewall rules
 rethinkctl app block|allow|reset <uid>
+rethinkctl app usage                    # per-app connection/process monitor
+rethinkctl quic on|off|status           # block outbound QUIC (UDP/443)
+rethinkctl ipblock list|add|remove      # destination IP/CIDR denylist
 rethinkctl set-policy allow|block
 rethinkctl list                         # blocklist status
 rethinkctl refresh                      # re-download enabled lists
@@ -270,12 +288,12 @@ Why it works and what it does **not** do:
 
 ## API & web UI
 
-The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.3). All `/api/*` routes except `/api/session` require `X-Auth-Token` or the `rethink_token` cookie. Bypass routes: `GET/POST /api/bypass`, `POST /api/bypass/probe`, `POST /api/bypass/activate`, `POST /api/bypass/disable`. Proxy rotation routes: `GET/POST /api/proxy/public-ip`, `POST /api/proxy/rotate`, `POST /api/proxy/rotation`, `POST /api/proxy/rotation/release` (release one/more cooldown entries and optionally switch now); `POST /api/proxy` also validates `exempt_cidrs`. Blocklist routes return category descriptions and preset catalog (`GET /api/blocklists`), support `POST /api/blocklists/refresh?background=1`, and WireGuard routes include `POST /api/proxy/import-wireguard` and `POST /api/proxy/wireguard/helper` (auto-install). Static web UI assets are embedded in the daemon binary.
+The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.4). All `/api/*` routes except `/api/session` require `X-Auth-Token` or the `rethink_token` cookie. Bypass routes: `GET/POST /api/bypass`, `POST /api/bypass/probe`, `POST /api/bypass/activate`, `POST /api/bypass/disable`. Proxy rotation routes: `GET/POST /api/proxy/public-ip`, `POST /api/proxy/rotate`, `POST /api/proxy/rotation`, `POST /api/proxy/rotation/release` (release one/more cooldown entries and optionally switch now); `POST /api/proxy` also validates `exempt_cidrs`. Blocklist routes return category descriptions and preset catalog (`GET /api/blocklists`), support `POST /api/blocklists/refresh?background=1`, and WireGuard routes include `POST /api/proxy/import-wireguard` and `POST /api/proxy/wireguard/helper` (auto-install). v0.4 adds `GET /api/apps/usage`, `POST /api/firewall` (QUIC block + IP denylist), `POST/DELETE /api/dns/rewrite[/<domain>]`, `GET /api/service`, and `POST /api/service/autostart`. Static web UI assets are embedded in the daemon binary.
 
 ## Repository layout
 
 ```text
-Cargo.toml                  Rust workspace (version 0.3.2)
+Cargo.toml                  Rust workspace (version 0.4.0)
 crates/rethink-core/        library: config, activity, dns (wire/upstream/server),
                             blocklists, http_client (rustls), firewall, proxy, geo,
                             bypass, client, util

@@ -13,6 +13,7 @@ fn usage() {
          COMMANDS:\n  status                          daemon status (default)
   setup [--standard] [--dry-run]  install + enable at boot with admin prompt (falls back to limited standard mode)
   autostart on|off|status         per-user login autostart for standard mode
+  root-autostart on|off|status    root system service boot autostart (asks admin once if needed)
   on | off                        enable/disable protection\n  block <domain>                  block a domain\n  allow <domain>                  allow a domain (overrides lists)\n  unblock <domain>                remove a per-domain rule\n  app list                        list apps\n  app block|allow|reset <uid>     per-app firewall rule\n  set-policy allow|block          default app policy\n  list                            show blocklists\n  refresh                         re-download enabled lists\n  test <domain>                   check a domain against the rules\n  dns                             show DNS settings\n  upstream <type> [url]           set upstream (system|doh|dot|plain)\n  blockmode [mode]                show/set blocked reply (sinkhole|nxdomain|servfail|refused)\n  mode [both|dns|firewall]        show/set filtering modules\n  proxy                           show proxy settings + imported profiles\n  proxy-set <type> <host> <port> [user]\n  proxy-on | proxy-off\n  proxy-import <file|-> [--activate] [--replace]\n  proxy-import --url <url> [--activate] [--replace]\n  proxy-import-wg <file|-> [--name N] [--country CC] [--activate]  import a WireGuard .conf\n  proxy-use <index>               activate an imported profile\n  proxy-remove <index>            delete an imported profile\n  proxy-test [host:port] [--index N]  test CONNECT/SOCKS5 tunnel\n  proxy-ip [--direct]             show the current public IP (through the proxy unless --direct)\n  proxy-rotate                    rotate to the next saved proxy and verify its public IP\n  proxy-release <ip|profile> [--use] | --all  release a public IP/profile from cooldown (optionally switch now)\n  proxy-auto on|off|status [--every-min N | --every-sec N]  automatic public-IP rotation\n  log [-n N]                      tail the DNS query log\n  bypass                          show Fortinet bypass status\n  bypass on|off                   enable/disable bypass profile\n  bypass probe [--full] [--apply] probe DoH/DoT endpoints\n  bypass activate                 probe (if needed) and apply bypass\n  bypass set <key> <value>        update a bypass setting\n  ui [--open]                     print (and optionally open) the web UI URL\n  token [--rotate]                show or rotate the API token\n"
     );
 }
@@ -100,6 +101,18 @@ fn run(args: &[String]) -> Result<i32, String> {
                 println!("proxy      : on → {}", px["endpoint"].as_str().unwrap_or("?"));
             } else {
                 println!("proxy      : off");
+            }
+            if let Some(svc) = s.get("service") {
+                println!(
+                    "root service: installed={} boot-autostart={} active={}",
+                    svc["root"]["installed"].as_bool().unwrap_or(false),
+                    svc["root"]["enabled"].as_bool().unwrap_or(false),
+                    svc["root"]["active"].as_bool().unwrap_or(false)
+                );
+                println!(
+                    "user autostart: {}",
+                    if svc["user"]["autostart"].as_bool().unwrap_or(false) { "on" } else { "off" }
+                );
             }
             if let Some(err) = fw["error"].as_str() {
                 println!("warning    : {err}");
@@ -215,6 +228,73 @@ fn run(args: &[String]) -> Result<i32, String> {
                 other => Err(format!("unknown autostart command: {other} (use on|off|status)")),
             }
         }
+        "root-autostart" => {
+            if !cfg!(target_os = "linux") {
+                println!("root service autostart is only supported on Linux (systemd).");
+                return Ok(0);
+            }
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+            if !matches!(sub, "on" | "off" | "status") {
+                return Err(format!("unknown root-autostart command: {sub} (use on|off|status)"));
+            }
+            if sub == "status" {
+                let svc = match call("GET", "/api/service", None) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let bin = find_rethinkd().ok_or_else(|| "rethinkd binary not found".to_string())?;
+                        let out = std::process::Command::new(&bin)
+                            .args(["--service-autostart", "status"])
+                            .output()
+                            .map_err(|e| format!("run {}: {e}", bin.display()))?;
+                        serde_json::from_slice::<Value>(&out.stdout)
+                            .map_err(|e| format!("parse service status: {e}"))?
+                    }
+                };
+                println!(
+                    "root service: installed={} boot-autostart={} active={}",
+                    svc["root"]["installed"].as_bool().unwrap_or(false),
+                    svc["root"]["enabled"].as_bool().unwrap_or(false),
+                    svc["root"]["active"].as_bool().unwrap_or(false)
+                );
+                println!(
+                    "user autostart: {}",
+                    if svc["user"]["autostart"].as_bool().unwrap_or(false) { "on" } else { "off" }
+                );
+                return Ok(0);
+            }
+            let enabled = sub == "on";
+            // Prefer the already-running root daemon (no extra password prompt).
+            if let Ok(status) = call("GET", "/api/status", None) {
+                if status["privileged"].as_bool().unwrap_or(false) {
+                    let result = call(
+                        "POST",
+                        "/api/service/autostart",
+                        Some(&json!({"target": "root", "enabled": enabled})),
+                    )?;
+                    println!("{}", result["message"].as_str().unwrap_or("updated"));
+                    return Ok(0);
+                }
+            }
+            let bin = find_rethinkd().ok_or_else(|| "rethinkd binary not found".to_string())?;
+            let action = if enabled { "on" } else { "off" };
+            let status = if cfg!(unix) && rethink_core::util::euid() == 0 {
+                std::process::Command::new(&bin)
+                    .args(["--service-autostart", action])
+                    .status()
+            } else if let Some(pkexec) = which("pkexec") {
+                std::process::Command::new(pkexec)
+                    .arg(&bin)
+                    .args(["--service-autostart", action])
+                    .status()
+            } else {
+                return Err("administrator permission required (pkexec not available; run as root: rethinkd --service-autostart on|off)".into());
+            }
+            .map_err(|e| format!("run service autostart: {e}"))?;
+            if !status.success() {
+                return Err("service autostart change was not granted".into());
+            }
+            Ok(0)
+        }
         "ui" => {
             let url = ui_url();
             println!("{url}");
@@ -261,6 +341,30 @@ fn run(args: &[String]) -> Result<i32, String> {
             println!("removed rule for {domain}");
             Ok(0)
         }
+        "rewrite" => {
+            if args.get(1).map(|s| s.as_str()) == Some("list") || args.get(1).is_none() {
+                let data = call("GET", "/api/dns", None)?;
+                let map = data["rewrites"].as_object().cloned().unwrap_or_default();
+                if map.is_empty() {
+                    println!("no local DNS rewrite rules");
+                }
+                for (domain, target) in map {
+                    println!("{domain} -> {}", target.as_str().unwrap_or("?"));
+                }
+                return Ok(0);
+            }
+            let domain = get(args, 1)?;
+            let target = get(args, 2)?;
+            call("POST", "/api/dns/rewrite", Some(&json!({"domain": domain, "target": target})))?;
+            println!("rewrite {domain} -> {target}");
+            Ok(0)
+        }
+        "unrewrite" => {
+            let domain = get(args, 1)?;
+            call("DELETE", &format!("/api/dns/rewrite/{domain}"), None)?;
+            println!("removed rewrite for {domain}");
+            Ok(0)
+        }
         "app" => {
             let sub = args.get(1).map(|s| s.as_str()).unwrap_or("list");
             if sub == "list" {
@@ -283,6 +387,22 @@ fn run(args: &[String]) -> Result<i32, String> {
                 }
                 return Ok(0);
             }
+            if sub == "usage" {
+                let data = call("GET", "/api/apps/usage", None)?;
+                println!("{}", data["note"].as_str().unwrap_or(""));
+                for app in data["apps"].as_array().cloned().unwrap_or_default().iter().take(40) {
+                    println!(
+                        "  {:>6}  {:<20} conns={:<4} procs={:<3} packets={:<8} bytes={}",
+                        app["uid"].as_u64().unwrap_or(0),
+                        app["name"].as_str().unwrap_or("?"),
+                        app["conns"].as_u64().unwrap_or(0),
+                        app["processes"].as_u64().unwrap_or(0),
+                        app["packets"].as_u64().unwrap_or(0),
+                        app["bytes"].as_u64().unwrap_or(0),
+                    );
+                }
+                return Ok(0);
+            }
             let uid: u32 = get(args, 2)?.parse().map_err(|_| "uid must be a number".to_string())?;
             match sub {
                 "reset" => call("DELETE", &format!("/api/apps/{uid}"), None)?,
@@ -299,6 +419,56 @@ fn run(args: &[String]) -> Result<i32, String> {
             }
             call("POST", "/api/policy", Some(&json!({"policy": value})))?;
             println!("default policy: {value}");
+            Ok(0)
+        }
+        "quic" => {
+            let enabled = match args.get(1).map(|s| s.as_str()) {
+                Some("on") => true,
+                Some("off") => false,
+                Some("status") | None => {
+                    let data = call("GET", "/api/apps", None)?;
+                    println!(
+                        "QUIC block: {}",
+                        if data["block_quic"].as_bool().unwrap_or(false) { "on" } else { "off" }
+                    );
+                    return Ok(0);
+                }
+                Some(other) => return Err(format!("unknown quic action: {other} (use on|off|status)")),
+            };
+            call("POST", "/api/firewall", Some(&json!({"block_quic": enabled})))?;
+            println!("QUIC block: {}", if enabled { "on" } else { "off" });
+            Ok(0)
+        }
+        "ipblock" => {
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("list");
+            let data = call("GET", "/api/apps", None)?;
+            let mut list: Vec<String> = data["ip_denylist"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            match sub {
+                "list" => {
+                    if list.is_empty() {
+                        println!("IP denylist is empty");
+                    }
+                    for cidr in list {
+                        println!("{cidr}");
+                    }
+                }
+                "add" | "remove" => {
+                    let cidr = get(args, 2)?.to_string();
+                    if sub == "add" {
+                        if !list.iter().any(|c| c.eq_ignore_ascii_case(&cidr)) {
+                            list.push(cidr.clone());
+                        }
+                    } else {
+                        list.retain(|c| !c.eq_ignore_ascii_case(&cidr));
+                    }
+                    call("POST", "/api/firewall", Some(&json!({"ip_denylist": list})))?;
+                    println!("ipblock {sub} {cidr}");
+                }
+                other => return Err(format!("unknown ipblock action: {other} (use list|add|remove)")),
+            }
             Ok(0)
         }
         "list" => {

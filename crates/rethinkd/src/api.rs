@@ -341,6 +341,15 @@ fn route(
             Ok(json!({"ok": true, "protected": on}))
         }
         ("GET", ["api", "apps"]) => Ok(daemon.apps()),
+        ("GET", ["api", "apps", "usage"]) => Ok(daemon.apps_usage()),
+        ("POST", ["api", "firewall"]) => {
+            daemon.configure_firewall(payload).map_err(bad)?;
+            Ok(daemon.apps())
+        }
+        ("GET", ["api", "service"]) => Ok(daemon.service_status()),
+        ("POST", ["api", "service", "autostart"]) => {
+            daemon.configure_service_autostart(payload).map_err(bad)
+        }
         ("POST", ["api", "apps"]) => {
             let uid = payload
                 .get("uid")
@@ -423,6 +432,19 @@ fn route(
         }
         ("DELETE", ["api", "dns", "domain", domain]) => {
             daemon.remove_domain_rule(&percent_decode(domain));
+            Ok(json!({"ok": true}))
+        }
+        ("POST", ["api", "dns", "rewrite"]) => {
+            let domain = payload.get("domain").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let target = payload.get("target").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if domain.is_empty() || target.is_empty() {
+                return Err(bad("expected {domain, target}"));
+            }
+            let key = daemon.set_rewrite(domain, target).map_err(bad)?;
+            Ok(json!({"ok": true, "domain": key, "target": target}))
+        }
+        ("DELETE", ["api", "dns", "rewrite", domain]) => {
+            daemon.remove_rewrite(&percent_decode(domain)).map_err(bad)?;
             Ok(json!({"ok": true}))
         }
         ("POST", ["api", "dns", "hijack"]) => {
