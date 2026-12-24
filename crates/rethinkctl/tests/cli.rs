@@ -232,7 +232,7 @@ fn cli_commands_against_live_daemon() {
     let out = fx.ctl(&[]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("protection : ON"));
-    assert!(fx.ctl_ok(&["status"]).contains("rethinkd 0.3.0"));
+    assert!(fx.ctl_ok(&["status"]).contains("rethinkd 0.3.2"));
 
     // on/off
     assert!(fx.ctl_ok(&["off"]).contains("protection disabled"));
@@ -329,6 +329,30 @@ fn cli_commands_against_live_daemon() {
     assert!(out.contains("\"profile_count\": 1"), "{out}");
     assert!(!out.contains("secret"), "{out}");
 
+    // WireGuard .conf import (inactive; helper not needed until activation).
+    const WG_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let wg_path = fx.dir.join("ProtonVPN_NL-Amsterdam.conf");
+    std::fs::write(
+        &wg_path,
+        format!(
+            "[Interface]\nPrivateKey = {WG_KEY}\nAddress = 10.2.0.2/32\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = {WG_KEY}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = vpn.example.com:51820\n"
+        ),
+    )
+    .unwrap();
+    let out = fx.ctl_ok(&["proxy-import-wg", wg_path.to_str().unwrap()]);
+    assert!(out.contains("imported WireGuard profile"), "{out}");
+    assert!(out.contains("ProtonVPN_NL-Amsterdam"), "{out}");
+    assert!(out.contains("(NL)"), "{out}");
+    assert!(out.contains("vpn.example.com:51820"), "{out}");
+    assert!(!out.contains(WG_KEY), "{out}");
+    assert!(!out.contains("PrivateKey"), "{out}");
+    let (_, px) = fx.api("GET", "/api/proxy", None);
+    assert_eq!(px["profile_count"], 2);
+    assert_eq!(px["profiles"][1]["wireguard"], true);
+    assert_eq!(px["profiles"][1]["country"], "NL");
+    let (_, cfg_json) = fx.api("GET", "/api/config", None);
+    assert!(!cfg_json.to_string().contains(WG_KEY));
+
     // log
     assert!(fx.ctl(&["log", "-n", "5"]).status.success());
 
@@ -408,6 +432,8 @@ fn cli_setup_and_autostart_help_do_not_run_commands() {
     assert!(help_text.contains("proxy-ip"), "{help_text}");
     assert!(help_text.contains("proxy-rotate"), "{help_text}");
     assert!(help_text.contains("proxy-auto"), "{help_text}");
+    assert!(help_text.contains("proxy-release"), "{help_text}");
+    assert!(help_text.contains("proxy-import-wg"), "{help_text}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -443,7 +469,7 @@ fn cli_proxy_ip_rotate_and_auto_commands() {
     // proxy-auto status shows the default schedule.
     let out = fx.ctl_ok(&["proxy-auto", "status"]);
     assert!(out.contains("auto-rotation : OFF"), "{out}");
-    assert!(out.contains("interval      : 5 min"), "{out}");
+    assert!(out.contains("interval      : 30 min"), "{out}");
     assert!(out.contains("profiles      : 2"), "{out}");
 
     // Numbers and subcommands are validated before any API call.
@@ -490,6 +516,30 @@ fn cli_proxy_ip_rotate_and_auto_commands() {
     assert_eq!(px["rotation"]["last_ip"], "5.6.7.8");
     assert_eq!(px["rotation"]["last_profile"], "Beta");
 
+    // Release the Alpha IP that is in cooldown and switch to it immediately.
+    let (_, px) = fx.api("GET", "/api/proxy", None);
+    let history = px["rotation"]["history"].as_array().cloned().unwrap_or_default();
+    let alpha = history
+        .iter()
+        .find(|h| h["ip"] == "1.2.3.4")
+        .expect("Alpha in rotation history");
+    let alpha_profile = alpha["profile"].as_str().unwrap_or("Alpha").to_string();
+    let out = fx.ctl_ok(&["proxy-release", "1.2.3.4", "--use"]);
+    assert!(out.contains("Released cooldown"), "{out}");
+    assert!(out.contains("switched to Alpha"), "{out}");
+    assert!(out.contains("1.2.3.4"), "{out}");
+    let (_, px) = fx.api("GET", "/api/proxy", None);
+    assert_eq!(px["profiles"][0]["active"], true);
+    assert_eq!(px["rotation"]["last_ip"], "5.6.7.8");
+    // Release by profile name without switching, then clear all cooldowns.
+    let out = fx.ctl_ok(&["proxy-release", &alpha_profile]);
+    assert!(out.contains("Released") || out.contains("No matching"), "{out}");
+    let out = fx.ctl_ok(&["proxy-release", "--all"]);
+    assert!(out.contains("Cleared all"), "{out}");
+    let (_, px) = fx.api("GET", "/api/proxy", None);
+    assert!(px["rotation"]["history"].as_array().unwrap().is_empty());
+    let missing = fx.ctl(&["proxy-release"]);
+    assert!(!missing.status.success());
     // Disable auto-rotation.
     let out = fx.ctl_ok(&["proxy-auto", "off"]);
     assert!(out.contains("Auto-rotation disabled"), "{out}");

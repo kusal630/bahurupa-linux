@@ -214,6 +214,53 @@ impl Write for TlsStream {
     }
 }
 
+fn handshake_io_error(what: &str, err: &std::io::Error) -> String {
+    if is_timeout_err(err) {
+        format!("{what}: timed out (proxy or exit unreachable/blocked)")
+    } else {
+        format!("{what}: {err}")
+    }
+}
+
+/// True when a proxy/dial error means the proxy or its upstream tunnel could
+/// not be reached or did not complete the handshake, as opposed to an HTTP
+/// response from an IP-echo service or a rejected proxy login. Rotation uses
+/// this to stop retrying more profiles that share the same dead endpoint.
+pub fn is_transport_proxy_error(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    if e.contains("socks5 auth failed")
+        || e.contains("socks5 method rejected")
+        || e.contains("proxy refused connect (407)")
+    {
+        return false;
+    }
+    [
+        "connect ",
+        "connection refused",
+        "connection reset",
+        "connection timed out",
+        "timed out",
+        "timeout",
+        "proxy write",
+        "proxy read",
+        "proxy closed",
+        "through proxy",
+        "socks5 greeting",
+        "socks5 auth write",
+        "socks5 auth reply",
+        "socks5 connect write",
+        "socks5 connect reply",
+        "socks5 connect failed",
+        "tls handshake",
+        "tls connect",
+        "unexpected eof",
+        "broken pipe",
+    ]
+    .iter()
+    .any(|p| e.contains(p))
+        || e.starts_with("proxy ")
+}
+
 pub fn http_handshake(stream: &mut dyn ReadWrite, ip: &str, port: u16, username: &str, password: &str) -> Result<(), String> {
     let mut lines = vec![format!("CONNECT {ip}:{port} HTTP/1.1"), format!("Host: {ip}:{port}")];
     if !username.is_empty() {
@@ -225,7 +272,9 @@ pub fn http_handshake(stream: &mut dyn ReadWrite, ip: &str, port: u16, username:
     let mut response = Vec::new();
     let mut buf = [0u8; 1024];
     while !response.windows(4).any(|w| w == b"\r\n\r\n") && response.len() < 16384 {
-        let n = stream.read(&mut buf).map_err(|e| format!("proxy read: {e}"))?;
+        let n = stream
+            .read(&mut buf)
+            .map_err(|e| handshake_io_error("proxy read", &e))?;
         if n == 0 {
             return Err("proxy closed during CONNECT".into());
         }
@@ -247,7 +296,9 @@ pub fn socks5_handshake(stream: &mut dyn ReadWrite, ip: &str, port: u16, usernam
     };
     stream.write_all(&methods).map_err(|e| format!("socks5 write: {e}"))?;
     let mut choice = [0u8; 2];
-    stream.read_exact(&mut choice).map_err(|e| format!("socks5 greeting: {e}"))?;
+    stream
+        .read_exact(&mut choice)
+        .map_err(|e| handshake_io_error("socks5 greeting", &e))?;
     if choice[0] != 5 {
         return Err("bad SOCKS5 greeting".into());
     }
@@ -259,7 +310,9 @@ pub fn socks5_handshake(stream: &mut dyn ReadWrite, ip: &str, port: u16, usernam
         auth.extend_from_slice(password.as_bytes());
         stream.write_all(&auth).map_err(|e| format!("socks5 auth write: {e}"))?;
         let mut reply = [0u8; 2];
-        stream.read_exact(&mut reply).map_err(|e| format!("socks5 auth reply: {e}"))?;
+        stream
+            .read_exact(&mut reply)
+            .map_err(|e| handshake_io_error("socks5 auth reply", &e))?;
         if reply[1] != 0 {
             return Err("SOCKS5 auth failed".into());
         }
@@ -281,7 +334,9 @@ pub fn socks5_handshake(stream: &mut dyn ReadWrite, ip: &str, port: u16, usernam
     req.extend_from_slice(&port.to_be_bytes());
     stream.write_all(&req).map_err(|e| format!("socks5 connect write: {e}"))?;
     let mut head = [0u8; 4];
-    stream.read_exact(&mut head).map_err(|e| format!("socks5 connect reply: {e}"))?;
+    stream
+        .read_exact(&mut head)
+        .map_err(|e| handshake_io_error("socks5 connect reply", &e))?;
     if head[0] != 5 || head[1] != 0 {
         return Err(format!("SOCKS5 connect failed (code {})", head[1]));
     }
@@ -290,14 +345,18 @@ pub fn socks5_handshake(stream: &mut dyn ReadWrite, ip: &str, port: u16, usernam
         4 => 16 + 2,
         3 => {
             let mut len = [0u8; 1];
-            stream.read_exact(&mut len).map_err(|e| e.to_string())?;
+            stream
+                .read_exact(&mut len)
+                .map_err(|e| handshake_io_error("socks5 connect reply", &e))?;
             len[0] as usize + 2
         }
         _ => 0,
     };
     if skip > 0 {
         let mut rest = vec![0u8; skip];
-        stream.read_exact(&mut rest).map_err(|e| e.to_string())?;
+        stream
+            .read_exact(&mut rest)
+            .map_err(|e| handshake_io_error("socks5 connect reply", &e))?;
     }
     Ok(())
 }
@@ -607,11 +666,7 @@ pub fn fetch_public_ip_via_proxy(
                 errors.push(format!("{target}: no IP in response"));
             }
             Err(err) => {
-                let proxy_unreachable = err.contains("connect ")
-                    || err.contains("proxy ")
-                    || err.contains("SOCKS5")
-                    || err.contains("TLS handshake")
-                    || err.starts_with("proxy");
+                let proxy_unreachable = is_transport_proxy_error(&err);
                 errors.push(format!("{target}: {err}"));
                 if proxy_unreachable {
                     break;
@@ -810,6 +865,9 @@ fn make_profile(
         password,
         bypass_lan: true,
         bypass_domains: Vec::new(),
+        wireguard: false,
+        wg_id: String::new(),
+        country: String::new(),
     })
 }
 
@@ -1037,6 +1095,9 @@ struct Shared {
     active: AtomicU64,
     relayed: AtomicU64,
     bypassed: AtomicU64,
+    /// Bumped when the upstream exit changes; active relay pumps compare it
+    /// and close so applications reconnect through the new public IP.
+    generation: AtomicU64,
     last_error: Mutex<Option<String>>,
     port: Mutex<u16>,
 }
@@ -1058,6 +1119,7 @@ impl TransparentProxy {
                 active: AtomicU64::new(0),
                 relayed: AtomicU64::new(0),
                 bypassed: AtomicU64::new(0),
+                generation: AtomicU64::new(0),
                 last_error: Mutex::new(None),
                 port: Mutex::new(0),
             }),
@@ -1114,6 +1176,12 @@ impl TransparentProxy {
         *self.shared.port.lock().unwrap() = 0;
     }
 
+    /// Close active proxied connections so applications re-establish them
+    /// through the newly selected exit instead of keeping the old public IP.
+    pub fn cut_active_connections(&self) {
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
     pub fn status(&self) -> Value {
         json!({
             "active": self.shared.active.load(Ordering::SeqCst),
@@ -1162,6 +1230,7 @@ fn peek_head(stream: &TcpStream) -> Vec<u8> {
 }
 
 fn serve(client: TcpStream, cfg: Arc<ConfigStore>, activity: Arc<Activity>, shared: Arc<Shared>) {
+    let generation = shared.generation.load(Ordering::SeqCst);
     let _ = client.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(20)));
     let result = (|| -> Result<(), String> {
@@ -1196,7 +1265,7 @@ fn serve(client: TcpStream, cfg: Arc<ConfigStore>, activity: Arc<Activity>, shar
         shared.active.fetch_add(1, Ordering::SeqCst);
         let split = upstream.into_split();
         match split {
-            Ok((up_read, up_write)) => relay(client, up_read, up_write),
+            Ok((up_read, up_write)) => relay(client, up_read, up_write, &shared, generation),
             Err(err) => *shared.last_error.lock().unwrap() = Some(err),
         }
         shared.active.fetch_sub(1, Ordering::SeqCst);
@@ -1211,6 +1280,8 @@ fn relay(
     client: TcpStream,
     mut up_read: Box<dyn ReadWrite>,
     mut up_write: Box<dyn ReadWrite>,
+    shared: &Arc<Shared>,
+    generation: u64,
 ) {
     let Ok(mut client_read) = client.try_clone() else { return };
     let Ok(mut client_write) = client.try_clone() else { return };
@@ -1218,18 +1289,25 @@ fn relay(
     let _ = client_write.set_write_timeout(Some(Duration::from_secs(20)));
     let done = Arc::new(AtomicBool::new(false));
     let done_reader = done.clone();
+    let shared_reader = shared.clone();
     let reader = thread::spawn(move || {
-        pump(&mut client_read, &mut *up_write, &done_reader);
+        pump(&mut client_read, &mut *up_write, &done_reader, &shared_reader, generation);
     });
-    pump(&mut *up_read, &mut client_write, &done);
+    pump(&mut *up_read, &mut client_write, &done, shared, generation);
     let _ = reader.join();
 }
 
-fn pump(src: &mut dyn Read, dst: &mut dyn Write, done: &AtomicBool) {
+fn pump(
+    src: &mut dyn Read,
+    dst: &mut dyn Write,
+    done: &AtomicBool,
+    shared: &Shared,
+    generation: u64,
+) {
     let mut buf = [0u8; 64 * 1024];
     let mut last_active = Instant::now();
     loop {
-        if done.load(Ordering::SeqCst) {
+        if done.load(Ordering::SeqCst) || shared.generation.load(Ordering::SeqCst) != generation {
             break;
         }
         match src.read(&mut buf) {

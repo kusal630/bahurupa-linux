@@ -8,7 +8,7 @@ Rethink Root runs one small daemon that can own DNS for the whole system, instal
 * **Desktop app**: `rethink-app` — native `eframe`/`egui` window (no browser, no Python/GTK bindings needed): Home, Firewall, DNS & Blocklists, Fortinet Bypass, Proxy, Logs & Activity, Statistics, Configure, About. Layouts adapt from a 360×320 tile through half/quarter/stacked COSMIC/Pop!_OS tilings to full screen.
 * **Web UI**: embedded vanilla HTML/CSS/JS served by the daemon itself — no CDN, no build step, works offline.
 * **CLI**: `rethinkctl` — terminal parity for every feature including `bypass`.
-* **Packaging**: `.deb` + systemd unit running with only `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, AppStream metainfo, desktop/icon assets, an optional `rethink-warp-helper` installer for the verified WARP HTTP/2 bypass, and a Flatpak standard-mode manifest for COSMIC Store/Flathub metadata review.
+* **Packaging**: `.deb` + systemd unit running with only `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, AppStream metainfo, desktop/icon assets, `rethink-warp-helper` for the verified WARP HTTP/2 exit pool, `rethink-wg-helper` auto-install for WireGuard `.conf` imports, and a Flatpak standard-mode manifest for COSMIC Store/Flathub metadata review.
 * Apache-2.0 licensed. No Python runtime is required by the Rust binaries.
 
 > The earlier Python implementation under `src/` and `bin/` is kept untouched as a reference; the Rust workspace in `crates/` is the shipping implementation.
@@ -19,12 +19,12 @@ Rethink Root runs one small daemon that can own DNS for the whole system, instal
 
 | Layer | How | What you get |
 | --- | --- | --- |
-| **DNS filtering** | UDP+TCP server on `127.0.0.1:5300` (+ `127.0.0.42:53` when privileged), all port-53 traffic nat-redirected into it | ad / tracker / malware / social / gambling / adult / crypto lists, per-domain block & allow, sinkhole / NXDOMAIN / SERVFAIL / REFUSED replies, live query log |
+| **DNS filtering** | UDP+TCP server on `127.0.0.1:5300` (+ `127.0.0.42:53` when privileged), all port-53 traffic nat-redirected into it | ad / tracker / malware / social / gambling / adult / crypto lists with descriptions, auto-fetch when enabled or missing at startup, one-click preset lists (HaGeZi, OISD, Phishing Army, StevenBlack), custom URL lists with format auto-detection, per-domain block & allow, sinkhole / NXDOMAIN / SERVFAIL / REFUSED replies, live query log |
 | **Encrypted DNS** | DoH (RFC 8484) + DoT (RFC 7858) over rustls with bootstrap IPs for well-known resolvers | system / plain / DoH / DoT upstreams; custom resolvers |
 | **Fortinet bypass** | Probes DoH/DoT/plain candidates, auto-selects the first working resolver, enables encrypted DNS + port-53 hijack; optional WARP/MASQUE HTTP/2 helper (`rethink-warp-helper`) supplies verified exits over TCP/443 when SNI/category filtering blocks sites | `rethinkctl bypass probe\|activate`, API and UI page; helper setup for filtered Wi-Fi; honest limitations listed in the app |
 | **Per-app firewall** | `RETHINK_APPS` chain jumped from `OUTPUT`, matched on `owner --uid-owner` | allow-list or block-list policy, per-app counters, app discovery from `/proc` |
 | **Transparent proxy** | `RETHINK_PROXY` chain REDIRECTs outbound TCP to a local listener which dials via your proxy | HTTP CONNECT, SOCKS5, and TLS-wrapped `https` / `socks5s` on TCP/443; LAN/domain bypass rules; configurable redirect-exempt CIDRs (defaults cover WARP endpoints so local tunnel helpers never loop) |
-| **Public-IP rotation** | Cycles round-robin through saved proxy profiles and verifies the exit public IP through each tunnel | Manual “Rotate public IP” action + timed automatic rotation (1 s–30 days); skips failed/same-IP candidates and keeps the previous proxy if all fail; shows the real observed IP (needs ≥2 working exit proxies; verified live with distinct WARP exits) |
+| **Public-IP rotation** | Cycles round-robin through saved proxy profiles and verifies the exit public IP through each tunnel | Manual “Rotate public IP” action + timed automatic rotation (1 s–30 days); prefers a fresh exit, probes profiles even while in cooldown so changed WARP IPs are noticed, never selects the current/same IP, and falls back to the least-recently-used distinct reachable IP when every exit is in cooldown; skips dead endpoints/siblings; keeps the previous proxy if no distinct IP is reachable; shows the real observed IP and an explicit reused-exit indicator; per-exit **Use again / Clear cooldown / Clear all cooldowns** controls (API `POST /api/proxy/rotation/release`, CLI `proxy-release`) let you take a public IP out of cooldown and optionally switch to it immediately |
 | **Activity & stats** | in-memory rolling hour + 24h | queries/min series, top blocked domains, DNS/firewall/proxy event feed, GeoIP country/ASN stats |
 
 Everything is undoable: `rethinkctl off` or the UI switch removes our chains/jumps and leaves the rest of your firewall untouched, because rules only live in our own chains.
@@ -57,7 +57,7 @@ RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --ui          # p
 
 ```bash
 make deb
-sudo dpkg -i dist/rethinkd_0.3.0_amd64.deb
+sudo dpkg -i dist/rethinkd_0.3.2_amd64.deb
 sudo apt-get install -f        # pulls in iptables / xdg-utils if needed
 ```
 
@@ -128,6 +128,34 @@ The daemon uses blocking sockets with wake-on-shutdown (no idle polling), and th
 GeoIP database is loaded only for the Statistics page, so leaving the app on Home
 does not pull the 44 MB IP-to-ASN dump into RAM.
 
+## DNS blocklists and presets
+
+Open **DNS & Blocklists** in the native app (or `GET /api/blocklists`) to see each
+category with its description and domain count. Built-in categories are refreshed in the
+background at daemon start when missing, and enabling an empty category fetches it
+automatically, so counts populate without a manual refresh. The app also lists selectable
+preset lists (HaGeZi PRO mini, HaGeZi Threat Intelligence mini, Phishing Army, HaGeZi
+NSFW/Social/Gambling mini, OISD Big, StevenBlack Fake News) with **Add / enable / remove**
+controls, mirrors of RethinkDNS's preset list picker. Custom URL lists accept hosts,
+plain-domain, dnsmasq, wildcard (`*.domain`) and Adblock-style (`||domain^`) formats via
+automatic detection; adding a URL that is already present reuses the existing entry.
+Use **Test a domain** or `rethinkctl test <domain>` to check `domain:block`, `domain:allow`,
+built-in, category and custom-list matches.
+
+## WireGuard / Proton VPN `.conf` import
+
+Open **Proxy → Import WireGuard .conf** in the app (or `POST /api/proxy/import-wireguard`
+with `{text, filename, name?, country?, activate?}`). Proton VPN and other plain WireGuard
+client configs (`[Interface]` + `[Peer]`) are parsed and validated, then stored as a
+sanitized `0600` config under the daemon's private `wireguard/` directory — private keys
+never appear in JSON config, API status, exports or CLI output. Tunnels run as loopback
+SOCKS5 via the pinned MIT `wireproxy` helper. If the helper is not installed yet, importing
+or activating automatically runs the packaged `rethink-wg-helper install` through the
+root daemon (or use the **Install helper now** button / `POST /api/proxy/wireguard/helper`);
+no terminal command is needed from the user once the `.deb` is installed. Activation is
+verified end-to-end through the tunnel; if the local firewall blocks WireGuard UDP (for
+example on FortiGate Wi-Fi), the profile is saved inactive and the working exit is kept.
+
 ## rethinkctl
 
 ```text
@@ -153,6 +181,7 @@ rethinkctl proxy-set http|socks5|https|socks5s <host> <port> [user]
 rethinkctl proxy-on | proxy-off
 rethinkctl proxy-ip [--direct]          # show observed public IP (direct or via proxy)
 rethinkctl proxy-rotate                 # rotate to next verified proxy exit
+rethinkctl proxy-release <ip|profile> [--use] | --all  # release a cooldown entry (optionally switch now)
 rethinkctl proxy-auto on|off|status [--every-min N | --every-sec N]
 rethinkctl log [-n N]                   # tail the DNS query log
 rethinkctl bypass status                # Fortinet bypass status + probe results
@@ -179,34 +208,50 @@ worked through the transparent proxy: with two local exits, plain unmodified `cu
 reached every tested site and timed rotation genuinely changed the public IP.
 
 ```bash
-# 1. Optional unprivileged helper (Linux x86_64): pinned usque 5.0.0 + two --user services
-rethink-warp-helper install --accept-tos    # download + verify, enroll if needed, start services
-rethink-warp-helper status                  # service state, ports 18081/18082, exit IPs
+# 1. Unprivileged helper (Linux x86_64): pinned usque 5.0.0 + per-user services.
+#    --warp-count 19 registers 19 WARP slots on ports 18081..18099 (or --backend both
+#    adds 20 Tor slots too; --warp-count accepts up to 64). The default is a small pool.
+rethink-warp-helper install --accept-tos --warp-count 19
+rethink-warp-helper status                  # service state, WARP ports 18081..18099, exit IPs
 
-# 2. Register both exits as proxy profiles and enable protection + rotation
-rethinkctl proxy-import --replace - <<'EOF'
-socks5://127.0.0.1:18081#WARP-A
-socks5://127.0.0.1:18082#WARP-B
-EOF
+# 2. Import the generated exit pool and enable protection + rotation
+rethinkctl proxy-import --replace - < ~/.local/share/rethink-warp/proxies.txt
+rethinkctl proxy-exempt-uids 124            # Tor UID if present (WARP needs no exempt UID)
 rethinkctl proxy-on
 rethinkctl on
 rethinkctl proxy-auto on --every-min 5
-rethinkctl proxy-rotate                    # or POST /api/proxy/rotate — verifies new IP first
+rethinkctl proxy-rotate                     # or POST /api/proxy/rotate — verifies new IP first
 ```
 
 `rethink-warp-helper` is provided by the `.deb` (it is not required for normal
 filtering/DNS/proxy use) and can be removed with `rethink-warp-helper uninstall`. It
-accepts Cloudflare's WARP terms on your behalf only with `--accept-tos`, enrolls two free
-WARP devices, pins the download by SHA-256, and stores credentials in
-`~/.local/share/rethink-warp` (0600). Enable `sudo loginctl enable-linger "$USER"` if you
-want the helpers to start at boot before login.
+accepts Cloudflare's WARP terms on your behalf only with `--accept-tos`, pins the `usque`
+download by SHA-256, stores credentials in `~/.local/share/rethink-warp` (0600), and
+installs a 5-second network/user-service watchdog that restarts stale slots after a
+Wi-Fi/route change and restarts stalled slots. Enable `sudo loginctl enable-linger
+"$USER"` if you want the helpers to start at boot before login.
+
+**Duplicate IPs are honest reality:** Cloudflare may give several WARP devices the same
+public IP (observed on SNUC: 19 WARP slots collapsed to 4 distinct exit IPs
+`104.28.225.171/.172` and `104.28.193.171/.172`; some slots also intermittently timed
+out). The helper reports the distinct count, does not claim unique IPs per slot, and
+`rethinkd` rotation never treats duplicate-IP slots as separate exits: it always skips the
+current IP, prefers an unused IP, and once every reachable distinct IP is in the pool
+cooldown it reuses the least-recently-used distinct IP (with `reused: true`) rather than
+failing with “no fresh exit”. If only one distinct IP is reachable, rotation still refuses
+with a same-public-IP error. Reconnecting a slot can change its exit IP over time; more
+devices increase the chance of more distinct IPs, but no client can force Cloudflare to
+assign a unique IP per connection.
 
 Why it works and what it does **not** do:
 
 - WARP MASQUE rides inside normal TLS/HTTP/2 to TCP/443, so it survives SNI/category
-  blocking as long as Cloudflare's WARP endpoints are reachable. Two endpoints
-  (`162.159.198.2`, `162.159.199.2`) yielded distinct exits (`104.28.225.172` and
-  `104.28.225.171`) for real timed rotation.
+  blocking as long as Cloudflare's WARP endpoints are reachable. Multiple WARP
+  endpoints yielded distinct exits for real timed rotation; on SNUC 19 WARP slots
+  produced 4 distinct public IPs. When every reachable distinct IP is in cooldown,
+  `reused: true` reports reuse of the least-recently-used distinct exit, and any
+  cooldown entry can be released manually from the Proxy page or with
+  `rethinkctl proxy-release`.
 - The local helper dials public WARP endpoints. `proxy.exempt_cidrs` defaults to
   `162.159.192.0/20`, `188.114.96.0/22`, `2606:4700:103::/48`; their traffic RETURNs before
   the iptables REDIRECT, preventing an infinite loop into our own proxy. Any other local
@@ -225,12 +270,12 @@ Why it works and what it does **not** do:
 
 ## API & web UI
 
-The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.3). All `/api/*` routes except `/api/session` require `X-Auth-Token` or the `rethink_token` cookie. Bypass routes: `GET/POST /api/bypass`, `POST /api/bypass/probe`, `POST /api/bypass/activate`, `POST /api/bypass/disable`. Proxy rotation routes: `GET/POST /api/proxy/public-ip`, `POST /api/proxy/rotate`, `POST /api/proxy/rotation`; `POST /api/proxy` also validates `exempt_cidrs`. Static web UI assets are embedded in the daemon binary.
+The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.3). All `/api/*` routes except `/api/session` require `X-Auth-Token` or the `rethink_token` cookie. Bypass routes: `GET/POST /api/bypass`, `POST /api/bypass/probe`, `POST /api/bypass/activate`, `POST /api/bypass/disable`. Proxy rotation routes: `GET/POST /api/proxy/public-ip`, `POST /api/proxy/rotate`, `POST /api/proxy/rotation`, `POST /api/proxy/rotation/release` (release one/more cooldown entries and optionally switch now); `POST /api/proxy` also validates `exempt_cidrs`. Blocklist routes return category descriptions and preset catalog (`GET /api/blocklists`), support `POST /api/blocklists/refresh?background=1`, and WireGuard routes include `POST /api/proxy/import-wireguard` and `POST /api/proxy/wireguard/helper` (auto-install). Static web UI assets are embedded in the daemon binary.
 
 ## Repository layout
 
 ```text
-Cargo.toml                  Rust workspace (version 0.3.0)
+Cargo.toml                  Rust workspace (version 0.3.2)
 crates/rethink-core/        library: config, activity, dns (wire/upstream/server),
                             blocklists, http_client (rustls), firewall, proxy, geo,
                             bypass, client, util
@@ -242,7 +287,7 @@ docs/api.md                 HTTP API contract
 docs/research-fortinet-bypass.md  research, sources, limitations
 docs/fortinet-bypass-v2.md  deeper Fortinet/FortiOS bypass research + tunnel roadmap
 docs/android-parity.md      RethinkDNS Android parity matrix and gap list
-packaging/, systemd/        packager, smoke test, desktop entries, unit file, rethink-warp-helper
+packaging/, systemd/        packager, smoke test, desktop entries, unit file, rethink-warp-helper, rethink-wg-helper
 src/, bin/, tests/          legacy Python implementation retained for reference
 AGENTS.md                   project context for coding agents
 PROJECT_STATUS.md           living status tracker: done / in-progress / bugs / backlog

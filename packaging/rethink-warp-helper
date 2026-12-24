@@ -1,12 +1,27 @@
 #!/usr/bin/env bash
-# rethink-warp-helper — optional local Cloudflare WARP (MASQUE over HTTP/2)
-# helper for Rethink Root's transparent proxy on filtered Wi-Fi networks.
+# rethink-warp-helper — local exit-pool helper for Rethink Root's timed
+# public-IP rotation.
 #
-# It downloads the pinned MIT-licensed `usque` release, enrolls two free WARP
-# devices pointing at different endpoints (distinct exit IPs for rotation),
-# and installs/enables two per-user systemd services listening on loopback
-# SOCKS5 ports 18081/18082. Rethink Root's default redirect-exempt CIDRs
-# cover the WARP endpoint ranges, so the helpers never loop through our proxy.
+# Backends:
+#   tor  — uses the system Tor SOCKS port (127.0.0.1:9050) with one distinct
+#          SOCKS credential per pool slot (IsolateSOCKSAuth).
+#   warp — downloads the pinned MIT `usque` release, enrolls Cloudflare WARP
+#          (MASQUE over HTTP/2) devices and runs them as --user systemd
+#          services on loopback ports 18081..18100.
+#   both — provisions WARP exits and writes a combined WARP + Tor profile
+#          list. rethinkd rotation skips an endpoint that fails at the
+#          transport level, so on Fortinet/filtered Wi-Fi it moves past the
+#          blocked Tor listener to working WARP exits, while Tor exits remain
+#          available on networks where Tor works.
+#
+# `--backend auto` (the default) probes Tor through its SOCKS listener. With
+# `--accept-tos` it preserves both working Tor exits and WARP exits so a later
+# move to a Fortinet/filtered network cannot strand the pool on blocked Tor;
+# otherwise it selects tor when a real Tor exit works and warp when it does not.
+# A user timer watches the active network and restarts WARP tunnels after a
+# Wi-Fi/route change so they reconnect instead of staying on a stale socket.
+# The helper only writes proxy profiles; it does not modify root firewall/DNS
+# settings by itself.
 set -euo pipefail
 
 VERSION="5.0.0"
@@ -15,64 +30,117 @@ URL="https://github.com/Diniboy1123/usque/releases/download/v${VERSION}/usque_${
 ZIP_SHA256="5a59df1db181e4bb3b8f362534c033d5a547477656c231b6bea906b01ce7be72"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/rethink-warp"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-PORT_A=18081
-PORT_B=18082
+COUNT=""
+TOR_COUNT="${RETHINK_TOR_COUNT:-}"
+WARP_COUNT="${RETHINK_WARP_COUNT:-}"
+BASE_PORT=18081
+BACKEND="auto"
 ACCEPT_TOS=0
+TOR_HOST="127.0.0.1"
+TOR_PORT=9050
+ENDPOINTS=("162.159.198.2" "162.159.199.2")
 
 usage() {
-  cat <<'EOF'
+  cat <<'USAGE'
 USAGE:
-  rethink-warp-helper install [--accept-tos] [--port-a N] [--port-b N]
+  rethink-warp-helper install [--accept-tos] [--backend auto|tor|warp|both]
+                             [--count N] [--tor-count N] [--warp-count N]
+                             [--base-port P]
   rethink-warp-helper status
   rethink-warp-helper uninstall
   rethink-warp-helper --help
 
-The helper is only needed on networks that filter/block sites by SNI or
-category (Fortinet/FortiGate-style Wi-Fi). It runs as your user, exposes two
-loopback SOCKS5 endpoints with different WARP exits, and does not modify root
-firewall or DNS settings by itself.
+The helper provisions local SOCKS5 exits for Rethink Root's public-IP
+rotation (default 20 exits, one 30-minute rotation slot each = 10-hour cycle).
 
-install    Download/verify usque, enroll two WARP devices if needed, and
-           install + start two --user systemd services. Requires network and
-           explicit acceptance of Cloudflare's WARP terms (--accept-tos).
-status     Show service state, local ports and each exit's public IP.
-uninstall  Stop/disable the services and remove the helper data directory.
-EOF
+Backends:
+  tor    Use the local Tor SOCKS listener with unique per-slot credentials
+         (distinct Tor exit IPs; requires the tor service on 127.0.0.1:9050).
+         No per-exit daemon or TOS acceptance is needed. Remember to exempt
+         the system Tor UID from the transparent redirect (`rethinkctl
+         proxy-exempt-uids <tor-uid>`); otherwise Tor's own relay connections
+         can loop through the transparent proxy.
+  warp   Download/verify pinned MIT usque, enroll WARP devices as needed, and
+         install + start --user systemd services. Requires accepting
+         Cloudflare's WARP terms (--accept-tos).
+  both   Provision WARP and Tor and write one combined profile list. On
+         networks that block Tor, rotation skips the dead Tor endpoint and
+         switches to WARP; on open networks either kind of exit can be used.
+  auto   Probe a real Tor exit. With --accept-tos, keep both Tor and WARP
+         when Tor works (so moving to Fortinet/filtered Wi-Fi still has WARP);
+         otherwise use tor when it works and warp when it does not.
+
+Options:
+  --count N        Number of slots (sets both --tor-count/--warp-count)
+  --tor-count N    Tor slots for tor/both (default 20)
+  --warp-count N   WARP slots for warp/both (default: N from --count, else 20;
+                   for `both` without --count, defaults to 2 to avoid
+                   enrolling many WARP devices unexpectedly)
+  --base-port P    First WARP loopback port (default 18081; fewer than 18080)
+
+After install, import the generated list:
+  rethinkctl proxy-import --replace - < ~/.local/share/rethink-warp/proxies.txt
+  rethinkctl proxy-auto on --every-min 30
+  rethinkctl proxy-on
+
+Commands:
+  install    Provision the exit pool and write proxies.txt.
+  status     Show backend, exit IPs and distinct IP count.
+  uninstall  Stop/remove WARP user services and the helper data directory.
+USAGE
 }
 
 die() { echo "rethink-warp-helper: $*" >&2; exit 1; }
-
 need_cmd() { command -v "$1" >/dev/null 2>&1 || die "$1 is required"; }
 
+unit_name() { printf 'rethink-warp-%s.service' "$1"; }
+config_name() { printf 'config-%s.json' "$1"; }
+profile_name() { printf 'WARP-%s' "$1"; }
+tor_profile_name() { printf 'TOR-%s' "$1"; }
+tor_user() { printf 'rethink-%s' "$1"; }
+tor_pass() { printf 'rk-%s' "$1"; }
+key_for() { printf '%02d' "$1"; }
+port_for() { echo $((BASE_PORT + $1 - 1)); }
+
+tor_reachable() {
+  timeout 2 bash -c "exec 3<>/dev/tcp/${TOR_HOST}/${TOR_PORT}" >/dev/null 2>&1
+}
+
+endpoint() {
+  # String-indexed array from ENDPOINTS via arithmetic index.
+  local idx="$1"
+  echo "${ENDPOINTS[$((idx % ${#ENDPOINTS[@]}))]}"
+}
+
 set_endpoint() {
-  local file="$1" endpoint="$2"
+  local file="$1" ep="$2"
   sed -i \
-    -e "s|\"endpoint_v4\": *\"[^\"]*\"|\"endpoint_v4\": \"${endpoint}\"|" \
-    -e "s|\"endpoint_h2_v4\": *\"[^\"]*\"|\"endpoint_h2_v4\": \"${endpoint}\"|" \
+    -e "s|\"endpoint_v4\": *\"[^\"]*\"|\"endpoint_v4\": \"${ep}\"|" \
+    -e "s|\"endpoint_h2_v4\": *\"[^\"]*\"|\"endpoint_h2_v4\": \"${ep}\"|" \
     "$file"
 }
 
 write_unit() {
   local key="$1" label="$2" port="$3"
-  cat > "$UNIT_DIR/rethink-warp-${key}.service" <<EOF
+  cat > "$UNIT_DIR/$(unit_name "$key")" <<UNIT
 [Unit]
-Description=Rethink Root WARP helper ${label} (MASQUE HTTP/2)
+Description=Rethink Root WARP exit ${label} (MASQUE HTTP/2)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=${DATA_DIR}/usque socks --http2 --always-reconnect -c ${DATA_DIR}/config-${key}.json -p ${port} -b 127.0.0.1
+ExecStart=${DATA_DIR}/usque socks --http2 --always-reconnect -c ${DATA_DIR}/$(config_name "$key") -p ${port} -b 127.0.0.1
 Restart=always
 RestartSec=2
 
 [Install]
 WantedBy=default.target
-EOF
+UNIT
 }
 
 wait_port() {
   local port="$1"
-  for _ in $(seq 1 40); do
+  for _ in $(seq 1 80); do
     if ss -ltnH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}$"; then
       return 0
     fi
@@ -81,37 +149,165 @@ wait_port() {
   return 1
 }
 
-exit_ip() {
-  local port="$1" out=""
-  for _ in 1 2 3; do
-    out="$(timeout 9 curl -sS --max-time 8 --socks5-hostname "127.0.0.1:${port}" \
-      https://api.ipify.org 2>/dev/null | head -c 64 || true)"
-    if [ -n "$out" ]; then
-      printf '%s' "$out"
-      return 0
-    fi
-    sleep 1
-  done
+curl_ip() {
+  local proxy_args=("$@")
+  local out=""
+  out="$(timeout 12 curl -sS --max-time 10 "${proxy_args[@]}" \
+    http://api.ipify.org 2>/dev/null | head -c 64 || true)"
+  if [[ "$out" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    printf '%s' "$out"
+    return 0
+  fi
   return 1
 }
 
-cmd_install() {
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --accept-tos) ACCEPT_TOS=1 ;;
-      --port-a) shift; PORT_A="${1:-}" ;;
-      --port-b) shift; PORT_B="${1:-}" ;;
-      -h|--help) usage; exit 0 ;;
-      *) die "unknown install option: $1" ;;
-    esac
-    shift
+tor_exit_ip() {
+  local user="$1" pass="$2"
+  curl_ip --socks5-hostname "${TOR_HOST}:${TOR_PORT}" --proxy-user "${user}:${pass}"
+}
+
+warp_exit_ip() {
+  local port="$1"
+  curl_ip --socks5-hostname "127.0.0.1:${port}"
+}
+
+network_fingerprint() {
+  {
+    ip -4 route show default 2>/dev/null
+    ip -4 -o addr show scope global 2>/dev/null | awk '{print $2, $4}'
+  } | sha256sum | awk '{print $1}'
+}
+
+install_network_watchdog() {
+  local helper_bin
+  helper_bin="$(readlink -f "$0")"
+  mkdir -p "$UNIT_DIR"
+  cat > "$UNIT_DIR/rethink-warp-network.service" <<UNIT
+[Unit]
+Description=Rethink Root WARP exit-pool network-change responder
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${helper_bin} watch-network
+UNIT
+  cat > "$UNIT_DIR/rethink-warp-network.timer" <<'UNIT'
+[Unit]
+Description=Detect network changes for Rethink Root WARP exits
+
+[Timer]
+OnBootSec=5s
+OnUnitActiveSec=5s
+AccuracySec=1s
+Unit=rethink-warp-network.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl --user daemon-reload
+  systemctl --user enable --now rethink-warp-network.timer >/dev/null
+  systemctl --user start rethink-warp-network.service >/dev/null 2>&1 || true
+}
+
+cmd_watch_network() {
+  mkdir -p "$DATA_DIR"
+  local state="$DATA_DIR/network.state" health="$DATA_DIR/health.state"
+  local cur prev wcount next_idx slot idx port ip n
+  local -a units=()
+  cur="$(network_fingerprint)"
+  prev="$(cat "$state" 2>/dev/null || true)"
+  printf '%s\n' "$cur" > "$state"
+  wcount="$(sed -n 's/^WARP_COUNT=//p' "$DATA_DIR/ports.conf" 2>/dev/null | tail -1)"
+  [[ "$wcount" =~ ^[0-9]+$ ]] && [ "$wcount" -ge 1 ] || return 0
+  if [ -n "$prev" ] && [ "$cur" != "$prev" ]; then
+    # Network changed: every existing WARP socket may be bound to the old
+    # interface/route. Restart them so they establish fresh MASQUE tunnels.
+    for n in $(seq 1 "$wcount"); do
+      units+=("$(unit_name "$(key_for "$n")")")
+    done
+    systemctl --user restart "${units[@]}" >/dev/null 2>&1 || true
+    printf '0\n' > "$health"
+    return 0
+  fi
+  # Round-robin health check: one WARP slot per timer tick. A slot whose
+  # tunnel is stale/hung is restarted instead of silently failing overlays.
+  next_idx="$(cat "$health" 2>/dev/null || echo 0)"
+  [[ "$next_idx" =~ ^[0-9]+$ ]] || next_idx=0
+  idx=$((next_idx % wcount))
+  slot=$((idx + 1))
+  n="$(key_for "$slot")"
+  port="$(port_for "$slot")"
+  ip="$(timeout 9 curl -sS --max-time 7 --socks5-hostname "127.0.0.1:${port}" http://api.ipify.org 2>/dev/null | head -c 64 || true)"
+  if [[ ! "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    systemctl --user restart "$(unit_name "$n")" >/dev/null 2>&1 || true
+  fi
+  printf '%s\n' "$((idx + 1))" > "$health"
+}
+
+validate_count() {
+  local label="$1" value="$2"
+  [[ "$value" =~ ^[0-9]+$ ]] || die "${label} must be numeric"
+  [ "$value" -ge 2 ] && [ "$value" -le 64 ] || die "${label} must be 2-64"
+}
+
+validate_port_range() {
+  local count="$1"
+  [[ "$BASE_PORT" =~ ^[0-9]+$ && "$BASE_PORT" -ge 1024 ]] || die "base port must be >= 1024"
+  local last_port=$((BASE_PORT + count - 1))
+  [ "$last_port" -le 65535 ] || die "port range exceeds 65535"
+  { [ "$BASE_PORT" -gt 18080 ] || [ "$last_port" -lt 18080 ]; } || die "port range must not include 18080 (rethinkd transparent proxy)"
+}
+
+# Build Tor credential profiles into $1. Profiles are always written even when
+# Tor is currently blocked, so they are ready on networks where Tor works.
+build_tor_pool() {
+  local outfile="$1" count="$2"
+  validate_count "tor count" "$count"
+  tor_reachable || die "Tor SOCKS listener is not reachable on ${TOR_HOST}:${TOR_PORT} (start/enable tor first)"
+  mkdir -p "$DATA_DIR"
+  chmod 700 "$DATA_DIR"
+  : > "$outfile"
+  chmod 600 "$outfile"
+
+  local n key user pass url ip distinct=0 seen="" fails=0 probing=1
+  echo "Tor pool: preparing ${count} isolated SOCKS credentials ..."
+  for n in $(seq 1 "$count"); do
+    key="$(key_for "$n")"
+    user="$(tor_user "$key")"
+    pass="$(tor_pass "$key")"
+    url="socks5://${user}:${pass}@${TOR_HOST}:${TOR_PORT}#$(tor_profile_name "$key")"
+    echo "$url" >> "$outfile"
+    if [ "$probing" = 1 ]; then
+      ip="$(tor_exit_ip "$user" "$pass" || true)"
+      if [ -n "$ip" ]; then
+        fails=0
+        printf '  %-8s socks5://%s:%s  exit %s\n' "$(tor_profile_name "$key")" "$TOR_HOST" "$TOR_PORT" "$ip"
+        case $'\n'"$seen"$'\n' in
+          *$'\n'"$ip"$'\n'*) ;;
+          *) seen="${seen:+$seen$'\n'}$ip"; distinct=$((distinct + 1)) ;;
+        esac
+      else
+        fails=$((fails + 1))
+        printf '  %-8s socks5://%s:%s  unreachable\n' "$(tor_profile_name "$key")" "$TOR_HOST" "$TOR_PORT" >&2
+        if [ "$fails" -ge 2 ]; then
+          probing=0
+          echo "  Tor exit probes failed; keeping all ${count} profiles for when Tor is reachable (skipping remaining probes)." >&2
+        fi
+      fi
+    fi
   done
-  [ "$ACCEPT_TOS" = 1 ] || die "pass --accept-tos to accept Cloudflare's WARP terms"
-  [ "$PORT_A" != "$PORT_B" ] || die "port-a and port-b must differ"
-  [[ "$PORT_A" =~ ^[0-9]+$ && "$PORT_B" =~ ^[0-9]+$ ]] || die "ports must be numeric"
+  echo "Tor profile list: ${count} profiles, ${distinct} distinct exit IP(s) observed now (${outfile})."
+}
+
+# Build WARP configs/units and profile list into $1.
+build_warp_pool() {
+  local outfile="$1" count="$2"
+  [ "$ACCEPT_TOS" = 1 ] || die "pass --accept-tos to accept Cloudflare's WARP terms (--backend tor needs no TOS acceptance)"
+  validate_count "warp count" "$count"
+  validate_port_range "$count"
   case "$(uname -s)-$(uname -m)" in
     Linux-x86_64|Linux-amd64) ;;
-    *) die "this helper currently ships the Linux x86_64 usque binary only" ;;
+    *) die "the WARP backend ships the Linux x86_64 usque binary only" ;;
   esac
   need_cmd curl; need_cmd sha256sum; need_cmd ss; need_cmd systemctl
   need_cmd python3; need_cmd sed; need_cmd timeout
@@ -121,95 +317,435 @@ cmd_install() {
   chmod 700 "$DATA_DIR"
 
   if [ ! -x "$DATA_DIR/usque" ]; then
+    local tmp
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/rethink-warp.XXXXXX")"
-    trap 'rm -rf "$tmp"' RETURN
     echo "Downloading usque ${VERSION} ..."
-    curl -fsSL --retry 2 --max-time 120 -o "$tmp/usque.zip" "$URL" || die "download failed: $URL"
+    if ! curl -fsSL --retry 2 --max-time 120 -o "$tmp/usque.zip" "$URL"; then
+      rm -rf "$tmp"; die "download failed: $URL"
+    fi
+    local got
     got="$(sha256sum "$tmp/usque.zip" | awk '{print $1}')"
-    [ "$got" = "$ZIP_SHA256" ] || die "checksum mismatch for usque ${VERSION} (got $got)"
+    if [ "$got" != "$ZIP_SHA256" ]; then
+      rm -rf "$tmp"; die "checksum mismatch for usque ${VERSION} (got $got)"
+    fi
     python3 - "$tmp/usque.zip" "$tmp/unpack" <<'PY'
 import sys, zipfile
 zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])
 PY
     install -m 700 "$tmp/unpack/usque" "$DATA_DIR/usque"
+    rm -rf "$tmp"
   fi
 
-  for key in a b; do
-    cfg="$DATA_DIR/config-${key}.json"
+  # Adopt any existing WARP configs (canonical pool slots plus the legacy
+  # config-a/b and config-wNN names) without discarding a working config.
+  local n key cfg old moved
+  for old in "$DATA_DIR/config-a.json" "$DATA_DIR/config-b.json" "$DATA_DIR"/config-w*.json; do
+    [ -s "$old" ] || continue
+    moved=0
+    for n in $(seq 1 "$count"); do
+      cfg="$DATA_DIR/$(config_name "$(key_for "$n")")"
+      if [ ! -s "$cfg" ]; then
+        mv "$old" "$cfg"
+        chmod 600 "$cfg"
+        moved=1
+        break
+      fi
+    done
+    [ "$moved" = 0 ] && rm -f "$old"
+  done
+
+  # Register missing devices with backoff; Cloudflare rate-limits bursts.
+  local attempt
+  for n in $(seq 1 "$count"); do
+    key="$(key_for "$n")"
+    cfg="$DATA_DIR/$(config_name "$key")"
     if [ ! -s "$cfg" ]; then
-      echo "Registering WARP device ${key} ..."
-      ( cd "$DATA_DIR" && ./usque register --accept-tos -c "$cfg" ) >/dev/null
+      echo "Registering WARP exit $key ($n/$count) ..."
+      local ok=0
+      for attempt in 1 2 3 4 5 6; do
+        rm -f "$cfg"
+        if ( cd "$DATA_DIR" && ./usque register --accept-tos -c "$(config_name "$key")" ) >/dev/null 2>&1; then
+          ok=1
+          break
+        fi
+        if [ "$attempt" -lt 6 ]; then
+          local wait_for=$((attempt * 15))
+          echo "  registration attempt $attempt failed (rate-limited?); retrying in ${wait_for}s ..." >&2
+          sleep "$wait_for"
+        fi
+      done
+      [ "$ok" = 1 ] && [ -s "$cfg" ] || die "WARP registration failed for exit $key after retries; existing services were left untouched"
       chmod 600 "$cfg"
     fi
+    chmod 600 "$cfg"
+    set_endpoint "$cfg" "$(endpoint $((n - 1)))"
   done
-  [ -s "$DATA_DIR/config-a.json" ] && [ -s "$DATA_DIR/config-b.json" ] || die "WARP registration failed"
-  chmod 600 "$DATA_DIR/config-a.json" "$DATA_DIR/config-b.json"
-  set_endpoint "$DATA_DIR/config-a.json" "162.159.198.2"
-  set_endpoint "$DATA_DIR/config-b.json" "162.159.199.2"
 
-  write_unit a A "$PORT_A"
-  write_unit b B "$PORT_B"
-
-  systemctl --user daemon-reload
-  systemctl --user enable rethink-warp-a.service rethink-warp-b.service >/dev/null
-  systemctl --user restart rethink-warp-a.service rethink-warp-b.service
-  wait_port "$PORT_A" || die "WARP A did not start listening on ${PORT_A}"
-  wait_port "$PORT_B" || die "WARP B did not start listening on ${PORT_B}"
-  printf 'PORT_A=%s\nPORT_B=%s\n' "$PORT_A" "$PORT_B" > "$DATA_DIR/ports.conf"
-
-  if command -v loginctl >/dev/null 2>&1; then
-    linger="$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true)"
-    if [ "$linger" != "yes" ]; then
-      echo "Note: run 'sudo loginctl enable-linger $USER' to start the helpers at boot before login."
+  # All configs are ready. Replace legacy two-port units now.
+  local changed=0 unit
+  for unit in rethink-warp-a.service rethink-warp-b.service; do
+    if [ -f "$UNIT_DIR/$unit" ]; then
+      systemctl --user disable --now "$unit" >/dev/null 2>&1 || true
+      rm -f "$UNIT_DIR/$unit"
+      changed=1
     fi
+  done
+  for n in $(seq $((count + 1)) 64); do
+    key="$(key_for "$n")"
+    unit="$(unit_name "$key")"
+    if [ -f "$UNIT_DIR/$unit" ]; then
+      systemctl --user disable --now "$unit" >/dev/null 2>&1 || true
+      rm -f "$UNIT_DIR/$unit"
+      changed=1
+    fi
+  done
+  [ "$changed" = 1 ] && systemctl --user daemon-reload || true
+
+  local units=()
+  for n in $(seq 1 "$count"); do
+    key="$(key_for "$n")"
+    write_unit "$key" "$(profile_name "$key")" "$(port_for "$n")"
+    units+=("$(unit_name "$key")")
+  done
+  systemctl --user daemon-reload
+  systemctl --user enable "${units[@]}" >/dev/null
+  systemctl --user restart "${units[@]}"
+
+  local port
+  for n in $(seq 1 "$count"); do
+    port="$(port_for "$n")"
+    wait_port "$port" || die "WARP exit $(key_for "$n") did not start listening on ${port}"
+  done
+  install_network_watchdog
+
+  : > "$outfile"
+  chmod 600 "$outfile"
+  echo "WARP pool: checking public exit IPs ..."
+  local ip distinct=0 seen="" fails=0 probing=1
+  for n in $(seq 1 "$count"); do
+    key="$(key_for "$n")"
+    port="$(port_for "$n")"
+    echo "socks5://127.0.0.1:${port}#$(profile_name "$key")" >> "$outfile"
+    if [ "$probing" = 1 ]; then
+      ip="$(warp_exit_ip "$port" || true)"
+      if [ -z "$ip" ]; then
+        echo "  WARP exit $(key_for "$n") did not answer; restarting service and retrying ..." >&2
+        systemctl --user restart "$(unit_name "$key")" >/dev/null 2>&1 || true
+        wait_port "$port" || true
+        sleep 1
+        ip="$(warp_exit_ip "$port" || true)"
+      fi
+    else
+      ip=""
+    fi
+    if [ -n "$ip" ]; then
+      fails=0
+      printf '  %-8s socks5://127.0.0.1:%s  exit %s\n' "$(profile_name "$key")" "$port" "$ip"
+      case $'\n'"$seen"$'\n' in
+        *$'\n'"$ip"$'\n'*) ;;
+        *) seen="${seen:+$seen$'\n'}$ip"; distinct=$((distinct + 1)) ;;
+      esac
+    else
+      if [ "$probing" = 1 ]; then
+        fails=$((fails + 1))
+        printf '  %-8s socks5://127.0.0.1:%s  unreachable\n' "$(profile_name "$key")" "$port" >&2
+        if [ "$fails" -ge 2 ]; then
+          probing=0
+          echo "  WARP exit probes failed; keeping all ${count} profiles for when WARP is reachable (skipping remaining probes)." >&2
+        fi
+      else
+        printf '  %-8s socks5://127.0.0.1:%s  not probed\n' "$(profile_name "$key")" "$port" >&2
+      fi
+    fi
+  done
+  echo "WARP profile list: ${count} profiles, ${distinct} distinct public IP(s) observed now (${outfile})."
+  if [ "$distinct" -lt "$count" ]; then
+    echo "Cloudflare may hand out duplicate public IPs for some devices; rethinkd rotation"
+    echo "automatically skips duplicate IPs, so a larger pool or Tor exits on open networks help."
   fi
+}
 
-  echo "WARP helpers are running:"
-  echo "  A  socks5://127.0.0.1:${PORT_A}  exit $(exit_ip "$PORT_A" || echo unreachable)"
-  echo "  B  socks5://127.0.0.1:${PORT_B}  exit $(exit_ip "$PORT_B" || echo unreachable)"
-  cat <<EOF
+cmd_install_tor() {
+  local count="${TOR_COUNT:-${COUNT:-20}}"
+  mkdir -p "$DATA_DIR"
+  chmod 700 "$DATA_DIR"
+  local tor_file="$DATA_DIR/proxies-tor.txt"
+  local proxies="$DATA_DIR/proxies.txt"
+  build_tor_pool "$tor_file" "$count"
+  cp "$tor_file" "$proxies"
+  chmod 600 "$proxies"
+  cat > "$DATA_DIR/ports.conf" <<CONF
+BACKEND=tor
+COUNT=${count}
+TOR_COUNT=${count}
+TOR_HOST=${TOR_HOST}
+TOR_PORT=${TOR_PORT}
+CONF
+  echo
+  echo "Next steps (the system Tor UID must bypass the transparent redirect):"
+  echo "  TOR_UID=\$(id -u debian-tor 2>/dev/null || id -u tor 2>/dev/null || echo 124)"
+  echo "  rethinkctl proxy-exempt-uids \"\$TOR_UID\""
+  echo "  rethinkctl proxy-import --replace - < \"${proxies}\""
+  echo "  rethinkctl proxy-auto on --every-min 30"
+  echo "  rethinkctl proxy-on"
+  echo
+  echo "Each slot is one isolated Tor circuit; ${count} slots x 30 min = $((count / 2))-hour cycle."
+}
 
-Next steps in Rethink Root:
-  rethinkctl proxy-import --replace - <<'PROXIES'
-socks5://127.0.0.1:${PORT_A}#WARP-A
-socks5://127.0.0.1:${PORT_B}#WARP-B
-PROXIES
-  rethinkctl proxy-on
-  rethinkctl on
-  rethinkctl proxy-auto on --every-min 5
+cmd_install_warp() {
+  local count="${WARP_COUNT:-${COUNT:-20}}"
+  validate_port_range "$count"
+  mkdir -p "$DATA_DIR"
+  local warp_file="$DATA_DIR/proxies-warp.txt"
+  local proxies="$DATA_DIR/proxies.txt"
+  build_warp_pool "$warp_file" "$count"
+  cp "$warp_file" "$proxies"
+  chmod 600 "$proxies"
+  cat > "$DATA_DIR/ports.conf" <<CONF
+BACKEND=warp
+BASE_PORT=${BASE_PORT}
+COUNT=${count}
+WARP_COUNT=${count}
+CONF
+  echo
+  echo "Next steps:"
+  echo "  rethinkctl proxy-import --replace - < \"${proxies}\""
+  echo "  rethinkctl proxy-auto on --every-min 30"
+  echo "  rethinkctl proxy-on"
+  echo
+  echo "Rethink Root's default redirect-exempt CIDRs cover the WARP endpoint ranges;"
+  echo "the Tor backend additionally needs the system Tor UID exempted."
+}
 
-The helper only provides the two exits; rethinkd's default redirect-exempt
-CIDRs (162.159.192.0/20, 188.114.96.0/22, 2606:4700:103::/48) keep the WARP
-connections from looping through the transparent proxy. Bypass remains
-best-effort encrypted DNS + user tunnel; it cannot defeat full TLS deep
-inspection with a trusted CA, default-deny egress, or ECH blocking.
-EOF
+cmd_install_both() {
+  local tcount="${TOR_COUNT:-${COUNT:-20}}"
+  local wcount="${WARP_COUNT:-${COUNT:-2}}"
+  validate_count "tor count" "$tcount"
+  validate_count "warp count" "$wcount"
+  validate_port_range "$wcount"
+  [ "$ACCEPT_TOS" = 1 ] || die "pass --accept-tos to accept Cloudflare's WARP terms (required for the WARP part of --backend both)"
+  tor_reachable || die "Tor SOCKS listener is not reachable on ${TOR_HOST}:${TOR_PORT} (start/enable tor first)"
+  mkdir -p "$DATA_DIR"
+  chmod 700 "$DATA_DIR"
+
+  local warp_file="$DATA_DIR/proxies-warp.txt"
+  local tor_file="$DATA_DIR/proxies-tor.txt"
+  local proxies="$DATA_DIR/proxies.txt"
+  build_warp_pool "$warp_file" "$wcount"
+  build_tor_pool "$tor_file" "$tcount"
+
+  cat "$warp_file" "$tor_file" > "$proxies"
+  chmod 600 "$proxies"
+  cat > "$DATA_DIR/ports.conf" <<CONF
+BACKEND=both
+BASE_PORT=${BASE_PORT}
+COUNT=${wcount}
+WARP_COUNT=${wcount}
+TOR_COUNT=${tcount}
+TOR_HOST=${TOR_HOST}
+TOR_PORT=${TOR_PORT}
+CONF
+  echo
+  echo "Combined exit pool ready: ${wcount} WARP + ${tcount} Tor profiles."
+  echo "On Fortinet/filtered networks where Tor is blocked, rotation skips the"
+  echo "dead Tor endpoint after the first transport failure and uses WARP exits."
+  echo
+  echo "Next steps:"
+  echo "  TOR_UID=\$(id -u debian-tor 2>/dev/null || id -u tor 2>/dev/null || echo 124)"
+  echo "  rethinkctl proxy-exempt-uids \"\$TOR_UID\""
+  echo "  rethinkctl proxy-import --replace - < \"${proxies}\""
+  echo "  rethinkctl proxy-auto on --every-min 30"
+  echo "  rethinkctl proxy-on"
+}
+
+cmd_install() {
+  local port_a="" port_b=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --accept-tos) ACCEPT_TOS=1 ;;
+      --backend) shift; BACKEND="${1:-}" ;;
+      --count) shift; COUNT="${1:-}" ;;
+      --tor-count) shift; TOR_COUNT="${1:-}" ;;
+      --warp-count) shift; WARP_COUNT="${1:-}" ;;
+      --base-port) shift; BASE_PORT="${1:-}" ;;
+      --port-a) shift; port_a="${1:-}" ;;
+      --port-b) shift; port_b="${1:-}" ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown install option: $1" ;;
+    esac
+    shift
+  done
+  if [ -n "$port_a" ] || [ -n "$port_b" ]; then
+    [ -n "$port_a" ] && [ -n "$port_b" ] || die "--port-a and --port-b must be passed together"
+    [ "$port_b" = "$((port_a + 1))" ] || die "--port-b must be --port-a + 1 in pool mode"
+    COUNT=2
+    BASE_PORT="$port_a"
+  fi
+  if [ -n "$COUNT" ]; then
+    validate_count "count" "$COUNT"
+  fi
+  case "$BACKEND" in
+    auto)
+      if tor_reachable && [ -n "$(tor_exit_ip "rethink-01" "rk-01" || true)" ]; then
+        if [ "$ACCEPT_TOS" = 1 ]; then
+          BACKEND=both
+          echo "auto: Tor exit probe succeeded; keeping both Tor and WARP (--accept-tos)"
+        else
+          BACKEND=tor
+          echo "auto: Tor exit probe succeeded (pass --accept-tos to also provision WARP for Fortinet networks)"
+        fi
+      else
+        BACKEND=warp
+        echo "auto: Tor exit probe failed or listener unavailable; selecting WARP"
+      fi
+      ;;
+    tor|warp|both) ;;
+    *) die "backend must be auto|tor|warp|both" ;;
+  esac
+  echo "backend: $BACKEND"
+  case "$BACKEND" in
+    tor) cmd_install_tor ;;
+    warp) cmd_install_warp ;;
+    both) cmd_install_both ;;
+  esac
+}
+
+status_tor_pool() {
+  local list="$1" fallback="$2" line n key user pass ip distinct=0 seen="" total=0 fails=0
+  if [ -f "$list" ]; then
+    :
+  elif [ -f "$fallback" ]; then
+    list="$fallback"
+  else
+    echo "  Tor: no profile list yet (run install)"
+    return 1
+  fi
+  if ! tor_reachable; then
+    echo "  Tor listener: unreachable (${TOR_HOST}:${TOR_PORT})"
+    return 1
+  fi
+  # Probe one exit first: if Tor's network is blocked, avoid waiting through
+  # every slot's timeout just to report unreachable.
+  ip="$(tor_exit_ip "rethink-01" "rk-01" || true)"
+  if [ -z "$ip" ]; then
+    echo "  Tor listener: reachable locally, but Tor exit probe failed (network blocks Tor or no circuit)"
+    echo "  Tor profiles: $(wc -l < "$list" | tr -d ' ') saved (not probed now)"
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    total=$((total + 1))
+    local cred="${line#*://}"
+    cred="${cred%%@*}"
+    user="${cred%%:*}"
+    pass="${cred#*:}"
+    if [ "$fails" -lt 2 ]; then
+      ip="$(tor_exit_ip "$user" "$pass" || true)"
+    else
+      ip=""
+    fi
+    n="$(printf '%02d' "$total")"
+    if [ -n "$ip" ]; then
+      fails=0
+      printf '  %-8s socks5://%s:%s  exit_ip=%s\n' "TOR-${n}" "$TOR_HOST" "$TOR_PORT" "$ip"
+      case $'\n'"$seen"$'\n' in
+        *$'\n'"$ip"$'\n'*) ;;
+        *) seen="${seen:+$seen$'\n'}$ip"; distinct=$((distinct + 1)) ;;
+      esac
+    else
+      fails=$((fails + 1))
+      printf '  %-8s socks5://%s:%s  exit_ip=unreachable\n' "TOR-${n}" "$TOR_HOST" "$TOR_PORT"
+    fi
+  done < "$list"
+  echo "  Tor exits: ${distinct} distinct IP(s) observed across ${total} saved profile(s)"
+}
+
+status_warp_pool() {
+  local base="$1" count="$2" n key port unit state ip distinct=0 seen="" fails=0
+  local list="$DATA_DIR/proxies-warp.txt"
+  if [ ! -s "$list" ] && [ "${BACKEND:-}" = warp ]; then
+    list="$DATA_DIR/proxies.txt"
+  fi
+  echo "  WARP base port: ${base}, slots: ${count}"
+  for n in $(seq 1 "$count"); do
+    key="$(key_for "$n")"
+    unit="$(unit_name "$key")"
+    state="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
+    port=$((base + n - 1))
+    if [ "$fails" -lt 2 ]; then
+      ip="$(warp_exit_ip "$port" || true)"
+    else
+      ip=""
+    fi
+    if [ -n "$ip" ]; then
+      fails=0
+      printf '  %-8s service=%-8s port=%s exit_ip=%s\n' "$(profile_name "$key")" "${state:-unknown}" "$port" "$ip"
+      case $'\n'"$seen"$'\n' in
+        *$'\n'"$ip"$'\n'*) ;;
+        *) seen="${seen:+$seen$'\n'}$ip"; distinct=$((distinct + 1)) ;;
+      esac
+    else
+      [ -n "$ip" ] || fails=$((fails + 1))
+      printf '  %-8s service=%-8s port=%s exit_ip=unreachable\n' "$(profile_name "$key")" "${state:-unknown}" "$port"
+    fi
+  done
+  echo "  WARP exits: ${distinct} distinct IP(s) observed across ${count} slot(s)"
 }
 
 cmd_status() {
-  if [ -f "$DATA_DIR/ports.conf" ]; then
-    # shellcheck disable=SC1091
-    . "$DATA_DIR/ports.conf"
+  local cfg="$DATA_DIR/ports.conf"
+  if [ -f "$cfg" ]; then
+    # shellcheck disable=SC1090
+    . "$cfg"
+  fi
+  if [ -z "${BACKEND:-}" ]; then
+    if tor_reachable && [ -s "$DATA_DIR/proxies.txt" ]; then
+      BACKEND=tor
+    elif [ -n "${PORT_A:-}" ]; then
+      BACKEND=warp
+      COUNT=2
+      BASE_PORT="$PORT_A"
+    else
+      BACKEND=warp
+    fi
   fi
   echo "data dir: $DATA_DIR"
-  for key in a b; do
-    unit="rethink-warp-${key}.service"
-    state="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
-    port="$PORT_A"; [ "$key" = b ] && port="$PORT_B"
-    ip="$(exit_ip "$port" || true)"
-    printf '  %s  service=%s  port=%s  exit_ip=%s\n' "$key" "${state:-unknown}" "$port" "${ip:-unreachable}"
-  done
+  local ok=0
+  case "$BACKEND" in
+    both)
+      echo "backend: both (WARP + Tor)"
+      status_warp_pool "${BASE_PORT:-18081}" "${WARP_COUNT:-${COUNT:-2}}" && ok=1 || true
+      status_tor_pool "$DATA_DIR/proxies-tor.txt" "$DATA_DIR/proxies.txt" && ok=1 || true
+      ;;
+    tor)
+      echo "backend: tor (${TOR_HOST:-127.0.0.1}:${TOR_PORT:-9050})"
+      status_tor_pool "$DATA_DIR/proxies-tor.txt" "$DATA_DIR/proxies.txt" && ok=1 || true
+      ;;
+    warp|*)
+      echo "backend: warp (ports ${BASE_PORT:-18081}..$(( ${BASE_PORT:-18081} + ${WARP_COUNT:-${COUNT:-20}} - 1 )))"
+      status_warp_pool "${BASE_PORT:-18081}" "${WARP_COUNT:-${COUNT:-20}}" && ok=1 || true
+      ;;
+  esac
+  [ "$ok" = 1 ]
 }
 
 cmd_uninstall() {
-  for key in a b; do
-    unit="rethink-warp-${key}.service"
+  local n key unit
+  systemctl --user disable --now rethink-warp-network.timer >/dev/null 2>&1 || true
+  rm -f "$UNIT_DIR/rethink-warp-network.timer" "$UNIT_DIR/rethink-warp-network.service"
+  for unit in rethink-warp-a.service rethink-warp-b.service; do
+    systemctl --user disable --now "$unit" >/dev/null 2>&1 || true
+    rm -f "$UNIT_DIR/$unit"
+  done
+  for n in $(seq 1 64); do
+    key="$(key_for "$n")"
+    unit="$(unit_name "$key")"
     systemctl --user disable --now "$unit" >/dev/null 2>&1 || true
     rm -f "$UNIT_DIR/$unit"
   done
   systemctl --user daemon-reload >/dev/null 2>&1 || true
   rm -rf "$DATA_DIR"
-  echo "WARP helper services and data removed."
+  echo "Exit-pool helper data and WARP user services removed (system Tor untouched)."
 }
 
 cmd="${1:-}"
@@ -217,6 +753,7 @@ cmd="${1:-}"
 case "$cmd" in
   install) cmd_install "$@" ;;
   status) cmd_status ;;
+  watch-network) cmd_watch_network ;;
   uninstall) cmd_uninstall ;;
   -h|--help|help) usage ;;
   "") usage; exit 2 ;;

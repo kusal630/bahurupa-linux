@@ -133,9 +133,30 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(vec![(12.0, 11.2), (12.0, 17.2)]);
         }
         Icon::Logo => {
-            closed(vec![(12.0, 2.6), (21.4, 12.0), (12.0, 21.4), (2.6, 12.0)]);
-            let inner = vec![p(12.0, 7.1), p(16.9, 12.0), p(12.0, 16.9), p(7.1, 12.0)];
-            painter.add(Shape::convex_polygon(inner, color, Stroke::NONE));
+            // Shield + branching root network mark (matches the app icon).
+            closed(vec![
+                (12.0, 2.8),
+                (19.4, 5.5),
+                (19.4, 11.2),
+                (17.8, 15.4),
+                (14.9, 18.5),
+                (12.0, 21.0),
+                (9.1, 18.5),
+                (6.2, 15.4),
+                (4.6, 11.2),
+                (4.6, 5.5),
+            ]);
+            line(vec![(12.0, 8.2), (12.0, 15.0)]);
+            line(vec![(12.0, 11.6), (8.8, 14.6)]);
+            line(vec![(12.0, 11.6), (15.2, 14.6)]);
+            line(vec![(12.0, 15.0), (8.8, 18.0)]);
+            line(vec![(12.0, 15.0), (15.2, 18.0)]);
+            dot(12.0, 8.2, 1.5);
+            dot(12.0, 15.0, 1.25);
+            dot(8.8, 14.6, 1.0);
+            dot(15.2, 14.6, 1.0);
+            dot(8.8, 18.0, 1.0);
+            dot(15.2, 18.0, 1.0);
         }
         Icon::ShieldCheck => {
             closed(vec![
@@ -207,44 +228,126 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
 }
 
 
-/// A 64x64 procedural application icon (diamond brand mark) for the window and
-/// task switcher. Avoiding a PNG dependency keeps the binary small.
+/// A 96x96 procedural application icon (shield + branching root network)
+/// for the window and task switcher. Avoiding a PNG crate dependency keeps
+/// the binary small while matching the SVG brand mark in packaging/icons.
 pub fn window_icon() -> egui::IconData {
-    const N: usize = 64;
+    const N: usize = 96;
     let mut rgba = vec![0u8; N * N * 4];
-    let bg = (14, 32, 34);
-    let accent = (45.0, 212.0, 191.0);
+    // Shield polygon in normalized [-1,1] coordinates.
+    let shield: [(f32, f32); 10] = [
+        (0.0, -0.72),
+        (0.62, -0.50),
+        (0.62, -0.06),
+        (0.55, 0.23),
+        (0.32, 0.48),
+        (0.0, 0.72),
+        (-0.32, 0.48),
+        (-0.55, 0.23),
+        (-0.62, -0.06),
+        (-0.62, -0.50),
+    ];
+    let inside_poly = |x: f32, y: f32| -> bool {
+        let mut inside = false;
+        let mut j = shield.len() - 1;
+        for i in 0..shield.len() {
+            let (xi, yi) = shield[i];
+            let (xj, yj) = shield[j];
+            if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    };
+    let seg_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let vx = bx - ax;
+        let vy = by - ay;
+        let wx = px - ax;
+        let wy = py - ay;
+        let t = ((wx * vx + wy * vy) / (vx * vx + vy * vy).max(1e-6)).clamp(0.0, 1.0);
+        ((px - (ax + t * vx)).powi(2) + (py - (ay + t * vy)).powi(2)).sqrt()
+    };
+    let lines: [((f32, f32), (f32, f32)); 5] = [
+        ((0.0, -0.24), (0.0, 0.22)),
+        ((0.0, -0.04), (-0.26, 0.20)),
+        ((0.0, -0.04), (0.26, 0.20)),
+        ((0.0, 0.22), (-0.26, 0.45)),
+        ((0.0, 0.22), (0.26, 0.45)),
+    ];
+    let nodes: [(f32, f32, f32); 6] = [
+        (0.0, -0.26, 0.075),
+        (0.0, 0.22, 0.065),
+        (-0.26, 0.20, 0.052),
+        (0.26, 0.20, 0.052),
+        (-0.26, 0.45, 0.052),
+        (0.26, 0.45, 0.052),
+    ];
+    let outline_dist = |x: f32, y: f32| -> f32 {
+        let mut best = f32::MAX;
+        let mut j = shield.len() - 1;
+        for i in 0..shield.len() {
+            let (ax, ay) = shield[j];
+            let (bx, by) = shield[i];
+            best = best.min(seg_dist(x, y, ax, ay, bx, by));
+            j = i;
+        }
+        best
+    };
     for y in 0..N {
         for x in 0..N {
             let u = (x as f32 + 0.5) / N as f32 * 2.0 - 1.0;
             let v = (y as f32 + 0.5) / N as f32 * 2.0 - 1.0;
             // rounded-square mask
             let r = 0.34f32;
-            let qx = (u.abs() - (1.0 - 0.08 - r)).max(0.0);
-            let qy = (v.abs() - (1.0 - 0.08 - r)).max(0.0);
+            let edge_box = 0.90f32;
+            let qx = (u.abs() - (edge_box - r)).max(0.0);
+            let qy = (v.abs() - (edge_box - r)).max(0.0);
             let d_round = (qx * qx + qy * qy).sqrt() - r;
-            let box_edge = (u.abs().max(v.abs())) - 0.92;
+            let box_edge = u.abs().max(v.abs()) - edge_box;
             let edge = if d_round > 0.0 { d_round } else { box_edge };
             let inside = (1.0 - edge / 0.035).clamp(0.0, 1.0);
             if inside <= 0.0 {
                 continue;
             }
-            // background with subtle vertical gradient
-            let g = 1.0 - (v * 0.5 + 0.5) * 0.35;
-            let mut col = [bg.0 as f32 * g, bg.1 as f32 * g, bg.2 as f32 * g];
-            // diamond ring and inner diamond
-            let man = u.abs() + v.abs();
-            let ring = (1.0 - ((man - 0.62).abs() / 0.07)).clamp(0.0, 1.0);
-            let inner = (1.0 - ((man - 0.30) / 0.06)).clamp(0.0, 1.0);
-            let a = ring.max(inner) * 0.95;
-            for c in 0..3 {
-                let target = [accent.0, accent.1, accent.2][c];
-                col[c] = col[c] + (target - col[c]) * a;
+            // deep teal vertical gradient + soft glow near the top
+            let g = 1.0 - (v * 0.5 + 0.5) * 0.42;
+            let glow = (1.0 - ((u * u + (v + 0.25) * (v + 0.25)) / 0.42).sqrt()).clamp(0.0, 1.0);
+            let mut col = [
+                (11.0 * g + 24.0 * glow * g).clamp(0.0, 255.0),
+                (59.0 * g + 70.0 * glow * g).clamp(0.0, 255.0),
+                (60.0 * g + 72.0 * glow * g).clamp(0.0, 255.0),
+            ];
+            let mix = |col: &mut [f32; 3], target: [f32; 3], a: f32| {
+                let a = a.clamp(0.0, 1.0);
+                for c in 0..3 {
+                    col[c] += (target[c] - col[c]) * a;
+                }
+            };
+            // shield interior tint and outline
+            if inside_poly(u, v) {
+                mix(&mut col, [15.0, 118.0, 110.0], 0.32);
+            }
+            let od = outline_dist(u, v);
+            let outline_a = (1.0 - (od - 0.028).abs() / 0.028).clamp(0.0, 1.0);
+            mix(&mut col, [94.0, 234.0, 212.0], outline_a);
+            // branching root lines
+            let mut line_d = f32::MAX;
+            for ((ax, ay), (bx, by)) in lines {
+                line_d = line_d.min(seg_dist(u, v, ax, ay, bx, by));
+            }
+            let line_a = (1.0 - (line_d - 0.028).abs() / 0.030).clamp(0.0, 1.0);
+            mix(&mut col, [236.0, 254.0, 255.0], line_a);
+            // nodes
+            for (nx, ny, nr) in nodes {
+                let nd = ((u - nx).powi(2) + (v - ny).powi(2)).sqrt();
+                let na = (1.0 - (nd - nr).abs() / 0.025).clamp(0.0, 1.0);
+                mix(&mut col, [94.0, 234.0, 212.0], na);
             }
             let i = (y * N + x) * 4;
-            rgba[i] = (col[0] * inside + 0.0).clamp(0.0, 255.0) as u8;
-            rgba[i + 1] = (col[1] * inside).clamp(0.0, 255.0) as u8;
-            rgba[i + 2] = (col[2] * inside).clamp(0.0, 255.0) as u8;
+            rgba[i] = col[0].clamp(0.0, 255.0) as u8;
+            rgba[i + 1] = col[1].clamp(0.0, 255.0) as u8;
+            rgba[i + 2] = col[2].clamp(0.0, 255.0) as u8;
             rgba[i + 3] = (255.0 * inside) as u8;
         }
     }

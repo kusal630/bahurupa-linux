@@ -39,6 +39,10 @@ impl Drop for DaemonGuard {
 }
 
 fn start_daemon(tag: &str) -> DaemonGuard {
+    start_daemon_with_env(tag, &[])
+}
+
+fn start_daemon_with_env(tag: &str, envs: &[(&str, String)]) -> DaemonGuard {
     let dir = temp_dir(tag);
     let port = free_port();
     let dns_port = free_port();
@@ -53,15 +57,17 @@ fn start_daemon(tag: &str) -> DaemonGuard {
     )
     .unwrap();
     let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_rethinkd"))
-        .arg("--dry-run")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rethinkd"));
+    cmd.arg("--dry-run")
         .arg("--config")
         .arg(&cfg_path)
         .env("RETHINK_CONFIG", &cfg_path)
         .stdout(Stdio::null())
-        .stderr(Stdio::from(log))
-        .spawn()
-        .expect("spawn rethinkd");
+        .stderr(Stdio::from(log));
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().expect("spawn rethinkd");
     let mut guard = DaemonGuard {
         child,
         dir,
@@ -372,7 +378,7 @@ fn daemon_api_end_to_end() {
     let (status, s) = api(p, &d.token, "GET", "/api/status", None);
     assert_eq!(status, 200);
     assert_eq!(s["authed"], true);
-    assert_eq!(s["version"], "0.3.0");
+    assert_eq!(s["version"], "0.3.2");
     assert_eq!(s["protected"], true);
     assert_eq!(s["mode"], "both");
     assert_eq!(s["firewall"]["dry_run"], true);
@@ -458,6 +464,12 @@ fn daemon_api_end_to_end() {
     // --- blocklists ---
     let (_, bl) = api(p, &d.token, "GET", "/api/blocklists", None);
     assert!(bl["categories"].as_array().unwrap().len() >= 7);
+    assert!(bl["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| !c["description"].as_str().unwrap_or("").is_empty()));
+    assert!(bl["presets"].as_array().map(|a| !a.is_empty()).unwrap_or(false), "{bl}");
     assert!(bl["totals"]["domains"].as_u64().unwrap() > 0);
     assert_eq!(api(p, &d.token, "POST", "/api/blocklists", Some(&json!({"id": "social", "enabled": true}))).0, 200);
     let (_, bl) = api(p, &d.token, "GET", "/api/blocklists", None);
@@ -512,6 +524,24 @@ fn daemon_api_end_to_end() {
     assert_eq!(status, 200);
     let (_, px) = api(p, &d.token, "GET", "/api/proxy", None);
     assert_eq!(px["exempt_cidrs"], json!(["203.0.113.7/32", "2001:db8::/32"]));
+    let (status, bad_uid) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy",
+        Some(&json!({"exempt_uids": ["not-a-uid"]})),
+    );
+    assert_eq!(status, 400, "{bad_uid}");
+    let (status, ok_uid) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy",
+        Some(&json!({"exempt_uids": "124, 0, 124"})),
+    );
+    assert_eq!(status, 200, "{ok_uid}");
+    let (_, px_uid) = api(p, &d.token, "GET", "/api/proxy", None);
+    assert_eq!(px_uid["exempt_uids"], json!([124, 0]));
     assert_eq!(api(p, &d.token, "POST", "/api/proxy", Some(&json!({"enabled": false}))).0, 200);
 
     // --- config export/import validation ---
@@ -528,7 +558,7 @@ fn daemon_api_end_to_end() {
 
     // --- settings ---
     let (_, settings) = api(p, &d.token, "GET", "/api/settings", None);
-    assert_eq!(settings["version"], "0.3.0");
+    assert_eq!(settings["version"], "0.3.2");
     assert_eq!(settings["dry_run"], true);
     assert_eq!(settings["token_hint"].as_str().unwrap().len(), 8);
     assert_eq!(api(p, &d.token, "POST", "/api/settings", Some(&json!({"listen": "127.0.0.1:9"}))).0, 400);
@@ -606,7 +636,7 @@ fn daemon_proxy_import_use_and_tunnel_test() {
     assert_eq!(before["profiles"].as_array().unwrap().len(), 0);
     assert!(before["rotation"].is_object());
     assert_eq!(before["rotation"]["enabled"], false);
-    assert_eq!(before["rotation"]["interval_secs"], 300);
+    assert_eq!(before["rotation"]["interval_secs"], 1800);
     assert_eq!(before["rotation"]["last_index"], -1);
     assert!(before["public_ip"].is_object());
     assert_eq!(before["public_ip"]["ip"], "");
@@ -893,38 +923,99 @@ fn daemon_proxy_public_ip_and_rotation_api() {
     assert_eq!(disk["proxy"]["rotation"]["last_index"], 1);
     assert_eq!(disk["proxy"]["port"], json!(port_b));
 
-    // One failing profile is skipped and the next working profile is chosen.
+    // One failing profile is skipped and the next fresh working profile is chosen.
     let dead_port = {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         l.local_addr().unwrap().port()
     };
+    let port_c = spawn_ip_proxy("9.9.9.9");
+    let text = format!(
+        "http://127.0.0.1:{port_c}#Gamma\nhttp://127.0.0.1:{dead_port}#Dead\n"
+    );
     let (status, added) = api(
         p,
         &d.token,
         "POST",
         "/api/proxy/import",
-        Some(&json!({"text": format!("http://127.0.0.1:{dead_port}#Dead\n")})),
+        Some(&json!({"text": text})),
     );
     assert_eq!(status, 200, "{added}");
-    assert_eq!(added["profile_count"], 3);
+    assert_eq!(added["profile_count"], 4);
     let (status, skipped) = api(p, &d.token, "POST", "/api/proxy/rotate", Some(&json!({})));
     assert_eq!(status, 200, "{skipped}");
     assert_eq!(skipped["ok"], true, "{skipped}");
-    assert_eq!(skipped["profile"]["index"], 0);
-    assert_eq!(skipped["profile"]["name"], "Alpha");
+    assert_eq!(skipped["profile"]["index"], 2);
+    assert_eq!(skipped["profile"]["name"], "Gamma");
     assert_eq!(skipped["previous_ip"], "5.6.7.8");
-    assert_eq!(skipped["new_ip"], "1.2.3.4");
+    assert_eq!(skipped["new_ip"], "9.9.9.9");
     assert_eq!(skipped["changed"], true);
     let attempts = skipped["attempts"].as_array().unwrap();
-    assert_eq!(attempts.len(), 2, "{skipped}");
+    assert_eq!(attempts.len(), 1, "{skipped}");
     assert_eq!(attempts[0]["index"], 2);
-    assert_eq!(attempts[0]["ok"], false);
-    assert!(attempts[0]["error"].is_string());
-    assert_eq!(attempts[1]["index"], 0);
-    assert_eq!(attempts[1]["ok"], true);
-    assert_eq!(attempts[1]["ip"], "1.2.3.4");
+    assert_eq!(attempts[0]["ok"], true);
+    assert_eq!(attempts[0]["ip"], "9.9.9.9");
+    // History records both the exit left and the chosen exit, and is persisted.
+    let hist = skipped["rotation"]["history"].as_array().unwrap();
+    assert_eq!(hist.len(), 3, "{skipped}");
+    assert!(hist.iter().any(|h| h["ip"] == "1.2.3.4" && h["profile"] == "Alpha"));
+    assert!(hist.iter().any(|h| h["ip"] == "5.6.7.8" && h["profile"] == "Beta"));
+    assert!(hist.iter().any(|h| h["ip"] == "9.9.9.9" && h["profile"] == "Gamma"));
+    assert_eq!(skipped["rotation"]["cooldown_secs"], 240);
+    let disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(d.dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(disk["proxy"]["rotation"]["history"].as_array().unwrap().len(), 3);
 
-    // Scheduler: enabling with a 1 s interval fires via the daemon maintenance loop.
+    // Once every reachable distinct exit is inside the pool-cycle reuse
+    // cooldown (together with a dead profile), rotation probes them anyway
+    // and falls back to the least-recently-used exit with a different IP
+    // instead of failing while duplicate-IP WARP slots are the only options.
+    let (status, held) = api(p, &d.token, "POST", "/api/proxy/rotate", Some(&json!({})));
+    assert_eq!(status, 200, "{held}");
+    assert_eq!(held["ok"], true, "{held}");
+    assert_eq!(held["changed"], true, "{held}");
+    assert_eq!(held["reused"], true, "{held}");
+    assert_eq!(held["new_ip"], "1.2.3.4", "{held}");
+    assert_eq!(held["previous_ip"], "9.9.9.9", "{held}");
+    assert_eq!(held["profile"]["name"], "Alpha", "{held}");
+    let attempts = held["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 3, "{held}");
+    assert!(attempts.iter().any(|a| a["profile"] == "Dead" && a["ok"] == false));
+    assert!(attempts.iter().any(|a| a["profile"] == "Alpha"
+        && a["ok"] == true
+        && a["cooldown"] == true
+        && a["reused"] == true
+        && a["selected"] == true));
+    assert!(attempts.iter().any(|a| a["profile"] == "Beta"
+        && a["ok"] == true
+        && a["cooldown"] == true));
+    let (_, held_px) = api(p, &d.token, "GET", "/api/proxy", None);
+    assert_eq!(held_px["port"], json!(port_a));
+    assert_eq!(held_px["rotation"]["last_ip"], "1.2.3.4");
+    assert_eq!(held_px["profiles"][0]["active"], true);
+    // A second fallback rotation picks the next oldest exit (Beta), never the
+    // current IP again.
+    let (status, held2) = api(p, &d.token, "POST", "/api/proxy/rotate", Some(&json!({})));
+    assert_eq!(status, 200, "{held2}");
+    assert_eq!(held2["ok"], true, "{held2}");
+    assert_eq!(held2["reused"], true, "{held2}");
+    assert_eq!(held2["profile"]["name"], "Beta", "{held2}");
+    assert_eq!(held2["new_ip"], "5.6.7.8", "{held2}");
+    let (_, held2_px) = api(p, &d.token, "GET", "/api/proxy", None);
+    assert_eq!(held2_px["port"], json!(port_b));
+    assert_eq!(held2_px["rotation"]["last_ip"], "5.6.7.8");
+
+    // A fresh fourth exit becomes available and the scheduler rotates to it.
+    let port_d = spawn_ip_proxy("8.8.8.8");
+    let (status, added) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/import",
+        Some(&json!({"text": format!("http://127.0.0.1:{port_d}#Delta\n")})),
+    );
+    assert_eq!(status, 200, "{added}");
+    assert_eq!(added["profile_count"], 5);
+    // Scheduler: a 1 s interval fires via the daemon maintenance loop.
     let (status, sched) = api(
         p,
         &d.token,
@@ -939,7 +1030,7 @@ fn daemon_proxy_public_ip_and_rotation_api() {
     while Instant::now() < deadline {
         let (_, px) = api(p, &d.token, "GET", "/api/proxy", None);
         if px["rotation"]["last_at"].as_i64().unwrap_or(0) > 0
-            && px["rotation"]["last_ip"] == "5.6.7.8"
+            && px["rotation"]["last_ip"] == "8.8.8.8"
         {
             fired = true;
             break;
@@ -947,6 +1038,14 @@ fn daemon_proxy_public_ip_and_rotation_api() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert!(fired, "scheduler did not fire auto-rotation");
+    let (_, after_sched) = api(p, &d.token, "GET", "/api/proxy", None);
+    assert_eq!(after_sched["profiles"][4]["active"], true);
+    assert_eq!(after_sched["rotation"]["last_ip"], "8.8.8.8");
+    assert!(after_sched["rotation"]["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["ip"] == "8.8.8.8" && h["profile"] == "Delta"));
 
     // Disabling clears next_at and stops further rotations.
     let (status, disabled) = api(
@@ -975,6 +1074,122 @@ fn daemon_proxy_public_ip_and_rotation_api() {
     std::thread::sleep(Duration::from_millis(2200));
     let (_, after_idle) = api(p, &d.token, "GET", "/api/proxy", None);
     assert_eq!(after_idle["rotation"]["last_at"].as_i64().unwrap_or(0), last_at);
+}
+
+#[test]
+fn daemon_proxy_rotation_release_cooldown_api() {
+    let d = start_daemon("proxy-release");
+    let p = d.port;
+    let local_listen = free_port();
+    assert_eq!(
+        api(
+            p,
+            &d.token,
+            "POST",
+            "/api/proxy",
+            Some(&json!({"local_port": local_listen, "enabled": false}))
+        )
+        .0,
+        200
+    );
+    let port_a = spawn_ip_proxy("1.2.3.4");
+    let port_b = spawn_ip_proxy("5.6.7.8");
+    let text = format!("http://127.0.0.1:{port_a}#Alpha\nhttp://127.0.0.1:{port_b}#Beta\n");
+    let (status, imported) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/import",
+        Some(&json!({"text": text})),
+    );
+    assert_eq!(status, 200, "{imported}");
+    let (status, enabled) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/rotation",
+        Some(&json!({"enabled": true, "interval_minutes": 30})),
+    );
+    assert_eq!(status, 200, "{enabled}");
+    // Rotate once so both Alpha (1.2.3.4) and Beta (5.6.7.8) are in history.
+    let (status, rotated) = api(p, &d.token, "POST", "/api/proxy/rotate", Some(&json!({})));
+    assert_eq!(status, 200, "{rotated}");
+    assert_eq!(rotated["ok"], true, "{rotated}");
+    assert_eq!(rotated["new_ip"], "5.6.7.8", "{rotated}");
+    let hist = rotated["rotation"]["history"].as_array().unwrap();
+    assert!(hist.len() >= 2, "{rotated}");
+    let alpha = hist
+        .iter()
+        .find(|h| h["ip"] == "1.2.3.4")
+        .expect("Alpha recorded in cooldown history");
+    let alpha_key = alpha["profile_key"].as_str().unwrap().to_string();
+    assert_eq!(alpha["profile"], "Alpha");
+
+    // Empty selector is rejected; an unknown selector is a no-op success.
+    let (status, empty) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/rotation/release",
+        Some(&json!({})),
+    );
+    assert_eq!(status, 400, "{empty}");
+    let (status, none) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/rotation/release",
+        Some(&json!({"ip": "9.9.9.9"})),
+    );
+    assert_eq!(status, 200, "{none}");
+    assert_eq!(none["ok"], true);
+    assert_eq!(none["released"], 0);
+
+    // Release just the Alpha IP/entry and switch to it immediately. Only the
+    // matching record is removed; Beta stays in cooldown history.
+    let (status, used) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/rotation/release",
+        Some(&json!({"ip": "1.2.3.4", "profile_key": alpha_key, "use": true})),
+    );
+    assert_eq!(status, 200, "{used}");
+    assert_eq!(used["ok"], true, "{used}");
+    assert_eq!(used["released"], 1, "{used}");
+    assert_eq!(used["used_index"], 0, "{used}");
+    assert_eq!(used["used_profile"], "Alpha", "{used}");
+    assert_eq!(used["public_ip"]["ip"], "1.2.3.4", "{used}");
+    assert_eq!(used["profiles"][0]["active"], true, "{used}");
+    assert_eq!(used["profiles"][1]["active"], false, "{used}");
+    let history = used["rotation"]["history"].as_array().unwrap();
+    assert!(
+        !history.iter().any(|h| h["ip"] == "1.2.3.4"),
+        "released IP should no longer be in cooldown: {used}"
+    );
+    assert!(
+        history.iter().any(|h| h["ip"] == "5.6.7.8"),
+        "other cooldown records must remain: {used}"
+    );
+
+    // Clear-all drops all remaining cooldown records.
+    let (status, cleared) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/rotation/release",
+        Some(&json!({"all": true})),
+    );
+    assert_eq!(status, 200, "{cleared}");
+    assert_eq!(cleared["ok"], true, "{cleared}");
+    assert!(cleared["released"].as_u64().unwrap() >= 1, "{cleared}");
+    assert!(cleared["rotation"]["history"].as_array().unwrap().is_empty());
+    let disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(d.dir.join("config.json")).unwrap()).unwrap();
+    assert!(disk["proxy"]["rotation"]["history"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -1040,6 +1255,550 @@ fn daemon_proxy_rotation_same_ip_is_rejected() {
     assert_eq!(px["port"], json!(port_a));
     assert_eq!(px["profiles"][0]["active"], true);
     assert_eq!(px["profiles"][1]["active"], false);
+}
+
+#[test]
+fn daemon_proxy_rotation_skips_sibling_profiles_on_dead_endpoint() {
+    let d = start_daemon("proxy-dead-endpoint");
+    let p = d.port;
+    let local_listen = free_port();
+    assert_eq!(
+        api(
+            p,
+            &d.token,
+            "POST",
+            "/api/proxy",
+            Some(&json!({"local_port": local_listen, "enabled": false}))
+        )
+        .0,
+        200
+    );
+    let dead_port = free_port();
+    let good_port = spawn_ip_proxy("7.7.7.7");
+    // Three saved profiles share one dead endpoint (like Tor slots on
+    // 127.0.0.1:9050 when Tor is blocked by the network). Only the first
+    // should be probed; its siblings must be skipped, leaving budget for the
+    // independent working endpoint.
+    let text = format!(
+        "http://u1:p1@127.0.0.1:{dead_port}#Dead1\n\
+         http://u2:p2@127.0.0.1:{dead_port}#Dead2\n\
+         http://u3:p3@127.0.0.1:{dead_port}#Dead3\n\
+         http://127.0.0.1:{good_port}#Good\n"
+    );
+    let (status, imported) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/import",
+        Some(&json!({"text": text})),
+    );
+    assert_eq!(status, 200, "{imported}");
+    assert_eq!(imported["profile_count"], 4);
+    let (status, used) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/use",
+        Some(&json!({"index": 0})),
+    );
+    assert_eq!(status, 200, "{used}");
+    assert_eq!(used["port"], json!(dead_port));
+
+    let started = Instant::now();
+    let (status, rotated) = api(p, &d.token, "POST", "/api/proxy/rotate", Some(&json!({})));
+    assert_eq!(status, 200, "{rotated}");
+    assert_eq!(rotated["ok"], true, "{rotated}");
+    assert_eq!(rotated["profile"]["index"], 3, "{rotated}");
+    assert_eq!(rotated["profile"]["name"], "Good", "{rotated}");
+    assert_eq!(rotated["new_ip"], "7.7.7.7", "{rotated}");
+    assert_eq!(rotated["changed"], true, "{rotated}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let attempts = rotated["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 3, "{rotated}");
+    assert_eq!(attempts[0]["profile"], "Dead2", "{rotated}");
+    assert_eq!(attempts[0]["ok"], false);
+    assert_eq!(attempts[1]["profile"], "Dead3", "{rotated}");
+    assert_eq!(attempts[1]["skipped"], true, "{rotated}");
+    assert_eq!(attempts[1]["endpoint_failed"], true, "{rotated}");
+    assert_eq!(attempts[1]["elapsed_ms"], 0, "{rotated}");
+    let skip_err = attempts[1]["error"].as_str().unwrap_or("");
+    assert!(skip_err.contains("endpoint failed earlier"), "{skip_err}");
+    assert_eq!(attempts[2]["profile"], "Good");
+    assert_eq!(attempts[2]["ok"], true);
+    assert_eq!(rotated["profiles"][3]["active"], true);
+    assert_eq!(rotated["profiles"][0]["active"], false);
+}
+
+#[test]
+fn daemon_bypass_disable_restores_dns_and_stops_transport() {
+    let d = start_daemon("bypass-off-rollback");
+    let p = d.port;
+
+    // Pre-bypass settings that bypass activation would normally overwrite.
+    assert_eq!(
+        api(
+            p,
+            &d.token,
+            "POST",
+            "/api/dns/upstream",
+            Some(&json!({"type": "plain", "url": "127.0.0.1:5353"}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        api(p, &d.token, "POST", "/api/dns/hijack", Some(&json!({"enabled": false}))).0,
+        200
+    );
+
+    // Working proxy transport with auto-rotation enabled.
+    let port_a = spawn_ip_proxy("1.2.3.4");
+    let port_b = spawn_ip_proxy("5.6.7.8");
+    let local_port = free_port();
+    assert_eq!(
+        api(
+            p,
+            &d.token,
+            "POST",
+            "/api/proxy",
+            Some(&json!({"local_port": local_port, "enabled": false}))
+        )
+        .0,
+        200
+    );
+    let text = format!("http://127.0.0.1:{port_a}#Alpha\nhttp://127.0.0.1:{port_b}#Beta\n");
+    assert_eq!(
+        api(
+            p,
+            &d.token,
+            "POST",
+            "/api/proxy/import",
+            Some(&json!({"text": text}))
+        )
+        .0,
+        200
+    );
+    let (status, rot) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/rotation",
+        Some(&json!({"enabled": true, "interval_minutes": 5})),
+    );
+    assert_eq!(status, 200, "{rot}");
+    assert_eq!(rot["rotation"]["enabled"], true);
+    assert_eq!(rot["enabled"], true);
+
+    // Simulate a bypass activation whose captured rollback points at the
+    // pre-bypass DNS/protection settings above.
+    let (_, mut cfg) = api(p, &d.token, "GET", "/api/config", None);
+    cfg["bypass"]["enabled"] = json!(true);
+    cfg["bypass"]["paused_rotation"] = json!(false);
+    cfg["bypass"]["rollback"] = json!({
+        "dns_enabled": true,
+        "dns_upstream": {"type": "plain", "url": "127.0.0.1:5353"},
+        "dns_hijack": false,
+        "protected": true
+    });
+    cfg["bypass"]["last_selected"] = json!("doh:https://cloudflare-dns.com/dns-query");
+    cfg["dns"]["upstream"] = json!({"type": "plain", "url": "127.0.0.1:9"});
+    cfg["dns"]["enabled"] = json!(true);
+    cfg["dns"]["hijack"] = json!(true);
+    cfg["protected"] = json!(true);
+    let (status, body) = api(p, &d.token, "POST", "/api/config", Some(&cfg));
+    assert_eq!(status, 200, "{body}");
+    let (_, st) = api(p, &d.token, "GET", "/api/status", None);
+    assert_eq!(st["protected"], true);
+    let (_, bp) = api(p, &d.token, "GET", "/api/bypass", None);
+    assert_eq!(bp["active"], true);
+    assert_eq!(bp["has_rollback"], true);
+    assert_eq!(bp["proxy_enabled"], true);
+    assert_eq!(bp["rotation_enabled"], true);
+
+    // Turning bypass off with protection staying ON must stop the proxy
+    // listener, pause rotation and restore DNS to the pre-bypass state.
+    let (status, off) = api(p, &d.token, "POST", "/api/bypass/disable", Some(&json!({})));
+    assert_eq!(status, 200, "{off}");
+    assert_eq!(off["active"], false);
+    assert_eq!(off["protected"], true);
+    assert_eq!(off["proxy_enabled"], false);
+    assert_eq!(off["rotation_enabled"], false);
+    assert_eq!(off["paused_rotation"], true);
+    assert_eq!(off["has_rollback"], false);
+    assert_eq!(off["dns_upstream"]["type"], "plain");
+    assert_eq!(off["dns_upstream"]["url"], "127.0.0.1:5353");
+    assert_eq!(off["dns_hijack"], false);
+    assert!(off["message"].as_str().unwrap_or("").contains("paused"));
+    let (_, px) = api(p, &d.token, "GET", "/api/proxy", None);
+    assert_eq!(px["enabled"], false);
+    assert_eq!(px["rotation"]["enabled"], false);
+    assert_eq!(px["rotation"]["next_at"], 0);
+    let (_, dns) = api(p, &d.token, "GET", "/api/dns", None);
+    assert_eq!(dns["enabled"], true);
+    assert_eq!(dns["upstream"]["type"], "plain");
+    assert_eq!(dns["upstream"]["url"], "127.0.0.1:5353");
+    assert_eq!(dns["hijack"], false);
+    let (_, st_after) = api(p, &d.token, "GET", "/api/status", None);
+    assert_eq!(st_after["protected"], true);
+
+    // Disabling again is idempotent and does not disturb the restored DNS.
+    let (status, again) = api(p, &d.token, "POST", "/api/bypass/disable", Some(&json!({})));
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["protected"], true);
+    assert_eq!(again["dns_upstream"]["url"], "127.0.0.1:5353");
+    assert_eq!(again["paused_rotation"], false);
+
+    // The proxy listener released its port while bypass was off.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut released = false;
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", local_port)).is_err() {
+            released = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(released, "transparent proxy still listening after bypass off");
+}
+
+// WireGuard helper tests each bind loopback ports in the 18100+ range, so
+// they must not run concurrently within the parallel test harness.
+static WG_PORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+fn write_fake_wireproxy(dir: &std::path::Path, working: bool) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(if working {
+        "wireproxy-fake-working.py"
+    } else {
+        "wireproxy-fake-blackhole.py"
+    });
+    let body = if working {
+        r#"#!/usr/bin/env python3
+import socket, sys, threading
+
+cfg = sys.argv[sys.argv.index("-c") + 1] if "-c" in sys.argv else ""
+host, port = "127.0.0.1", 1080
+for line in open(cfg, encoding="utf-8"):
+    if line.strip().startswith("BindAddress"):
+        addr = line.split("=", 1)[1].strip()
+        host, port = addr.rsplit(":", 1)
+        break
+
+def recv_exact(c, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = c.recv(n - len(buf))
+        if not chunk:
+            raise EOFError
+        buf += chunk
+    return buf
+
+def handle(c):
+    try:
+        greeting = recv_exact(c, 2)
+        nmethods = greeting[1]
+        recv_exact(c, nmethods)
+        c.sendall(b"\x05\x00")
+        head = recv_exact(c, 4)
+        atyp = head[3]
+        if atyp == 1:
+            recv_exact(c, 4)
+        elif atyp == 3:
+            ln = recv_exact(c, 1)[0]
+            recv_exact(c, ln)
+        elif atyp == 4:
+            recv_exact(c, 16)
+        recv_exact(c, 2)
+        c.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+        # Drain the HTTP GET and answer with a public-IP body.
+        ready = b""
+        while b"\r\n\r\n" not in ready:
+            chunk = c.recv(4096)
+            if not chunk:
+                return
+            ready += chunk
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n1.2.3.4")
+    except Exception:
+        pass
+    finally:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind((host, int(port)))
+srv.listen(16)
+while True:
+    conn, _ = srv.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+"#
+    } else {
+        r#"#!/usr/bin/env python3
+import socket, sys, time
+
+cfg = sys.argv[sys.argv.index("-c") + 1] if "-c" in sys.argv else ""
+host, port = "127.0.0.1", 1080
+for line in open(cfg, encoding="utf-8"):
+    if line.strip().startswith("BindAddress"):
+        addr = line.split("=", 1)[1].strip()
+        host, port = addr.rsplit(":", 1)
+        break
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind((host, int(port)))
+srv.listen(16)
+held = []
+while True:
+    conn, _ = srv.accept()
+    held.append(conn)
+"#
+    };
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn wg_test_conf() -> (&'static str, String) {
+    const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let text = format!(
+        "[Interface]\nPrivateKey = {KEY}\nAddress = 10.2.0.2/32\nDNS = 1.1.1.1\n\n\
+         [Peer]\nPublicKey = {KEY}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = vpn.example.com:51820\nPersistentKeepalive = 25\n"
+    );
+    (KEY, text)
+}
+
+#[test]
+#[cfg(unix)]
+fn daemon_wireguard_import_activation_privacy_and_removal() {
+    use std::os::unix::fs::PermissionsExt;
+    let _wg_lock = WG_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let script_dir = temp_dir("wg-fake-working");
+    let helper = write_fake_wireproxy(&script_dir, true);
+    let d = start_daemon_with_env(
+        "wireguard-working",
+        &[("RETHINK_WIREPROXY", helper.to_string_lossy().to_string())],
+    );
+    let p = d.port;
+    let (key, conf) = wg_test_conf();
+    // The helper status/installation endpoint reports the pinned helper ready.
+    let (status, helper_status) =
+        api(p, &d.token, "POST", "/api/proxy/wireguard/helper", Some(&json!({})));
+    assert_eq!(status, 200, "{helper_status}");
+    assert_eq!(helper_status["ok"], true, "{helper_status}");
+    assert_eq!(helper_status["wireguard"]["available"], true, "{helper_status}");
+
+    let (status, imp) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/import-wireguard",
+        Some(&json!({
+            "text": conf,
+            "filename": "ProtonVPN_US-NY#7.conf",
+            "activate": false
+        })),
+    );
+    assert_eq!(status, 200, "{imp}");
+    assert_eq!(imp["ok"], true, "{imp}");
+    assert_eq!(imp["activated"], false);
+    assert_eq!(imp["profile"]["name"], "ProtonVPN_US-NY#7");
+    assert_eq!(imp["profile"]["country"], "US");
+    assert_eq!(imp["profile"]["wireguard"], true);
+    assert_eq!(imp["profile"]["host"], "127.0.0.1");
+    assert_eq!(imp["profile"]["endpoint"], "vpn.example.com:51820");
+    assert_eq!(imp["profile"]["peers"], 1);
+    let idx = imp["index"].as_u64().unwrap();
+    let wg_id = imp["profile"]["wg_id"].as_str().unwrap().to_string();
+    assert!(!wg_id.is_empty());
+    let wg_port = imp["profile"]["port"].as_u64().unwrap() as u16;
+    assert!((18100..19000).contains(&wg_port));
+    assert!(!imp.to_string().contains(key));
+    assert!(!imp.to_string().contains("PrivateKey"));
+
+    // Private key lives only in the 0600 helper config, never JSON/export.
+    let wg_file = d.dir.join("wireguard").join(format!("{wg_id}.conf"));
+    let raw = std::fs::read_to_string(&wg_file).unwrap();
+    assert!(raw.contains("PrivateKey"));
+    assert!(raw.contains(&format!("BindAddress = 127.0.0.1:{wg_port}")));
+    assert_eq!(
+        std::fs::metadata(&wg_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(d.dir.join("wireguard"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let json_cfg = std::fs::read_to_string(d.dir.join("config.json")).unwrap();
+    assert!(!json_cfg.contains(key));
+    assert!(!json_cfg.contains("PrivateKey"));
+    let (_, px) = api(p, &d.token, "GET", "/api/proxy", None);
+    assert!(!px.to_string().contains(key));
+    assert_eq!(px["profiles"][0]["wireguard"], true);
+    assert_eq!(px["profiles"][0]["country"], "US");
+    assert_eq!(px["profiles"][0]["wg_id"], wg_id);
+    let (_, exported) = api(p, &d.token, "GET", "/api/config", None);
+    assert!(!exported.to_string().contains(key));
+    assert!(!exported.to_string().contains("PrivateKey"));
+
+    // Invalid configs are rejected cleanly.
+    let (status, bad) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/import-wireguard",
+        Some(&json!({"text": "[Interface]\nPrivateKey = nope\n"})),
+    );
+    assert_eq!(status, 400, "{bad}");
+
+    // Activating verifies the tunnel end-to-end and starts the helper.
+    let (status, act) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/use",
+        Some(&json!({"index": idx})),
+    );
+    assert_eq!(status, 200, "{act}");
+    assert_eq!(act["enabled"], true);
+    assert_eq!(act["host"], "127.0.0.1");
+    assert_eq!(act["port"], wg_port);
+    assert_eq!(act["profiles"][0]["active"], true);
+    assert_eq!(act["rotation"]["enabled"], false);
+    let running = act["wireguard"]["running"].as_array().unwrap();
+    assert!(running.iter().any(|v| v == &json!(wg_id)), "{act}");
+    assert!(!act.to_string().contains(key));
+
+    // Re-importing directly with activate=true works when the tunnel passes.
+    let (status, act2) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/import-wireguard",
+        Some(&json!({
+            "text": conf,
+            "name": "Proton-DE",
+            "country": "de",
+            "activate": true
+        })),
+    );
+    assert_eq!(status, 200, "{act2}");
+    assert_eq!(act2["ok"], true, "{act2}");
+    assert_eq!(act2["activated"], true);
+    assert_eq!(act2["profile"]["country"], "DE");
+    assert_eq!(act2["public_ip"]["ip"], "1.2.3.4");
+    assert_eq!(act2["profiles"][1]["active"], true);
+    assert_eq!(act2["profiles"][0]["active"], false);
+    let id2 = act2["profile"]["wg_id"].as_str().unwrap().to_string();
+    let file2 = d.dir.join("wireguard").join(format!("{id2}.conf"));
+    assert!(file2.is_file());
+
+    // Removing the unused profile deletes its private config file.
+    let other_id = act2["profiles"][0]["wg_id"].as_str().unwrap().to_string();
+    let other_file = d.dir.join("wireguard").join(format!("{other_id}.conf"));
+    assert!(other_file.is_file());
+    let (status, removed) = api(p, &d.token, "DELETE", "/api/proxy/profile/0", None);
+    assert_eq!(status, 200, "{removed}");
+    assert_eq!(removed["ok"], true);
+    assert!(!other_file.exists());
+    assert!(file2.is_file());
+    let _ = std::fs::remove_dir_all(&script_dir);
+}
+
+#[test]
+#[cfg(unix)]
+fn daemon_wireguard_blocked_activation_keeps_working_exit() {
+    let _wg_lock = WG_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let script_dir = temp_dir("wg-fake-blackhole");
+    let helper = write_fake_wireproxy(&script_dir, false);
+    let d = start_daemon_with_env(
+        "wireguard-blocked",
+        &[("RETHINK_WIREPROXY", helper.to_string_lossy().to_string())],
+    );
+    let p = d.port;
+    let local_port = free_port();
+    assert_eq!(
+        api(
+            p,
+            &d.token,
+            "POST",
+            "/api/proxy",
+            Some(&json!({"local_port": local_port, "enabled": false}))
+        )
+        .0,
+        200
+    );
+    // Existing working exit (e.g. Cloudflare WARP MASQUE on campus Wi-Fi).
+    let port_a = spawn_ip_proxy("1.2.3.4");
+    assert_eq!(
+        api(
+            p,
+            &d.token,
+            "POST",
+            "/api/proxy/import",
+            Some(&json!({"text": format!("http://127.0.0.1:{port_a}#WARP-A\n")}))
+        )
+        .0,
+        200
+    );
+    let (status, used) = api(p, &d.token, "POST", "/api/proxy/use", Some(&json!({"index": 0})));
+    assert_eq!(status, 200, "{used}");
+    assert_eq!(used["profiles"][0]["active"], true);
+    assert_eq!(used["port"], json!(port_a));
+
+    let (key, conf) = wg_test_conf();
+    // The helper listens locally but never forwards traffic (simulates a
+    // FortiGate/campus firewall dropping WireGuard UDP to the endpoint).
+    let (status, blocked) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/import-wireguard",
+        Some(&json!({
+            "text": conf,
+            "filename": "ProtonVPN_DE.conf",
+            "activate": true
+        })),
+    );
+    assert_eq!(status, 200, "{blocked}");
+    assert_eq!(blocked["ok"], false, "{blocked}");
+    assert_eq!(blocked["activated"], false);
+    assert_eq!(blocked["profile"]["country"], "DE");
+    assert_eq!(blocked["profile_count"], 2);
+    let msg = blocked["error"].as_str().unwrap_or("");
+    assert!(msg.contains("WireGuard"), "{blocked}");
+    assert!(msg.contains("kept"), "{blocked}");
+    assert!(msg.contains("WARP"), "{blocked}");
+    assert!(!blocked.to_string().contains(key));
+    // The previously working proxy is untouched and still active.
+    assert_eq!(blocked["enabled"], true);
+    assert_eq!(blocked["host"], "127.0.0.1");
+    assert_eq!(blocked["port"], json!(port_a));
+    assert_eq!(blocked["profiles"][0]["active"], true);
+    assert_eq!(blocked["profiles"][1]["active"], false);
+    let wg_id = blocked["profile"]["wg_id"].as_str().unwrap().to_string();
+    let running = blocked["wireguard"]["running"].as_array().unwrap();
+    assert!(!running.iter().any(|v| v == &json!(wg_id)), "{blocked}");
+    let (_, checked) = api(p, &d.token, "POST", "/api/proxy/public-ip", Some(&json!({})));
+    assert_eq!(checked["ok"], true, "{checked}");
+    assert_eq!(checked["public_ip"]["ip"], "1.2.3.4");
+
+    // Explicitly selecting the blocked profile fails closed: active exit stays.
+    let (status, err) = api(p, &d.token, "POST", "/api/proxy/use", Some(&json!({"index": 1})));
+    assert_eq!(status, 400, "{err}");
+    assert!(err["error"].as_str().unwrap_or("").contains("WireGuard"));
+    let (_, px) = api(p, &d.token, "GET", "/api/proxy", None);
+    assert_eq!(px["enabled"], true);
+    assert_eq!(px["port"], json!(port_a));
+    assert_eq!(px["profiles"][0]["active"], true);
+    assert_eq!(px["profiles"][1]["active"], false);
+    let _ = std::fs::remove_dir_all(&script_dir);
 }
 
 #[test]

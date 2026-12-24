@@ -479,3 +479,74 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
   all older releases, align dpkg-installed package (old 0.1.3 package still listed) by
   installing rebuilt 0.3.0 `.deb`; Windows/macOS CI not locally built; real-display GUI
   interaction beyond Xephyr; optional future Rust-native tunnel manager.
+
+## 16. v0.3.1 rotation reliability + Fortinet-ready exit pool (2026-12-24)
+
+- Public-IP rotation on Fortinet/filtered Wi-Fi fixed:
+  - `crates/rethink-core/src/proxy.rs`: handshake IO timeouts map to readable
+    `timed out (proxy or exit unreachable/blocked)` and `is_transport_proxy_error`
+    distinguishes transport failures from HTTP/auth replies.
+  - `crates/rethinkd/src/daemon.rs`: once an endpoint fails at transport level in a
+    rotation, all sibling profiles sharing `(kind, host, port)` are skipped with
+    `{skipped:true,endpoint_failed:true}`; active endpoint failure also seeds this set.
+  - Tests: 40 pass (`cargo test --workspace --offline`), incl. shared dead endpoint
+    skip + working WARP selection and timeout error clarity.
+- `packaging/rethink-warp-helper` upgraded:
+  - `--backend both` builds 9 WARP + 20 Tor profiles; `auto` keeps both when
+    `--accept-tos` and Tor works; uses verified usque default DNS flags.
+  - Installs `rethink-warp-network.timer` (5 s): route/interface fingerprint change
+    restarts all WARP units (fix stale sockets after Wi-Fi switch); round-robin
+    health probe restarts individual hung/stalled WARP slots; post-install probe
+    retries restart failed slots.
+- Live laptop: 0.3.1 `.deb` installed (`/usr/bin/*` updated), DNS upstream restored
+  to Cloudflare DoH (Quad9 blocked on SNUC; user allowed DNS change), combined pool
+  imported (9 WARP active 18081..18089 + 20 Tor on 9050, active WARP-07), rotation
+  verified changing public IP with Netflix 302, `rethink-app --selftest 5` passes
+  0.3.1/errors=0. All 9 WARP ports verified answering; watchdog restart tests pass.
+- Not done yet: final live SNUC switch verification (avoid switching Wi-Fi from an
+  agent session because tool/model connectivity can drop), commit/push non-legacy
+  files, GitHub `v0.3.1` release assets. Legacy Python edits remain uncommitted.
+
+## 17. v0.3.2 blocklists, WireGuard import, expanded WARP pool, cooldown release (2026-12-24)
+
+- Blocklists: each category has a description; app/sidebar shows domain counts and
+  auto-fetches missing lists at startup and empty lists when enabled. Added 8 selectable
+  preset URL lists (`PRESETS`: HaGeZi PRO mini, HaGeZi TIF mini, Phishing Army, HaGeZi
+  NSFW/Social/Gambling mini, OISD Big, StevenBlack Fake News) with Add/Remove/toggle and
+  per-list domain counts; custom parser auto-detects hosts, plain domain, dnsmasq,
+  wildcard and Adblock (`||domain^`) formats; duplicate URL reuse; background refresh
+  endpoint `POST /api/blocklists/refresh?background=1`; startup refreshes missing cached
+  categories/custom lists. API response includes category descriptions, preset catalog
+  state and custom list names; tests added.
+- WireGuard/Proton `.conf` import: Rust parser + sanitized `0600` per-profile config
+  under daemon private `wireguard/`; helper pinned `wireproxy` v1.1.3. `.deb` now bundles
+  `/usr/lib/rethinkd/wireproxy`; helper script extracts with `--no-same-owner` and falls
+  back to `/var/lib/rethinkd/wireproxy` under the service's read-only `/usr`. Core
+  `ensure_helper_installed()` auto-runs packaged `rethink-wg-helper install`; daemon API
+  `POST /api/proxy/wireguard/helper`; app shows no terminal instructions, offers
+  "Install helper now". Imported test Proton-style config worked; private key never in
+  API/config/exports; activation timeout extended (8 s traffic, 6 s startup) and honest
+  when UDP is blocked. Tested helper install endpoint live: ready at `/usr/lib/rethinkd/wireproxy`
+  (v1.1.3). Live UI test droplet was removed after verifying.
+- Expanded WARP pool: `rethink-warp-helper install --accept-tos --warp-count 19`
+  generated 19 WARP slots on 18081..18099; 19 WARP + 20 Tor profiles imported (39).
+  SNUC currently exposes 4 distinct public IPs among 19 slots
+  (`104.28.193.171/.172`, `104.28.225.171/.172`); Tor slots unreachable on SNUC.
+  Duplicate IP slots are honestly reported as duplicates, not distinct exits.
+- Rotation fallback: during cooldown rotation still probes profiles to notice changed IPs,
+  prefers fresh distinct IP, never selects same/current IP, and once all reachable distinct
+  IPs are in cooldown selects least-recently-used reachable distinct IP (`reused: true`,
+  attempt `selected: true`); fails with same-IP error only when no distinct IP exists.
+  Added **cooldown release** feature: `POST /api/proxy/rotation/release` accepts
+  `{ip}` / `{profile_key}` / `{profile}` / `{index}` / `{all:true}` and optional
+  `{use:true}` (switch to matching profile + verify public IP). Proxy UI history rows
+  have **Use again** (release + switch now) and **Clear cooldown** buttons plus **Clear
+  all cooldowns**; CLI `rethinkctl proxy-release <ip|profile> [--use] | --all`; tests for
+  API + CLI + UI compile added. Live rotation on SNUC after 39-profile import changed
+  active WARP-07 → WARP-10 and public IP `104.28.225.171` → `104.28.225.172`.
+- Version bumped to **0.3.2** across VERSION/Cargo/metainfo/README/tests/docs.
+  `cargo test --workspace --offline` 44 tests pass; `make smoke` ok; `make deb` built
+  `rethinkd_0.3.2_amd64.deb` (bundled wireproxy), source tarball + SHA256SUMS.
+  `.deb` reinstalled over 0.3.2 test build; daemon/proxy still protected/Cloudflare DoH.
+- Legacy Python edits under `src/`, `tests/`, `bin/` remain uncommitted user work.
+  GitHub release v0.3.2 + push to main and preserving all older releases: in progress.

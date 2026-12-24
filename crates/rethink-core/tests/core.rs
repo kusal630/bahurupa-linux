@@ -1,9 +1,11 @@
 //! Unit/integration tests for rethink-core public behaviour.
 
 use rethink_core::activity::Activity;
-use rethink_core::blocklists::{normalise, parse_list, BlocklistManager, BUILTIN, CATEGORIES};
+use rethink_core::blocklists::{normalise, parse_auto, parse_list, BlocklistManager, BUILTIN, CATEGORIES, PRESETS};
 use rethink_core::bypass::{candidates, BypassManager};
-use rethink_core::config::{BypassConfig, ConfigStore, CustomList, ProxyRotationConfig};
+use rethink_core::config::{
+    rotation_cooldown_secs, BypassConfig, ConfigStore, CustomList, ProxyRotationConfig,
+};
 use rethink_core::dns::wire::{
     answer_ips, build_query, build_reply, parse_query, qtype_id, qtype_name, rcode_of,
 };
@@ -11,8 +13,8 @@ use rethink_core::firewall::{
     app_rules, dns_rules, family_of, is_lan_ip, listen_port, proxy_rules, Firewall,
 };
 use rethink_core::proxy::{
-    domain_matches, fetch_public_ip_via_proxy, is_public_ip, parse_proxies, parse_public_ip,
-    peek_sni, verify_tunnel,
+    domain_matches, fetch_public_ip_via_proxy, is_public_ip, is_transport_proxy_error,
+    parse_proxies, parse_public_ip, peek_sni, verify_tunnel,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -169,6 +171,8 @@ fn blocklists_normalise_parse_and_match() {
     assert_eq!(normalise("  Example.COM. "), Some("example.com".into()));
     assert_eq!(normalise("0.0.0.0 ads.example.com"), Some("ads.example.com".into()));
     assert_eq!(normalise("||ads.example.com^"), Some("ads.example.com".into()));
+    assert_eq!(normalise("||ads.example.com^$third-party"), Some("ads.example.com".into()));
+    assert_eq!(normalise("*.wild.example"), Some("wild.example".into()));
     assert_eq!(normalise("address=/ads.example.com/"), Some("ads.example.com".into()));
     assert_eq!(normalise("# comment"), None);
     assert_eq!(normalise(""), None);
@@ -181,6 +185,12 @@ fn blocklists_normalise_parse_and_match() {
     assert!(!hosts.contains("0.0.0.0"));
     let domains = parse_list("one.test\ntwo.test\n", "domains");
     assert!(domains.contains("one.test") && domains.contains("two.test"));
+    let auto_hosts = parse_auto("0.0.0.0 ads.test\n127.0.0.1 tracker.test\n");
+    assert!(auto_hosts.contains("ads.test") && auto_hosts.contains("tracker.test"));
+    let auto_mixed = parse_auto("*.wild.example\n||ad.example^$third-party\nplain.example\n");
+    assert!(auto_mixed.contains("wild.example"), "{auto_mixed:?}");
+    assert!(auto_mixed.contains("ad.example"), "{auto_mixed:?}");
+    assert!(auto_mixed.contains("plain.example"), "{auto_mixed:?}");
     let adblock = parse_list("||ad.example^$third-party\n@@good.example\n", "adblock");
     assert!(adblock.contains("ad.example"));
     assert!(!adblock.contains("good.example"));
@@ -193,7 +203,16 @@ fn blocklists_normalise_parse_and_match() {
     }
     let block = vec!["blocked.test".to_string()];
     let allow = vec!["allowed.test".to_string(), "sub.blocked.test".to_string()];
-    mgr.configure(&cats, &[CustomList { id: "c1".into(), url: "https://x/list".into(), enabled: true }], &block, &allow);
+    let preset_url = PRESETS[0].url.to_string();
+    mgr.configure(
+        &cats,
+        &[
+            CustomList { id: "c1".into(), url: "https://x/list".into(), enabled: true },
+            CustomList { id: "p1".into(), url: preset_url.clone(), enabled: true },
+        ],
+        &block,
+        &allow,
+    );
     assert!(BUILTIN.contains(&"doubleclick.net"));
     assert_eq!(mgr.check("doubleclick.net").as_deref(), Some("builtin"));
     assert_eq!(mgr.check("x.doubleclick.net").as_deref(), Some("builtin"));
@@ -204,6 +223,23 @@ fn blocklists_normalise_parse_and_match() {
     let stats = mgr.stats();
     assert!(stats["categories"].as_array().unwrap().len() >= 7);
     assert!(stats["totals"]["domains"].as_u64().unwrap() >= BUILTIN.len() as u64);
+    assert!(stats["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| !c["description"].as_str().unwrap_or("").is_empty()));
+    let presets = stats["presets"].as_array().unwrap();
+    assert_eq!(presets.len(), PRESETS.len());
+    let p0 = presets.iter().find(|p| p["id"] == PRESETS[0].id).unwrap();
+    assert_eq!(p0["added"], true, "{p0}");
+    assert_eq!(p0["custom_id"], "p1", "{p0}");
+    let c = stats["custom"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "p1")
+        .unwrap();
+    assert_eq!(c["name"], PRESETS[0].name, "{c}");
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -244,7 +280,7 @@ fn firewall_rule_generation_separates_families_and_dry_run() {
     assert!(!dns6.iter().any(|r| r.contains(&"127.0.0.0/8".to_string())));
 
     let exempt = vec!["162.159.192.0/20".to_string(), "2606:4700:103::/48".to_string(), "bogus".to_string()];
-    let proxy4 = proxy_rules(8080, 0, true, &exempt, 4);
+    let proxy4 = proxy_rules(8080, 0, true, &exempt, &[124, 0, 124], 4);
     assert!(proxy4.iter().any(|r| r.contains(&"192.168.0.0/16".to_string())));
     assert!(proxy4.iter().any(|r| r.contains(&"8080".to_string())));
     // Tunnel endpoints on public Cloudflare ranges must RETURN before REDIRECT.
@@ -253,9 +289,18 @@ fn firewall_rule_generation_separates_families_and_dry_run() {
     assert!(ret_idx < red_idx);
     assert!(!proxy4.iter().any(|r| r.contains(&"2606:4700:103::/48".to_string())));
     assert!(!proxy4.iter().any(|r| r.contains(&"bogus".to_string())));
-    let proxy6 = proxy_rules(8080, 0, true, &exempt, 6);
+    // Exempt helper UIDs (e.g. Tor) return before REDIRECT; duplicates ignored.
+    let uid_returns: Vec<&Vec<String>> = proxy4
+        .iter()
+        .filter(|r| r.contains(&"--uid-owner".to_string()) && r.contains(&"124".to_string()))
+        .collect();
+    assert_eq!(uid_returns.len(), 1);
+    let uid_ret_idx = proxy4.iter().position(|r| r.contains(&"124".to_string())).unwrap();
+    assert!(uid_ret_idx < red_idx);
+    let proxy6 = proxy_rules(8080, 0, true, &exempt, &[124], 6);
     assert!(proxy6.iter().any(|r| r.contains(&"fc00::/7".to_string())));
     assert!(proxy6.iter().any(|r| r.contains(&"2606:4700:103::/48".to_string())));
+    assert!(proxy6.iter().any(|r| r.contains(&"124".to_string()) && r.contains(&"RETURN".to_string())));
     assert!(!proxy6.iter().any(|r| r.contains(&"192.168.".to_string())));
     assert!(!proxy6.iter().any(|r| r.contains(&"162.159.192.0/20".to_string())));
 
@@ -778,7 +823,7 @@ fn proxy_listen_port_defaults_to_dedicated_redirect_port() {
 fn proxy_rotation_config_defaults_and_import_normalisation() {
     let defaults = ProxyRotationConfig::default();
     assert!(!defaults.enabled);
-    assert_eq!(defaults.interval_secs, 300);
+    assert_eq!(defaults.interval_secs, 1800);
     assert_eq!(defaults.last_at, 0);
     assert_eq!(defaults.next_at, 0);
     assert_eq!(defaults.last_index, -1);
@@ -797,23 +842,23 @@ fn proxy_rotation_config_defaults_and_import_normalisation() {
     let store = ConfigStore::new(&path, None);
     let snap = store.snapshot();
     assert_eq!(snap.proxy.host, "127.0.0.1");
-    assert_eq!(snap.proxy.rotation.interval_secs, 300);
+    assert_eq!(snap.proxy.rotation.interval_secs, 1800);
     assert_eq!(snap.proxy.rotation.last_index, -1);
     assert!(!snap.proxy.rotation.enabled);
 
     // Export includes the rotation block and survives a round-trip.
     let exported = store.export_value();
     assert!(exported["proxy"]["rotation"].is_object(), "{exported}");
-    assert_eq!(exported["proxy"]["rotation"]["interval_secs"], 300);
+    assert_eq!(exported["proxy"]["rotation"]["interval_secs"], 1800);
     store.import_value(&exported).unwrap();
-    assert_eq!(store.snapshot().proxy.rotation.interval_secs, 300);
+    assert_eq!(store.snapshot().proxy.rotation.interval_secs, 1800);
 
     // Import clamps zero / oversized intervals and invalid last_index.
     store
         .import_value(&json!({"proxy": {"rotation": {"interval_secs": 0, "last_index": -9}}}))
         .unwrap();
     let rot = store.snapshot().proxy.rotation;
-    assert_eq!(rot.interval_secs, 300);
+    assert_eq!(rot.interval_secs, 1800);
     assert_eq!(rot.last_index, -1);
 
     let max = 30u64 * 24 * 3600;
@@ -840,6 +885,10 @@ fn proxy_rotation_config_defaults_and_import_normalisation() {
     assert_eq!(rot.last_index, 1);
     assert_eq!(rot.last_profile, "P1");
     assert_eq!(rot.last_ip, "1.2.3.4");
+    // Reuse cooldown is one full pass through the exit pool: 20 exits every
+    // 30 minutes = 10 hours, not a 24h lockout.
+    assert_eq!(rotation_cooldown_secs(20, 1800), 10 * 3600);
+    assert_eq!(rotation_cooldown_secs(2, 60), 120);
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -877,6 +926,39 @@ fn public_ip_via_mock_http_and_socks5_proxies() {
         "dead proxy took {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn proxy_timeout_errors_are_readable_and_classified() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            std::thread::sleep(Duration::from_secs(2));
+            drop(stream);
+        }
+    });
+    let started = Instant::now();
+    let err = fetch_public_ip_via_proxy(
+        "socks5",
+        "127.0.0.1",
+        port,
+        "user",
+        "pass",
+        Duration::from_millis(300),
+    )
+    .unwrap_err();
+    assert!(err.contains("timed out"), "{err}");
+    assert!(!err.contains("os error 11"), "{err}");
+    assert!(is_transport_proxy_error(&err), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    // HTTP status replies from an echo service mean the tunnel worked, so an
+    // endpoint failure must not be inferred from them; auth rejections are
+    // profile-specific too.
+    assert!(!is_transport_proxy_error(
+        "public IP check failed via socks5://127.0.0.1:9050: api.ipify.org: HTTP 403 from api.ipify.org/"
+    ));
+    assert!(!is_transport_proxy_error("SOCKS5 auth failed"));
 }
 
 #[test]

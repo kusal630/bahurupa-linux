@@ -15,15 +15,79 @@ use std::time::Duration;
 pub struct Category {
     pub id: &'static str,
     pub name: &'static str,
+    pub description: &'static str,
     pub default: bool,
     pub format: &'static str,
     pub source: &'static str,
 }
 
+/// Selectable public blocklists shown as "Add" presets in the app. Sources
+/// are small/medium popular lists that don't require an account and are
+/// reachable on typical filtered campus networks (GitHub raw / OISD / etc.).
+#[derive(Debug, Clone, Copy)]
+pub struct Preset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub url: &'static str,
+}
+
+pub const PRESETS: &[Preset] = &[
+    Preset {
+        id: "hagezi-pro-mini",
+        name: "HaGeZi PRO mini",
+        description: "Ads, trackers, telemetry, malware, phishing and scam domains (recommended balanced list).",
+        url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro.mini.txt",
+    },
+    Preset {
+        id: "hagezi-tif-mini",
+        name: "HaGeZi Threat Intelligence mini",
+        description: "Malware, phishing, scam and command-and-control domains from threat intelligence feeds.",
+        url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.mini.txt",
+    },
+    Preset {
+        id: "phishing-army",
+        name: "Phishing Army",
+        description: "Community phishing domain blocklist aggregated from PhishTank, OpenPhish, CERT.PL and others.",
+        url: "https://phishing.army/download/phishing_army_blocklist_extended.txt",
+    },
+    Preset {
+        id: "hagezi-nsfw",
+        name: "HaGeZi NSFW",
+        description: "Adult content domains (wildcard/domain list).",
+        url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/nsfw.txt",
+    },
+    Preset {
+        id: "hagezi-social",
+        name: "HaGeZi Social",
+        description: "Social media and networking domains.",
+        url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/social.txt",
+    },
+    Preset {
+        id: "hagezi-gambling-mini",
+        name: "HaGeZi Gambling mini",
+        description: "Gambling and betting domains.",
+        url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/gambling.mini.txt",
+    },
+    Preset {
+        id: "oisd-big",
+        name: "OISD Big",
+        description: "Popular comprehensive ads, tracking and malicious-domain blocklist.",
+        url: "https://big.oisd.nl/domainswild",
+    },
+    Preset {
+        id: "stevenblack-fakenews",
+        name: "StevenBlack Fake News",
+        description: "Fake news and clickbait domains.",
+        url: "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/fakenews-only/hosts",
+    },
+];
+
 pub const CATEGORIES: &[Category] = &[
     Category {
         id: "ads",
         name: "Ads",
+        description: "Ad networks and advertising domains (StevenBlack unified hosts).",
         default: true,
         format: "hosts",
         source: "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
@@ -31,6 +95,7 @@ pub const CATEGORIES: &[Category] = &[
     Category {
         id: "malware",
         name: "Malware & phishing",
+        description: "Malware, ransomware and phishing hostnames (Spam404).",
         default: true,
         format: "domains",
         source: "https://raw.githubusercontent.com/Spam404/lists/master/main-blacklist.txt",
@@ -38,6 +103,7 @@ pub const CATEGORIES: &[Category] = &[
     Category {
         id: "tracking",
         name: "Trackers & telemetry",
+        description: "Analytics, tracking and telemetry endpoints (AdGuard).",
         default: true,
         format: "adblock",
         source: "https://raw.githubusercontent.com/AdguardTeam/AdguardFilters/master/SpywareFilter/sections/tracking_servers.txt",
@@ -45,6 +111,7 @@ pub const CATEGORIES: &[Category] = &[
     Category {
         id: "social",
         name: "Social media",
+        description: "Social networking and messaging domains (StevenBlack social list).",
         default: false,
         format: "hosts",
         source: "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/social-only/hosts",
@@ -52,6 +119,7 @@ pub const CATEGORIES: &[Category] = &[
     Category {
         id: "gambling",
         name: "Gambling",
+        description: "Gambling, casino and betting domains (StevenBlack gambling list).",
         default: false,
         format: "hosts",
         source: "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/gambling-only/hosts",
@@ -59,6 +127,7 @@ pub const CATEGORIES: &[Category] = &[
     Category {
         id: "adult",
         name: "Adult content",
+        description: "Adult/pornographic domains (StevenBlack porn list).",
         default: false,
         format: "hosts",
         source: "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/porn-only/hosts",
@@ -66,6 +135,7 @@ pub const CATEGORIES: &[Category] = &[
     Category {
         id: "crypto",
         name: "Crypto miners",
+        description: "Browser mining and cryptojacking scripts/domains (AdGuard).",
         default: false,
         format: "adblock",
         source: "https://raw.githubusercontent.com/AdguardTeam/AdguardFilters/master/BaseFilter/sections/cryptominers.txt",
@@ -170,7 +240,17 @@ pub fn normalise(domain: &str) -> Option<String> {
         }
     }
     d = d.trim_end_matches('^').trim_end_matches('/').to_string();
-    d = d.split('$').next().unwrap_or("").split('|').next().unwrap_or("").trim_matches('.').to_string();
+    d = d
+        .split('$')
+        .next()
+        .unwrap_or("")
+        .split('|')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('^')
+        .trim_end_matches('/')
+        .trim_matches('.')
+        .to_string();
     if d.is_empty()
         || d.len() > 253
         || d.contains('/')
@@ -187,11 +267,16 @@ pub fn normalise(domain: &str) -> Option<String> {
 pub fn parse_list(text: &str, fmt: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('!') || line.starts_with('[') {
+        let raw = raw.trim();
+        if raw.is_empty() || raw.starts_with('#') || raw.starts_with('!') || raw.starts_with('[') {
             continue;
         }
-        if line.starts_with("@@") {
+        let line = if fmt == "adblock" {
+            raw
+        } else {
+            raw.split('#').next().unwrap_or(raw).trim()
+        };
+        if line.is_empty() || line.starts_with("@@") {
             continue;
         }
         let domain: Option<&str> = if fmt == "hosts" {
@@ -240,6 +325,48 @@ fn return_domain(out: &mut HashSet<String>, domain: &str) {
             out.insert(norm);
         }
     }
+}
+
+/// Parse a custom list without requiring the user to specify a format: detect
+/// hosts files (`0.0.0.0 domain`), Adblock-style `||domain^`, wildcard
+/// `*.domain` and plain domain lists. This makes preset and pasted URL lists
+/// work regardless of source format.
+pub fn parse_auto(text: &str) -> HashSet<String> {
+    let mut hosts_like = 0usize;
+    let mut adblock_like = 0usize;
+    let mut plain_like = 0usize;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') || line.starts_with('[') {
+            continue;
+        }
+        let clean = line.split('#').next().unwrap_or(line).trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = clean.split_whitespace().collect();
+        if parts.len() >= 2 && looks_ip(parts[0]) {
+            hosts_like += 1;
+        } else if clean.starts_with("||") || clean.starts_with("@@") {
+            adblock_like += 1;
+        } else if clean.contains('.') && !clean.contains(' ') && !clean.contains('\t') {
+            plain_like += 1;
+        }
+    }
+    // Plain/wildcard lists parse correctly through the `domains` path; hosts
+    // lists through `hosts`; Adblock-style lists through `adblock`. Unioning
+    // the appropriate parsers handles mixed lists (e.g. comments + rules).
+    let mut out = HashSet::new();
+    if hosts_like > 0 {
+        out.extend(parse_list(text, "hosts"));
+    }
+    if adblock_like > 0 || plain_like > 0 {
+        out.extend(parse_list(text, "adblock"));
+    }
+    if out.is_empty() {
+        out.extend(parse_list(text, "domains"));
+    }
+    out
 }
 
 fn walk_hit(name: &str, table: &HashSet<String>) -> bool {
@@ -337,7 +464,7 @@ impl BlocklistManager {
         for cid in custom_ids {
             let path = self.cache_dir.join(format!("custom-{cid}.txt"));
             if let Ok(text) = std::fs::read_to_string(&path) {
-                let domains = parse_list(&text, "domains");
+                let domains = parse_auto(&text);
                 let count = domains.len();
                 g.custom.insert(cid.clone(), domains);
                 g.meta.entry(cid).or_default().count = count;
@@ -382,6 +509,24 @@ impl BlocklistManager {
         }
     }
 
+    pub fn category_count(&self, id: &str) -> usize {
+        let g = self.inner.lock().unwrap();
+        g.meta
+            .get(id)
+            .map(|m| m.count)
+            .or_else(|| g.categories.get(id).map(|s| s.len()))
+            .unwrap_or(0)
+    }
+
+    pub fn custom_count(&self, id: &str) -> usize {
+        let g = self.inner.lock().unwrap();
+        g.meta
+            .get(id)
+            .map(|m| m.count)
+            .or_else(|| g.custom.get(id).map(|s| s.len()))
+            .unwrap_or(0)
+    }
+
     pub fn refresh_category(&self, cat_id: &str) -> Result<Value, String> {
         let cat = CATEGORIES
             .iter()
@@ -422,7 +567,7 @@ impl BlocklistManager {
         match http_client::fetch(url, "rethinkd/0.2", Duration::from_secs(25), 32 * 1024 * 1024) {
             Ok(raw) => {
                 let text = String::from_utf8_lossy(&raw).to_string();
-                let domains = parse_list(&text, "domains");
+                let domains = parse_auto(&text);
                 let _ = std::fs::write(self.cache_dir.join(format!("custom-{cid}.txt")), &text);
                 let mut g = self.inner.lock().unwrap();
                 g.meta.insert(
@@ -497,7 +642,8 @@ impl BlocklistManager {
                 .map(|m| m.count)
                 .unwrap_or_else(|| g.categories.get(cat.id).map(|s| s.len()).unwrap_or(0));
             categories.push(json!({
-                "id": cat.id, "name": cat.name, "source": cat.source,
+                "id": cat.id, "name": cat.name, "description": cat.description,
+                "source": cat.source,
                 "enabled": g.enabled_categories.contains(cat.id),
                 "domains": count,
                 "last_error": meta.and_then(|m| m.last_error.clone()),
@@ -507,16 +653,54 @@ impl BlocklistManager {
         let mut custom_ids: Vec<String> = g.custom.keys().chain(g.enabled_custom.iter()).cloned().collect();
         custom_ids.sort();
         custom_ids.dedup();
+        // Presets are matched against configured custom list URLs so the UI
+        // can show an Added state even after reloading the app or daemon.
+        let mut custom_by_url: HashMap<String, (String, bool, bool)> = HashMap::new();
+        for cid in &custom_ids {
+            if let Some(meta) = g.meta.get(cid) {
+                let enabled = g.enabled_custom.contains(cid);
+                let downloaded = g.custom.contains_key(cid);
+                if !meta.url.is_empty() {
+                    custom_by_url.insert(meta.url.clone(), (cid.clone(), enabled, downloaded));
+                }
+            }
+        }
         let custom: Vec<Value> = custom_ids
             .iter()
             .map(|cid| {
                 let meta = g.meta.get(cid);
+                let url = meta.map(|m| m.url.clone()).unwrap_or_default();
+                let preset_name = PRESETS
+                    .iter()
+                    .find(|p| p.url == url)
+                    .map(|p| p.name);
                 json!({
                     "id": cid,
-                    "url": meta.map(|m| m.url.clone()).unwrap_or_default(),
+                    "name": preset_name,
+                    "url": url,
                     "enabled": g.enabled_custom.contains(cid),
                     "domains": meta.map(|m| m.count).unwrap_or_else(|| g.custom.get(cid).map(|s| s.len()).unwrap_or(0)),
                     "last_error": meta.and_then(|m| m.last_error.clone())
+                })
+            })
+            .collect();
+        let presets: Vec<Value> = PRESETS
+            .iter()
+            .map(|p| {
+                let entry = custom_by_url.get(p.url);
+                json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "description": p.description,
+                    "url": p.url,
+                    "added": entry.is_some(),
+                    "custom_id": entry.map(|e| e.0.clone()),
+                    "enabled": entry.map(|e| e.1).unwrap_or(false),
+                    "domains": entry
+                        .and_then(|e| g.meta.get(&e.0))
+                        .map(|m| m.count)
+                        .unwrap_or(0),
+                    "downloaded": entry.map(|e| e.2).unwrap_or(false)
                 })
             })
             .collect();
@@ -530,6 +714,7 @@ impl BlocklistManager {
         json!({
             "categories": categories,
             "custom": custom,
+            "presets": presets,
             "totals": {
                 "domains": total,
                 "enabled": g.enabled_categories.len() + g.enabled_custom.len() + 1

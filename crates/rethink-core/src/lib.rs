@@ -15,6 +15,7 @@ pub mod geo;
 pub mod http_client;
 pub mod proxy;
 pub mod util;
+pub mod wireguard;
 
 pub use activity::Activity;
 pub use bypass::BypassManager;

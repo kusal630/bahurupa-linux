@@ -113,15 +113,30 @@ pub fn proxy_rules(
     exempt_uid: u32,
     bypass_lan: bool,
     exempt_cidrs: &[String],
+    exempt_uids: &[u32],
     family: u8,
 ) -> Vec<Vec<String>> {
-    let mut rules: Vec<Vec<String>> = vec![
-        vec![
-            "-m".into(), "owner".into(), "--uid-owner".into(), exempt_uid.to_string(),
-            "-j".into(), "RETURN".into(),
-        ],
-        vec!["-o".into(), "lo".into(), "-j".into(), "RETURN".into()],
-    ];
+    let mut rules: Vec<Vec<String>> = vec![vec![
+        "-m".into(),
+        "owner".into(),
+        "--uid-owner".into(),
+        exempt_uid.to_string(),
+        "-j".into(),
+        "RETURN".into(),
+    ]];
+    for uid in exempt_uids {
+        if *uid != exempt_uid && !rules.iter().any(|r| r.iter().any(|x| x == &uid.to_string())) {
+            rules.push(vec![
+                "-m".into(),
+                "owner".into(),
+                "--uid-owner".into(),
+                uid.to_string(),
+                "-j".into(),
+                "RETURN".into(),
+            ]);
+        }
+    }
+    rules.push(vec!["-o".into(), "lo".into(), "-j".into(), "RETURN".into()]);
     if bypass_lan {
         for net in if family == 6 { PRIVATE_V6 } else { PRIVATE_V4 } {
             rules.push(vec!["-d".into(), (*net).into(), "-j".into(), "RETURN".into()]);
@@ -468,6 +483,7 @@ impl Firewall {
                     own_uid,
                     conf.proxy.bypass_lan,
                     &conf.proxy.exempt_cidrs,
+                    &conf.proxy.exempt_uids,
                     family,
                 ) {
                     let mut argv: Vec<String> = vec![

@@ -385,6 +385,12 @@ pub fn install_system(enable: bool, plan_only: bool) -> i32 {
                         .output();
                     match restart {
                         Ok(r) if r.status.success() => {
+                            if let Some((_, _, Some(home))) = invoking_user() {
+                                let _ = Command::new(&systemctl)
+                                    .args(["--user", "disable", "--now", UNIT_NAME])
+                                    .output();
+                                remove_user_autostart_files(&home);
+                            }
                             println!("rethinkd: installed {} and enabled {UNIT_NAME} for boot", service_bin.display());
                         }
                         Ok(r) => {
@@ -417,6 +423,48 @@ pub fn install_system(enable: bool, plan_only: bool) -> i32 {
     0
 }
 
+fn system_service_active() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    Command::new("systemctl")
+        .args(["is-active", "--quiet", UNIT_NAME])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn system_service_enabled() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    for candidate in [
+        "/etc/systemd/system/multi-user.target.wants/rethinkd.service",
+        "/etc/systemd/system/default.target.wants/rethinkd.service",
+        "/etc/systemd/system/graphical.target.wants/rethinkd.service",
+        "/lib/systemd/system/multi-user.target.wants/rethinkd.service",
+        "/usr/lib/systemd/system/multi-user.target.wants/rethinkd.service",
+    ] {
+        if Path::new(candidate).exists() {
+            return true;
+        }
+    }
+    which("systemctl")
+        .map(|systemctl| {
+            Command::new(systemctl)
+                .args(["is-enabled", "--quiet", UNIT_NAME])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
+fn remove_user_autostart_files(home: &Path) {
+    let _ = fs::remove_file(home.join(".config/systemd/user").join(UNIT_NAME));
+    let _ = fs::remove_file(home.join(".config/autostart/rethink-root-daemon.desktop"));
+}
+
 /// Enable a per-user login autostart (standard/unprivileged mode). Uses a
 /// systemd user unit when available, with an XDG autostart fallback.
 pub fn install_user_autostart(bin: &Path, config: &Path, enable: bool, plan_only: bool) -> Result<String, String> {
@@ -426,6 +474,31 @@ pub fn install_user_autostart(bin: &Path, config: &Path, enable: bool, plan_only
             "login autostart is only supported on Linux (systemd/XDG); start the daemon manually with `rethinkd --config {}`",
             config.display()
         ));
+    }
+    if enable && (system_service_active() || system_service_enabled()) {
+        // Never run a second per-user daemon alongside an active/enabled root
+        // system service: it would race for the API port and double firewall
+        // work. An explicitly disabled/stopped system unit does not block the
+        // standard-mode fallback.
+        let active = system_service_active();
+        let user_unit = home_dir().map(|h| h.join(".config/systemd/user").join(UNIT_NAME));
+        if let Some(user_unit) = &user_unit {
+            if user_unit.is_file() || home_dir().map(|h| h.join(".config/autostart/rethink-root-daemon.desktop").is_file()).unwrap_or(false) {
+                if let Some(systemctl) = which("systemctl") {
+                    let _ = Command::new(&systemctl)
+                        .args(["--user", "disable", "--now", UNIT_NAME])
+                        .output();
+                }
+                if let Some(home) = home_dir() {
+                    remove_user_autostart_files(&home);
+                }
+            }
+        }
+        return Ok(if active {
+            "root system service rethinkd.service is active; per-user autostart is not needed".to_string()
+        } else {
+            "root system service rethinkd.service is already installed; per-user autostart skipped (start the root service instead)".to_string()
+        });
     }
     if plan_only {
         let base = home_dir()

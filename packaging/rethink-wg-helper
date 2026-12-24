@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# rethink-wg-helper — install the pinned userspace WireGuard helper used by
+# Rethink Root's WireGuard .conf import feature.
+#
+# WireGuard profiles imported in the app/API/CLI are validated and stored as
+# sanitized wireproxy configs under the daemon's private wireguard directory.
+# This helper downloads the pinned MIT-licensed `wireproxy` release (SHA-256
+# verified) into /usr/lib/rethinkd/wireproxy, where the root rethinkd service
+# launches one short-lived loopback SOCKS5 process per active profile.
+set -euo pipefail
+
+VERSION="1.1.3"
+URL="https://github.com/windtf/wireproxy/releases/download/v${VERSION}/wireproxy_linux_amd64.tar.gz"
+# SHA-256 of the pinned release tarball (update together with VERSION/URL).
+TARBALL_SHA256="e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c"
+INSTALL_DIR="/usr/lib/rethinkd"
+INSTALL_BIN="${INSTALL_DIR}/wireproxy"
+
+usage() {
+  cat <<'EOF'
+USAGE:
+  rethink-wg-helper install      download + verify wireproxy and install it for rethinkd
+  rethink-wg-helper status       show helper path/version and whether rethinkd can find it
+  rethink-wg-helper uninstall    remove the installed wireproxy helper
+  rethink-wg-helper --help
+
+Run `sudo rethink-wg-helper install` once. Rethink Root then imports WireGuard
+.conf files through the API/app/CLI (`rethinkctl proxy-import-wg file.conf`)
+without needing a system WireGuard kernel interface or root for each tunnel.
+EOF
+}
+
+is_root() {
+  [ "$(id -u)" -eq 0 ]
+}
+
+find_helper() {
+  for candidate in \
+    "${RETHINK_WIREPROXY:-}" \
+    /usr/lib/rethinkd/wireproxy \
+    /var/lib/rethinkd/wireproxy \
+    /usr/local/lib/rethinkd/wireproxy \
+    /usr/local/bin/wireproxy \
+    /usr/bin/wireproxy; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  if command -v wireproxy >/dev/null 2>&1; then
+    command -v wireproxy
+    return 0
+  fi
+  return 1
+}
+
+cmd_install() {
+  if [ "$(uname -s)" != "Linux" ]; then
+    echo "rethink-wg-helper: wireproxy helper installation is only supported on Linux" >&2
+    exit 1
+  fi
+  if [ "$(uname -m)" != "x86_64" ]; then
+    echo "rethink-wg-helper: pinned wireproxy release is linux_amd64 (x86_64); this host is $(uname -m)" >&2
+    exit 1
+  fi
+  if ! is_root; then
+    echo "rethink-wg-helper: run with sudo (writes ${INSTALL_BIN}, read by the root rethinkd service)" >&2
+    exit 1
+  fi
+  if [ -x "$INSTALL_BIN" ] && [ "${1:-}" != "--force" ]; then
+    echo "rethink-wg-helper: already installed at ${INSTALL_BIN} (use --force to reinstall)"
+    return 0
+  fi
+  command -v curl >/dev/null || { echo "rethink-wg-helper: curl is required" >&2; exit 1; }
+  command -v sha256sum >/dev/null || { echo "rethink-wg-helper: sha256sum is required" >&2; exit 1; }
+  command -v tar >/dev/null || { echo "rethink-wg-helper: tar is required" >&2; exit 1; }
+
+  TMPDIR="$(mktemp -d)"
+  trap 'rm -rf "$TMPDIR"' EXIT
+  echo "Downloading wireproxy v${VERSION}…"
+  curl -fsSL --retry 2 --connect-timeout 15 -o "$TMPDIR/wireproxy.tar.gz" "$URL"
+  actual="$(sha256sum "$TMPDIR/wireproxy.tar.gz" | awk '{print $1}')"
+  if [ "$actual" != "$TARBALL_SHA256" ]; then
+    echo "rethink-wg-helper: SHA-256 mismatch for wireproxy tarball" >&2
+    echo "  expected ${TARBALL_SHA256}" >&2
+    echo "  actual   ${actual}" >&2
+    exit 1
+  fi
+  tar --no-same-owner -xzf "$TMPDIR/wireproxy.tar.gz" -C "$TMPDIR"
+  if [ ! -f "$TMPDIR/wireproxy" ]; then
+    echo "rethink-wg-helper: tarball did not contain wireproxy" >&2
+    exit 1
+  fi
+  if ! install -d -m 0755 "$INSTALL_DIR" 2>/dev/null; then
+    # The hardened rethinkd service mounts /usr read-only; fall back to its
+    # writable state directory, which helper_binary() also searches.
+    INSTALL_DIR="/var/lib/rethinkd"
+    INSTALL_BIN="${INSTALL_DIR}/wireproxy"
+    install -d -m 0700 "$INSTALL_DIR"
+  fi
+  install -m 0755 "$TMPDIR/wireproxy" "$INSTALL_BIN.tmp"
+  mv -f "$INSTALL_BIN.tmp" "$INSTALL_BIN"
+  echo "Installed ${INSTALL_BIN} (wireproxy v${VERSION}, SHA-256 verified)"
+  echo "Import a WireGuard profile with: rethinkctl proxy-import-wg <file.conf> [--activate]"
+}
+
+cmd_status() {
+  if path="$(find_helper)"; then
+    echo "helper: ${path}"
+    maybe_ver="$("$path" --version 2>/dev/null | head -n1 || true)"
+    if [ -n "$maybe_ver" ]; then
+      echo "version: ${maybe_ver}"
+    fi
+    echo "available: yes"
+    if [ -S /run/systemd/private ] || [ -d /run/systemd/system ]; then
+      if command -v systemctl >/dev/null 2>&1; then
+        active="$(systemctl is-active rethinkd.service 2>/dev/null || true)"
+        if [ -n "$active" ]; then
+          echo "rethinkd.service: ${active}"
+        fi
+      fi
+    fi
+  else
+    echo "helper: not installed"
+    echo "available: no"
+    echo "install with: sudo rethink-wg-helper install"
+    return 1
+  fi
+}
+
+cmd_uninstall() {
+  if ! is_root; then
+    echo "rethink-wg-helper: run with sudo to remove ${INSTALL_BIN}" >&2
+    exit 1
+  fi
+  rm -f "$INSTALL_BIN" "$INSTALL_BIN.tmp"
+  echo "Removed ${INSTALL_BIN}"
+  echo "Existing imported WireGuard profiles stay saved; their helpers will report wireproxy missing until reinstalled."
+}
+
+case "${1:-status}" in
+  install)
+    shift || true
+    cmd_install "$@"
+    ;;
+  status)
+    cmd_status
+    ;;
+  uninstall|remove)
+    cmd_uninstall
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    echo "rethink-wg-helper: unknown command: $1" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

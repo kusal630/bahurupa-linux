@@ -3,17 +3,23 @@
 use rethink_core::activity::Activity;
 use rethink_core::blocklists::{normalise, BlocklistManager, CATEGORIES};
 use rethink_core::bypass::{ProbeResult, BypassManager};
-use rethink_core::config::{random_token, ConfigStore, ProxyProfile, BLOCK_MODES, MODES};
+use rethink_core::config::{
+    random_token, rotation_cooldown_secs, BypassRollback, ConfigStore, ProxyProfile,
+    RotationRecord, BLOCK_MODES, MODES,
+};
 use rethink_core::dns::server::{DnsHooks, DnsServer};
 use rethink_core::dns::upstream::{system_nameservers, Upstream};
 use rethink_core::dns::wire::qtype_name;
 use rethink_core::firewall::{discover_apps, Firewall};
 use rethink_core::geo::Geo;
 use rethink_core::proxy::{
-    fetch_public_ip_direct, fetch_public_ip_via_proxy, parse_proxies, profiles_contain, verify_tunnel,
-    TransparentProxy,
+    fetch_public_ip_direct, fetch_public_ip_via_proxy, is_transport_proxy_error, parse_proxies,
+    profiles_contain, verify_tunnel, TransparentProxy,
 };
 use rethink_core::util::{euid, has_admin_privileges, has_capability, has_kernel_firewall, kernel_release, now_secs, os_name};
+use rethink_core::wireguard::{self, WireGuardManager};
+use std::collections::HashMap;
+use std::path::Path;
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +37,8 @@ pub struct Daemon {
     pub firewall: Arc<Firewall>,
     pub proxy: Arc<TransparentProxy>,
     pub bypass: Arc<BypassManager>,
+    pub wireguard: WireGuardManager,
+    pub wg_dir: PathBuf,
     pub dns: Mutex<Option<DnsServer>>,
     pub last_proxy_test: Mutex<Option<Value>>,
     pub public_ip: Mutex<Option<Value>>,
@@ -43,6 +51,10 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn new(config_path: PathBuf, dry_run: bool, verbose: bool) -> Arc<Self> {
+        let wg_dir = config_path
+            .parent()
+            .map(|p| p.join("wireguard"))
+            .unwrap_or_else(|| PathBuf::from("wireguard"));
         let cfg = Arc::new(ConfigStore::new(config_path.clone(), None));
         let data_dir: PathBuf = if config_path.starts_with("/etc/") {
             PathBuf::from("/var/lib/rethinkd")
@@ -71,6 +83,8 @@ impl Daemon {
             firewall,
             proxy,
             bypass,
+            wireguard: WireGuardManager::new(),
+            wg_dir,
             dns: Mutex::new(None),
             last_proxy_test: Mutex::new(None),
             public_ip: Mutex::new(None),
@@ -94,8 +108,53 @@ impl Daemon {
         self.blocklists.load_cache();
         self.reconfigure_blocklists();
         self.configure_upstream_from_cfg();
+        // Background-fetch any missing blocklists once the real daemon starts
+        // (dry-run/tests never touch the network). Fresh installs get usable
+        // category counts without requiring a manual refresh first.
+        if !self.dry_run
+            && std::env::var("RETHINK_NO_BLOCKLIST_AUTOREFRESH").ok().as_deref() != Some("1")
+        {
+            let startup_conf = self.cfg.snapshot();
+            let need = CATEGORIES
+                .iter()
+                .any(|c| self.blocklists.category_count(c.id) == 0)
+                || startup_conf
+                    .blocklists
+                    .custom
+                    .iter()
+                    .any(|e| self.blocklists.custom_count(&e.id) == 0);
+            if need {
+                let cfg = self.cfg.clone();
+                let mgr = self.blocklists.clone();
+                std::thread::spawn(move || {
+                    let _ = refresh_lists(&cfg, &mgr, true);
+                });
+            }
+        }
         if self.cfg.snapshot().dns.enabled {
             self.start_dns();
+        }
+        let conf = self.cfg.snapshot();
+        if conf.proxy.enabled {
+            if let Err(err) = self.ensure_active_wireguard() {
+                eprintln!("wireguard: {err}");
+            }
+            let active_wg = conf
+                .proxy
+                .profiles
+                .iter()
+                .find(|p| p.wireguard && profile_matches_active(&conf.proxy, p))
+                .cloned();
+            if let Some(p) = active_wg {
+                if let Err(err) = self.verify_wireguard_profile(&p) {
+                    eprintln!("wireguard: {err}");
+                    self.wireguard.stop(&p.wg_id);
+                    let _ = self.cfg.update(|c| c.proxy.enabled = false);
+                    eprintln!(
+                        "proxy: disabled because its WireGuard tunnel is unreachable on this network (protection/DNS stays on)"
+                    );
+                }
+            }
         }
         if let Err(err) = self.firewall.apply() {
             eprintln!("firewall: not applied ({err})");
@@ -114,8 +173,68 @@ impl Daemon {
 
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.wireguard.stop_all();
         self.stop_dns();
         self.proxy.stop();
+    }
+
+    /// Ensure the helper process backing the currently active WireGuard
+    /// profile is running (no-op for non-WireGuard proxies).
+    fn ensure_active_wireguard(&self) -> Result<(), String> {
+        let conf = self.cfg.snapshot();
+        let Some(profile) = conf
+            .proxy
+            .profiles
+            .iter()
+            .find(|p| profile_matches_active(&conf.proxy, p))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        if !profile.wireguard {
+            return Ok(());
+        }
+        self.ensure_wireguard_profile(&profile)
+    }
+
+    fn ensure_wireguard_profile(&self, profile: &ProxyProfile) -> Result<(), String> {
+        if !profile.wireguard {
+            return Ok(());
+        }
+        let id = profile.wg_id.as_str();
+        if id.is_empty() {
+            return Err(format!("profile {} is missing its WireGuard id", profile.name));
+        }
+        let path = wireguard::config_path(&self.wg_dir, id)?;
+        self.wireguard.ensure(id, &path, profile.port)
+    }
+
+    /// Start a WireGuard profile's userspace helper and prove the tunnel
+    /// actually carries traffic (public-IP fetch through the loopback SOCKS5
+    /// listener). A helper can listen locally even when the provider endpoint
+    /// is blocked by a firewall (for example FortiGate blocking WireGuard UDP),
+    /// so the listener alone is not enough to safely switch exits.
+    fn verify_wireguard_profile(&self, profile: &ProxyProfile) -> Result<String, String> {
+        if !profile.wireguard {
+            return Ok(String::new());
+        }
+        self.ensure_wireguard_profile(profile)?;
+        fetch_public_ip_via_proxy(
+            &profile.kind,
+            &profile.host,
+            profile.port,
+            &profile.username,
+            &profile.password,
+            Duration::from_secs(8),
+        )
+        .map_err(|err| {
+            format!(
+                "WireGuard profile “{}” did not pass traffic through its tunnel ({err}). \
+                 This network/firewall may block WireGuard UDP or the provider endpoint; the previously active exit was kept. \
+                 On Fortinet/college Wi-Fi use the Cloudflare WARP MASQUE profile installed by rethink-warp-helper instead.",
+                if profile.name.is_empty() { "unnamed" } else { &profile.name }
+            )
+        })
     }
 
     fn configure_upstream_from_cfg(&self) {
@@ -369,6 +488,7 @@ impl Daemon {
         if item_id.is_empty() {
             return Err("expected {id, enabled}".into());
         }
+        let mut refresh_custom_url: Option<String> = None;
         if CATEGORIES.iter().any(|c| c.id == item_id) {
             self.cfg.update(|c| {
                 c.blocklists.categories.insert(item_id.to_string(), enabled);
@@ -377,11 +497,33 @@ impl Daemon {
             self.cfg.update(|c| {
                 if let Some(entry) = c.blocklists.custom.iter_mut().find(|e| e.id == item_id) {
                     entry.enabled = enabled;
+                    refresh_custom_url = Some(entry.url.clone());
                 }
             })?;
         }
         self.blocklists.set_enabled(item_id, enabled);
         self.reconfigure_blocklists();
+        // Enabling an empty list/list category should fetch it immediately in
+        // the background so the UI count populates without a manual refresh.
+        if enabled {
+            if CATEGORIES.iter().any(|c| c.id == item_id) {
+                if self.blocklists.category_count(item_id) == 0 {
+                    let mgr = self.blocklists.clone();
+                    let cid = item_id.to_string();
+                    std::thread::spawn(move || {
+                        let _ = mgr.refresh_category(&cid);
+                    });
+                }
+            } else if let Some(url) = refresh_custom_url {
+                if self.blocklists.custom_count(item_id) == 0 {
+                    let mgr = self.blocklists.clone();
+                    let cid = item_id.to_string();
+                    std::thread::spawn(move || {
+                        let _ = mgr.refresh_custom(&cid, &url);
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -389,6 +531,29 @@ impl Daemon {
         let url = url.trim();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err("url must be http(s)".into());
+        }
+        if url.len() > 2048 {
+            return Err("url is too long".into());
+        }
+        // Adding the same presets/list twice reuses the saved entry instead of
+        // creating duplicate custom lists.
+        if let Some(existing) = self
+            .cfg
+            .snapshot()
+            .blocklists
+            .custom
+            .iter()
+            .find(|e| e.url == url)
+            .cloned()
+        {
+            if existing.enabled != enabled {
+                self.set_blocklist(&existing.id, enabled)?;
+            }
+            if self.blocklists.custom_count(&existing.id) == 0 {
+                let _ = self.blocklists.refresh_custom(&existing.id, url);
+            }
+            self.reconfigure_blocklists();
+            return Ok(existing.id);
         }
         let cid = random_token(4);
         self.cfg.update(|c| {
@@ -416,23 +581,23 @@ impl Daemon {
     }
 
     pub fn refresh_blocklists(&self) -> Value {
-        let conf = self.cfg.snapshot();
-        let mut total_domains = 0usize;
-        let mut total_categories = 0usize;
-        for cat in CATEGORIES {
-            if conf.blocklists.categories.get(cat.id).copied().unwrap_or(cat.default) {
-                if let Ok(result) = self.blocklists.refresh_category(cat.id) {
-                    total_domains += result.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    total_categories += 1;
-                }
-            }
-        }
-        for entry in &conf.blocklists.custom {
-            let result = self.blocklists.refresh_custom(&entry.id, &entry.url);
-            total_domains += result.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        }
+        let out = refresh_lists(&self.cfg, &self.blocklists, false);
         self.reconfigure_blocklists();
-        json!({"ok": true, "categories": total_categories, "domains": total_domains})
+        out
+    }
+
+    /// Trigger a full blocklist refresh in the background so the UI/API
+    /// request returns immediately; polling `/api/blocklists` shows updates.
+    pub fn start_blocklist_refresh(&self) -> Value {
+        if self.dry_run {
+            return json!({"ok": true, "started": false, "categories": 0, "domains": 0});
+        }
+        let cfg = self.cfg.clone();
+        let mgr = self.blocklists.clone();
+        std::thread::spawn(move || {
+            let _ = refresh_lists(&cfg, &mgr, false);
+        });
+        json!({"ok": true, "started": true})
     }
 
     pub fn dns_status(&self) -> Value {
@@ -492,6 +657,9 @@ impl Daemon {
                     "port": p.port,
                     "username": p.username,
                     "password_set": !p.password.is_empty(),
+                    "wireguard": p.wireguard,
+                    "wg_id": p.wg_id,
+                    "country": p.country,
                     "active": current && proxy.enabled,
                     "selected": current,
                 })
@@ -516,6 +684,25 @@ impl Daemon {
         });
         let rot = &proxy.rotation;
         let interval = rot.interval_secs.max(1);
+        let cooldown = rotation_cooldown_secs(proxy.profiles.len(), interval);
+        let cycle_secs = interval.saturating_mul(proxy.profiles.len().max(1) as u64);
+        let now = now_secs();
+        let mut history_out: Vec<Value> = recent_rotation_history(&rot.history, now, cooldown)
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "ip": r.ip,
+                    "profile": r.profile,
+                    "profile_key": r.profile_key,
+                    "at": r.at,
+                    "cooldown_until": r.at + cooldown,
+                    "seen": r.ip.is_empty() || r.at <= now,
+                })
+            })
+            .collect();
+        history_out.sort_by(|a, b| {
+            b["at"].as_i64().unwrap_or(0).cmp(&a["at"].as_i64().unwrap_or(0))
+        });
         json!({
             "enabled": proxy.enabled,
             "type": proxy.kind,
@@ -527,6 +714,7 @@ impl Daemon {
             "bypass_lan": proxy.bypass_lan,
             "bypass_domains": proxy.bypass_domains,
             "exempt_cidrs": proxy.exempt_cidrs,
+            "exempt_uids": proxy.exempt_uids,
             "active": stats.get("active").cloned().unwrap_or(json!(0)),
             "relayed": stats.get("relayed").cloned().unwrap_or(json!(0)),
             "bypassed": stats.get("bypassed").cloned().unwrap_or(json!(0)),
@@ -547,7 +735,18 @@ impl Daemon {
                 "last_index": rot.last_index,
                 "last_profile": rot.last_profile,
                 "last_ip": rot.last_ip,
-                "last_error": rot.last_error
+                "last_error": rot.last_error,
+                "cooldown_secs": cooldown,
+                "cycle_secs": cycle_secs,
+                "cycle_minutes": (cycle_secs + 59) / 60,
+                "history_count": history_out.len(),
+                "history": history_out,
+            },
+            "wireguard": {
+                "helper": wireguard::helper_binary().map(|p| p.display().to_string()),
+                "available": self.wireguard.available(),
+                "running": self.wireguard.running_ids(),
+                "dir": self.wg_dir.display().to_string(),
             }
         })
     }
@@ -719,6 +918,24 @@ impl Daemon {
         } else {
             conf.proxy.rotation.next_at = 0;
         }
+        if conf.proxy.rotation.enabled && !self.cfg.snapshot().proxy.enabled {
+            let active_wg = conf
+                .proxy
+                .profiles
+                .iter()
+                .find(|p| p.wireguard && profile_matches_active(&conf.proxy, p))
+                .cloned();
+            if let Some(p) = active_wg {
+                let was_running = self.wireguard.is_running(&p.wg_id);
+                if let Err(err) = self.verify_wireguard_profile(&p) {
+                    if !was_running {
+                        self.wireguard.stop(&p.wg_id);
+                    }
+                    return Err(err);
+                }
+                self.wireguard.stop_except(Some(&p.wg_id));
+            }
+        }
         self.cfg.update(|c| *c = conf.clone())?;
         if activation_changed {
             self.apply_proxy();
@@ -739,6 +956,190 @@ impl Daemon {
                     "Auto-rotation disabled".to_string()
                 }),
             );
+        }
+        Ok(out)
+    }
+
+    /// Release one or more public IP/profile records from the rotation
+    /// cooldown history, optionally switching to the matching saved profile
+    /// immediately. Lets the user explicitly reuse a public IP that is still
+    /// inside the pool-reuse cooldown window.
+    pub fn release_rotation_cooldown(
+        &self,
+        payload: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        if self.rotation_busy.load(Ordering::SeqCst) {
+            return Err("A proxy rotation is already in progress".into());
+        }
+        let ip = payload
+            .get("ip")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let profile_key_filter = payload
+            .get("profile_key")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let profile_name_filter = payload
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let all = payload
+            .get("all")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let use_now = payload
+            .get("use")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let explicit_index = payload
+            .get("index")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        if !all
+            && ip.is_empty()
+            && profile_key_filter.is_none()
+            && profile_name_filter.is_none()
+            && explicit_index.is_none()
+        {
+            return Err(
+                "expected {ip} and/or {profile_key|profile|index}, or {all:true}".into(),
+            );
+        }
+        let conf = self.cfg.snapshot();
+        let profiles = conf.proxy.profiles.clone();
+        let index_key = if let Some(idx) = explicit_index {
+            let profile = profiles
+                .get(idx)
+                .ok_or_else(|| "profile index out of range".to_string())?;
+            Some(profile_key(profile))
+        } else {
+            None
+        };
+        let matches = |r: &RotationRecord| -> bool {
+            if !ip.is_empty() && r.ip != ip {
+                return false;
+            }
+            if let Some(pk) = profile_key_filter.as_deref() {
+                if r.profile_key != pk {
+                    return false;
+                }
+            }
+            if let Some(name) = profile_name_filter.as_deref() {
+                if r.profile != name && r.profile_key != name {
+                    return false;
+                }
+            }
+            if let Some(key) = index_key.as_deref() {
+                if r.profile_key != key {
+                    return false;
+                }
+            }
+            true
+        };
+        let mut target_idx: Option<usize> = explicit_index;
+        if target_idx.is_none() {
+            if let Some(filter) = profile_key_filter
+                .as_deref()
+                .or(profile_name_filter.as_deref())
+            {
+                target_idx = profiles
+                    .iter()
+                    .position(|p| profile_key(p) == filter || p.name == filter);
+            }
+        }
+        if target_idx.is_none() {
+            if let Some(key) = conf
+                .proxy
+                .rotation
+                .history
+                .iter()
+                .find(|r| matches(r) && !r.profile_key.is_empty())
+                .map(|r| r.profile_key.clone())
+            {
+                target_idx = profiles.iter().position(|p| profile_key(p) == key);
+            }
+        }
+        let mut released = 0usize;
+        self.cfg.update(|c| {
+            let before = c.proxy.rotation.history.len();
+            if all {
+                c.proxy.rotation.history.clear();
+                c.proxy.rotation.last_error.clear();
+            } else {
+                c.proxy.rotation.history.retain(|r| !matches(r));
+            }
+            released = before.saturating_sub(c.proxy.rotation.history.len());
+        })?;
+        if use_now {
+            let idx = target_idx.ok_or_else(|| {
+                format!(
+                    "released {released} cooldown record(s), but no saved proxy profile matches that IP/entry"
+                )
+            })?;
+            let profile_name = profiles[idx].name.clone();
+            if let Err(err) = self.use_proxy_profile(idx) {
+                return Err(format!(
+                    "released {released} cooldown record(s), but activating profile “{profile_name}” failed: {err}"
+                ));
+            }
+            let empty = Map::new();
+            let mut out = self.check_public_ip(&empty);
+            if let Some(o) = out.as_object_mut() {
+                o.insert("ok".into(), json!(true));
+                o.insert("released".into(), json!(released));
+                o.insert("used_index".into(), json!(idx));
+                o.insert("used_profile".into(), json!(profile_name));
+                let check_ok = o
+                    .get("public_ip")
+                    .and_then(|p| p.get("ip"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+                let observed = o
+                    .get("public_ip")
+                    .and_then(|p| p.get("ip"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let msg = if check_ok {
+                    format!(
+                        "Released cooldown ({released} record(s)) and switched to {profile_name} · public IP {observed}"
+                    )
+                } else {
+                    let err = o
+                        .get("public_ip")
+                        .and_then(|p| p.get("error"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown error");
+                    format!(
+                        "Released cooldown ({released} record(s)) and switched to {profile_name}, but the public-IP check failed: {err}"
+                    )
+                };
+                o.insert("message".into(), json!(msg));
+            }
+            return Ok(out);
+        }
+        let mut out = self.proxy_status();
+        if let Some(o) = out.as_object_mut() {
+            o.insert("ok".into(), json!(true));
+            o.insert("released".into(), json!(released));
+            if let Some(idx) = target_idx {
+                o.insert("profile_index".into(), json!(idx));
+                o.insert("profile_name".into(), json!(profiles[idx].name));
+            }
+            let msg = if all {
+                format!("Cleared all {released} rotation cooldown record(s)")
+            } else if released > 0 {
+                format!("Released {released} rotation cooldown record(s)")
+            } else {
+                "No matching rotation cooldown records were found".to_string()
+            };
+            o.insert("message".into(), json!(msg));
         }
         Ok(out)
     }
@@ -777,6 +1178,7 @@ impl Daemon {
         let profiles = conf.proxy.profiles.clone();
         let now = now_secs();
         let interval = conf.proxy.rotation.interval_secs.max(1);
+        let cooldown = rotation_cooldown_secs(profiles.len(), interval);
         let schedule_next = |c: &mut rethink_core::config::ConfigData| {
             c.proxy.rotation.last_at = now;
             c.proxy.rotation.next_at = if c.proxy.rotation.enabled {
@@ -816,6 +1218,9 @@ impl Daemon {
                 profiles.len() - 1
             }
         });
+        let anchor_profile = profiles.get(anchor).cloned();
+        // Only exits used within the current pool-cycle cooldown are considered.
+        let mut history = recent_rotation_history(&conf.proxy.rotation.history, now, cooldown);
         // Determine the IP currently used before we switch exits.
         let active_endpoint = format!("{}://{}:{}", conf.proxy.kind, conf.proxy.host, conf.proxy.port);
         let mut previous_ip: Option<String> = None;
@@ -832,8 +1237,14 @@ impl Daemon {
                 }
             }
         }
+        let mut failed_endpoints: HashMap<String, String> = HashMap::new();
         if previous_ip.is_none() {
             if conf.proxy.enabled && !conf.proxy.host.is_empty() && conf.proxy.port != 0 {
+                if let Some(anchor_p) = &anchor_profile {
+                    if let Err(err) = self.ensure_wireguard_profile(anchor_p) {
+                        eprintln!("wireguard: {err}");
+                    }
+                }
                 match fetch_public_ip_via_proxy(
                     &conf.proxy.kind,
                     &conf.proxy.host,
@@ -853,33 +1264,41 @@ impl Daemon {
                         }));
                         previous_ip = Some(ip);
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        if is_transport_proxy_error(&err) {
+                            failed_endpoints.insert(
+                                endpoint_key_for(
+                                    &conf.proxy.kind,
+                                    &conf.proxy.host,
+                                    conf.proxy.port,
+                                ),
+                                err,
+                            );
+                        }
                         if !conf.proxy.rotation.last_ip.is_empty() {
                             previous_ip = Some(conf.proxy.rotation.last_ip.clone());
                         }
                     }
                 }
-            } else {
-                match fetch_public_ip_direct(Duration::from_secs(6)) {
-                    Ok(ip) => {
-                        previous_ip = Some(ip);
-                    }
-                    Err(_) => {
-                        if !conf.proxy.rotation.last_ip.is_empty() {
-                            previous_ip = Some(conf.proxy.rotation.last_ip.clone());
-                        }
-                    }
-                }
+            } else if !conf.proxy.rotation.last_ip.is_empty() {
+                previous_ip = Some(conf.proxy.rotation.last_ip.clone());
             }
         }
-        let max_attempts = profiles.len().min(8);
+        // Exclude the exit we are currently on (it stays on cooldown).
+        let candidate_count = profiles.len().saturating_sub(1).min(32);
         // Bound the whole rotation so the CLI/UI request and the daemon
         // maintenance loop never stall for too long on dead proxies.
         let rotation_deadline = started + Duration::from_secs(20);
         let mut attempts: Vec<Value> = Vec::new();
         let mut chosen: Option<(usize, ProxyProfile, String)> = None;
+        let mut chosen_reused = false;
+        // When every reachable distinct exit is inside the pool reuse
+        // cooldown (common on filtered networks where WARP only hands out a
+        // handful of public IPs), remember the least-recently-used reachable
+        // exit with a different IP and fall back to it instead of failing.
+        let mut fallback: Option<(usize, ProxyProfile, String, i64, usize)> = None;
         let mut last_err = String::new();
-        for step in 1..=max_attempts {
+        for step in 1..=candidate_count {
             if self.is_stopping() {
                 last_err = "daemon is stopping".into();
                 break;
@@ -890,8 +1309,61 @@ impl Daemon {
                 break;
             }
             let idx = (anchor + step) % profiles.len();
+            if idx == anchor {
+                continue;
+            }
             let p = &profiles[idx];
             let endpoint = format!("{}://{}:{}", p.kind, p.host, p.port);
+            let endpoint_key = profile_endpoint_key(p);
+            // Profiles in the pool reuse cooldown are still probed: on
+            // filtered Wi-Fi a WARP tunnel's public IP can change at any
+            // time, so an old profile may now be a fresh exit. If nothing
+            // fresh exists it can still be selected as a fallback later.
+            // Many saved profiles can share one local/upstream endpoint (for
+            // example 20 Tor credentials on 127.0.0.1:9050, or several WARP
+            // slots behind one port). Once that endpoint fails at the transport
+            // level in this rotation, retrying sibling profiles would burn the
+            // whole time budget on a blocked network instead of trying the
+            // next independent endpoint (such as a working WARP exit).
+            if let Some(reason) = failed_endpoints.get(&endpoint_key) {
+                let msg = format!(
+                    "skipped {endpoint}: endpoint failed earlier in this rotation ({reason})"
+                );
+                attempts.push(json!({
+                    "index": idx,
+                    "profile": p.name,
+                    "endpoint": endpoint,
+                    "ok": false,
+                    "skipped": true,
+                    "endpoint_failed": true,
+                    "ip": Value::Null,
+                    "same_ip": false,
+                    "cooldown": false,
+                    "elapsed_ms": 0,
+                    "error": msg
+                }));
+                last_err = msg;
+                continue;
+            }
+            if let Err(err) = self.ensure_wireguard_profile(p) {
+                attempts.push(json!({
+                    "index": idx,
+                    "profile": p.name,
+                    "endpoint": endpoint,
+                    "ok": false,
+                    "ip": Value::Null,
+                    "same_ip": false,
+                    "cooldown": false,
+                    "elapsed_ms": 0,
+                    "error": err
+                }));
+                last_err = attempts
+                    .last()
+                    .and_then(|a| a["error"].as_str())
+                    .unwrap_or("WireGuard helper failed")
+                    .to_string();
+                continue;
+            }
             let probe_started = Instant::now();
             let result = fetch_public_ip_via_proxy(
                 &p.kind,
@@ -905,24 +1377,81 @@ impl Daemon {
             match result {
                 Ok(ip) => {
                     let same = previous_ip.as_deref() == Some(ip.as_str());
+                    if same {
+                        let msg = format!("{endpoint} returned the same public IP {ip}");
+                        attempts.push(json!({
+                            "index": idx,
+                            "profile": p.name,
+                            "endpoint": endpoint,
+                            "ok": true,
+                            "ip": ip,
+                            "same_ip": true,
+                            "cooldown": false,
+                            "elapsed_ms": elapsed_ms,
+                            "error": msg
+                        }));
+                        last_err = msg;
+                        continue;
+                    }
+                    let profile_key = profile_key(p);
+                    let ip_until = ip_cooldown_until(&history, &ip, now, cooldown);
+                    let profile_until = profile_cooldown_until(&history, &profile_key, now, cooldown);
+                    if let Some(until) = ip_until.or(profile_until) {
+                        let msg = format!(
+                            "{} returned reachable public IP {} but the exit is in the pool reuse cooldown ({} remaining)",
+                            if p.name.is_empty() { endpoint.clone() } else { p.name.clone() },
+                            ip,
+                            fmt_cooldown(until.saturating_sub(now))
+                        );
+                        let attempt_idx = attempts.len();
+                        attempts.push(json!({
+                            "index": idx,
+                            "profile": p.name,
+                            "endpoint": endpoint,
+                            "ok": true,
+                            "ip": ip,
+                            "same_ip": false,
+                            "cooldown": true,
+                            "cooldown_until": until,
+                            "elapsed_ms": elapsed_ms,
+                            "error": msg
+                        }));
+                        // Determine how long ago this profile or IP was last
+                        // used; lower means older/less recently used.
+                        let last_used = history
+                            .iter()
+                            .filter(|r| (r.profile_key == profile_key && !profile_key.is_empty()) || r.ip == ip)
+                            .map(|r| r.at)
+                            .max()
+                            .unwrap_or(0);
+                        if fallback
+                            .as_ref()
+                            .map(|f| last_used < f.3)
+                            .unwrap_or(true)
+                        {
+                            fallback = Some((idx, p.clone(), ip, last_used, attempt_idx));
+                        }
+                        last_err = msg;
+                        continue;
+                    }
                     attempts.push(json!({
                         "index": idx,
                         "profile": p.name,
                         "endpoint": endpoint,
                         "ok": true,
                         "ip": ip,
-                        "same_ip": same,
+                        "same_ip": false,
+                        "cooldown": false,
                         "elapsed_ms": elapsed_ms,
                         "error": Value::Null
                     }));
-                    if same {
-                        last_err = format!("{endpoint} returned the same public IP {ip}");
-                        continue;
-                    }
                     chosen = Some((idx, p.clone(), ip));
                     break;
                 }
                 Err(err) => {
+                    if is_transport_proxy_error(&err) {
+                        failed_endpoints.insert(endpoint_key.clone(), err.clone());
+                    }
                     attempts.push(json!({
                         "index": idx,
                         "profile": p.name,
@@ -930,6 +1459,7 @@ impl Daemon {
                         "ok": false,
                         "ip": Value::Null,
                         "same_ip": false,
+                        "cooldown": false,
                         "elapsed_ms": elapsed_ms,
                         "error": err
                     }));
@@ -941,9 +1471,46 @@ impl Daemon {
                 }
             }
         }
+        if chosen.is_none() {
+            if let Some((idx, p, ip, _last_used, attempt_idx)) = fallback.take() {
+                if let Some(a) = attempts.get_mut(attempt_idx).and_then(|v| v.as_object_mut()) {
+                    a.insert("error".into(), Value::Null);
+                    a.insert("reused".into(), json!(true));
+                    a.insert("selected".into(), json!(true));
+                }
+                chosen = Some((idx, p, ip));
+                chosen_reused = true;
+            }
+        }
         if let Some((idx, p, ip)) = chosen {
             let endpoint = format!("{}://{}:{}", p.kind, p.host, p.port);
             let changed = previous_ip.as_ref().map(|prev| prev != &ip).unwrap_or(true);
+            // Record both the exit being left (with the IP it just used) and
+            // the newly selected exit so neither is reused for a full pool cycle.
+            if let Some(prev_p) = &anchor_profile {
+                let prev_key = profile_key(prev_p);
+                if profile_cooldown_until(&history, &prev_key, now, cooldown).is_none() {
+                    history.push(RotationRecord {
+                        ip: previous_ip.clone().unwrap_or_default(),
+                        profile_key: prev_key,
+                        profile: prev_p.name.clone(),
+                        at: now,
+                    });
+                }
+            }
+            let chosen_key = profile_key(&p);
+            // Replace older records for this profile/IP (if any) so fallback
+            // least-recently-used selection advances to the next oldest exit.
+            history.retain(|r| {
+                r.profile_key != chosen_key && (ip.is_empty() || r.ip != ip)
+            });
+            history.push(RotationRecord {
+                ip: ip.clone(),
+                profile_key: chosen_key,
+                profile: p.name.clone(),
+                at: now,
+            });
+            history = recent_rotation_history(&history, now, cooldown);
             let update = self.cfg.update(|c| {
                 c.proxy.kind = p.kind.clone();
                 c.proxy.host = p.host.clone();
@@ -957,6 +1524,7 @@ impl Daemon {
                 c.proxy.rotation.last_profile = p.name.clone();
                 c.proxy.rotation.last_ip = ip.clone();
                 c.proxy.rotation.last_error.clear();
+                c.proxy.rotation.history = history.clone();
             });
             if let Err(err) = update {
                 let mut out = self.proxy_status();
@@ -973,6 +1541,13 @@ impl Daemon {
                 }
                 return out;
             }
+            // Keep only the active helpers resident in memory.
+            let keep_wg = if p.wireguard && !p.wg_id.is_empty() {
+                Some(p.wg_id.as_str())
+            } else {
+                None
+            };
+            self.wireguard.stop_except(keep_wg);
             *self.public_ip.lock().unwrap() = Some(json!({
                 "ip": ip,
                 "via_proxy": true,
@@ -982,18 +1557,27 @@ impl Daemon {
                 "error": Value::Null
             }));
             self.apply_proxy();
+            // Drop still-open relayed TCP sessions so apps reconnect and the
+            // remote service sees the new public IP instead of the old one.
+            self.proxy.cut_active_connections();
             let mut out = self.proxy_status();
             if let Some(o) = out.as_object_mut() {
                 o.insert("ok".into(), json!(true));
                 o.insert(
                     "message".into(),
                     json!(format!(
-                        "Rotated to {} · public IP {}{}",
+                        "Rotated to {} · public IP {}{}{}",
                         if p.name.is_empty() { endpoint.clone() } else { p.name.clone() },
                         ip,
-                        if changed { "" } else { " (unchanged)" }
+                        if changed { "" } else { " (unchanged)" },
+                        if chosen_reused {
+                            " (reused exit: no fresh public IP available within the cooldown)"
+                        } else {
+                            ""
+                        }
                     )),
                 );
+                o.insert("reused".into(), json!(chosen_reused));
                 o.insert("attempts".into(), json!(attempts));
                 o.insert("previous_ip".into(), json!(previous_ip));
                 o.insert("new_ip".into(), json!(ip));
@@ -1007,18 +1591,43 @@ impl Daemon {
             }
             return out;
         }
-        let all_same = !attempts.is_empty()
-            && attempts
-                .iter()
-                .all(|a| a["ok"].as_bool().unwrap_or(false) && a["same_ip"].as_bool().unwrap_or(false));
-        let msg = if all_same {
+        let same_count = attempts
+            .iter()
+            .filter(|a| a["ok"].as_bool().unwrap_or(false) && a["same_ip"].as_bool().unwrap_or(false))
+            .count();
+        let cooldown_count = attempts
+            .iter()
+            .filter(|a| {
+                a["cooldown"].as_bool().unwrap_or(false)
+                    || (a["skipped"].as_bool().unwrap_or(false)
+                        && !a["endpoint_failed"].as_bool().unwrap_or(false))
+            })
+            .count();
+        let msg = if !attempts.is_empty() && same_count + cooldown_count == attempts.len() {
+            let mut parts: Vec<String> = Vec::new();
+            if cooldown_count > 0 {
+                parts.push(format!(
+                    "{cooldown_count} exit(s) are in the pool reuse cooldown"
+                ));
+            }
+            if same_count > 0 {
+                parts.push(format!(
+                    "{same_count} exit(s) returned the same public IP {}",
+                    previous_ip.clone().unwrap_or_default()
+                ));
+            }
             format!(
-                "all reachable proxies returned the same public IP {}",
+                "no fresh exit available ({}); add more proxy/WireGuard exits or wait for the cooldown to expire",
+                parts.join("; ")
+            )
+        } else if !attempts.is_empty() && same_count == attempts.len() {
+            format!(
+                "all reachable proxies returned the same public IP {}; add a distinct exit or reconnect one tunnel",
                 previous_ip.clone().unwrap_or_default()
             )
         } else {
             format!(
-                "no saved proxy profile provided a working exit ({} tried); last error: {}",
+                "no saved proxy profile provided a working fresh exit ({} tried); last error: {}",
                 attempts.len(),
                 if last_err.is_empty() { "unknown error".into() } else { last_err }
             )
@@ -1026,7 +1635,20 @@ impl Daemon {
         let _ = self.cfg.update(|c| {
             schedule_next(c);
             c.proxy.rotation.last_error = msg.clone();
+            c.proxy.rotation.history = recent_rotation_history(&c.proxy.rotation.history, now, cooldown);
         });
+        let failed_conf = self.cfg.snapshot();
+        let active_wg = failed_conf
+            .proxy
+            .profiles
+            .iter()
+            .find(|p| p.wireguard && profile_matches_active(&failed_conf.proxy, p))
+            .map(|p| p.wg_id.clone());
+        if failed_conf.proxy.enabled {
+            self.wireguard.stop_except(active_wg.as_deref());
+        } else {
+            self.wireguard.stop_all();
+        }
         let mut out = self.proxy_status();
         if let Some(o) = out.as_object_mut() {
             o.insert("ok".into(), json!(false));
@@ -1132,6 +1754,211 @@ impl Daemon {
         Ok(status)
     }
 
+    /// Import a WireGuard client `.conf` (Proton VPN, Mullvad, wg-quick, …)
+    /// as a saved profile backed by the pinned `wireproxy` helper.
+    ///
+    /// The raw config is persisted privately (0600) under
+    /// `<config dir>/wireguard/<id>.conf`; only its non-secret metadata is
+    /// added to the JSON config / API profile list.
+    /// Install/fetch the pinned wireproxy helper on demand from the app/API.
+    pub fn install_wireguard_helper(&self) -> Result<Value, String> {
+        let path = wireguard::ensure_helper_installed()?;
+        let mut out = self.proxy_status();
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("ok".into(), json!(true));
+            obj.insert(
+                "message".into(),
+                json!(format!("WireGuard helper ready at {}", path.display())),
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn import_wireguard(&self, payload: &Map<String, Value>) -> Result<Value, String> {
+        let raw = ["text", "config", "conf", "wireguard"]
+            .iter()
+            .find_map(|k| payload.get(*k).and_then(|v| v.as_str()))
+            .ok_or_else(|| "expected {text: \"<WireGuard .conf contents>\"}".to_string())?;
+        let parsed = wireguard::parse_wireguard_conf(raw)?;
+        let filename = payload
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let explicit_name = payload
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let file_stem = filename.map(|f| {
+            Path::new(f)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(f)
+                .trim()
+                .to_string()
+        });
+        let name = explicit_name
+            .or(file_stem.as_deref())
+            .unwrap_or("WireGuard")
+            .chars()
+            .take(64)
+            .collect::<String>();
+        let country_raw = payload
+            .get("country")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let country = {
+            let normalised = wireguard::normalise_country(country_raw);
+            if !normalised.is_empty() {
+                normalised
+            } else {
+                let hint = format!("{} {}", filename.unwrap_or(""), name);
+                wireguard::infer_country(&hint)
+            }
+        };
+        let activate = payload
+            .get("activate")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let conf = self.cfg.snapshot();
+        let base_id = payload
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(slug_wg_id)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| slug_wg_id(&name));
+        let id = unique_wg_id(&self.wg_dir, &conf.proxy.profiles, &base_id);
+        let port = allocate_wg_port(&conf.proxy.profiles)?;
+        let rendered = parsed.render_wireproxy_config(&format!("127.0.0.1:{port}"))?;
+        wireguard::write_private_config(&self.wg_dir, &id, &rendered)?;
+        let profile = ProxyProfile {
+            name: name.clone(),
+            kind: "socks5".into(),
+            host: "127.0.0.1".into(),
+            port,
+            username: String::new(),
+            password: String::new(),
+            bypass_lan: true,
+            bypass_domains: Vec::new(),
+            wireguard: true,
+            wg_id: id.clone(),
+            country: country.clone(),
+        };
+        // Always save the imported profile first (inactive). Activation is a
+        // separate, verified step so a WireGuard config blocked by the local
+        // firewall can never replace a working exit or black-hole traffic.
+        let mut saved_index = 0usize;
+        let update = self.cfg.update(|c| {
+            saved_index = c.proxy.profiles.len();
+            c.proxy.profiles.push(profile.clone());
+            if c.proxy.profiles.len() > 1000 {
+                c.proxy.profiles.truncate(1000);
+                saved_index = saved_index.min(999);
+            }
+        });
+        if let Err(err) = update {
+            let _ = fs_remove_wg_files(&self.wg_dir, &id);
+            return Err(err);
+        }
+        let mut activated = false;
+        let mut activation_error: Option<String> = None;
+        let mut public_ip: Option<String> = None;
+        if activate {
+            match self.verify_wireguard_profile(&profile) {
+                Ok(ip) => {
+                    let update = self.cfg.update(|c| {
+                        c.proxy.kind = profile.kind.clone();
+                        c.proxy.host = profile.host.clone();
+                        c.proxy.port = profile.port;
+                        c.proxy.username = profile.username.clone();
+                        c.proxy.password = profile.password.clone();
+                        c.proxy.enabled = true;
+                    });
+                    match update {
+                        Ok(()) => {
+                            activated = true;
+                            public_ip = Some(ip);
+                            self.wireguard.stop_except(Some(&id));
+                            self.apply_proxy();
+                        }
+                        Err(err) => {
+                            self.wireguard.stop(&id);
+                            activation_error = Some(format!("save active profile: {err}"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.wireguard.stop(&id);
+                    activation_error = Some(err);
+                }
+            }
+        }
+        let summary = parsed.summary();
+        let mut status = self.proxy_status();
+        let total = status["profile_count"].as_u64().unwrap_or(0);
+        let message = if let Some(err) = &activation_error {
+            format!(
+                "Imported WireGuard profile “{}” (saved inactive on 127.0.0.1:{}). Activation failed: {err}",
+                name, port
+            )
+        } else if activated {
+            format!(
+                "Imported and activated WireGuard profile “{}”{} on 127.0.0.1:{} (public IP {})",
+                name,
+                if country.is_empty() { String::new() } else { format!(" ({country})") },
+                port,
+                public_ip.as_deref().unwrap_or("?")
+            )
+        } else {
+            format!(
+                "Imported WireGuard profile “{}”{} on 127.0.0.1:{} (inactive; use `rethinkctl proxy-use {}` or activate from the UI to test it)",
+                name,
+                if country.is_empty() { String::new() } else { format!(" ({country})") },
+                port,
+                saved_index
+            )
+        };
+        if let Some(obj) = status.as_object_mut() {
+            obj.insert("ok".into(), json!(activation_error.is_none()));
+            obj.insert("imported".into(), json!(1));
+            obj.insert("added".into(), json!(1));
+            obj.insert("total".into(), json!(total));
+            obj.insert("index".into(), json!(saved_index));
+            obj.insert("activated".into(), json!(activated));
+            obj.insert("activation_requested".into(), json!(activate));
+            obj.insert("message".into(), json!(message));
+            if let Some(err) = activation_error {
+                obj.insert("error".into(), json!(err));
+                obj.insert("warning".into(), json!(err));
+            }
+            if let Some(ip) = public_ip {
+                obj.insert("public_ip".into(), json!({"ip": ip, "via_proxy": true}));
+            }
+            obj.insert(
+                "profile".into(),
+                json!({
+                    "index": saved_index,
+                    "name": name,
+                    "type": "socks5",
+                    "host": "127.0.0.1",
+                    "port": port,
+                    "wireguard": true,
+                    "wg_id": id,
+                    "country": country,
+                    "endpoint": summary.endpoint,
+                    "peers": summary.peers,
+                    "has_ipv4": summary.has_ipv4,
+                    "has_ipv6": summary.has_ipv6,
+                    "has_dns": summary.has_dns,
+                }),
+            );
+        }
+        Ok(status)
+    }
+
     pub fn use_proxy_profile(&self, index: usize) -> Result<Value, String> {
         let conf = self.cfg.snapshot();
         let profile = conf
@@ -1140,6 +1967,15 @@ impl Daemon {
             .get(index)
             .cloned()
             .ok_or_else(|| "profile index out of range".to_string())?;
+        if profile.wireguard {
+            let was_running = self.wireguard.is_running(&profile.wg_id);
+            if let Err(err) = self.verify_wireguard_profile(&profile) {
+                if !was_running {
+                    self.wireguard.stop(&profile.wg_id);
+                }
+                return Err(err);
+            }
+        }
         self.cfg.update(|c| {
             c.proxy.kind = profile.kind.clone();
             c.proxy.host = profile.host.clone();
@@ -1148,6 +1984,12 @@ impl Daemon {
             c.proxy.password = profile.password.clone();
             c.proxy.enabled = true;
         })?;
+        let keep_wg = if profile.wireguard && !profile.wg_id.is_empty() {
+            Some(profile.wg_id.as_str())
+        } else {
+            None
+        };
+        self.wireguard.stop_except(keep_wg);
         self.apply_proxy();
         let mut status = self.proxy_status();
         if let Some(obj) = status.as_object_mut() {
@@ -1164,15 +2006,30 @@ impl Daemon {
     }
 
     pub fn remove_proxy_profile(&self, index: usize) -> Result<Value, String> {
+        let conf = self.cfg.snapshot();
+        let Some(target) = conf.proxy.profiles.get(index).cloned() else {
+            return Err("profile index out of range".into());
+        };
+        let was_active = profile_matches_active(&conf.proxy, &target);
         let mut removed = false;
         self.cfg.update(|c| {
             if index < c.proxy.profiles.len() {
                 c.proxy.profiles.remove(index);
                 removed = true;
+                if was_active {
+                    c.proxy.enabled = false;
+                }
             }
         })?;
         if !removed {
             return Err("profile index out of range".into());
+        }
+        if target.wireguard && !target.wg_id.is_empty() {
+            self.wireguard.stop(&target.wg_id);
+            let _ = fs_remove_wg_files(&self.wg_dir, &target.wg_id);
+        }
+        if was_active {
+            self.apply_proxy();
         }
         let mut status = self.proxy_status();
         if let Some(obj) = status.as_object_mut() {
@@ -1193,6 +2050,9 @@ impl Daemon {
                 .profiles
                 .get(index as usize)
                 .ok_or_else(|| "profile index out of range".to_string())?;
+            if profile.wireguard {
+                self.ensure_wireguard_profile(profile)?;
+            }
             (
                 profile.kind.clone(),
                 profile.host.clone(),
@@ -1334,6 +2194,35 @@ impl Daemon {
                 }
             }
             proxy.exempt_cidrs = normalized;
+        }
+        if let Some(v) = payload.get("exempt_uids") {
+            let raw: Vec<String> = match v {
+                Value::Array(items) => items
+                    .iter()
+                    .map(|x| match x {
+                        Value::Number(n) => n.to_string(),
+                        Value::String(s) => s.trim().to_string(),
+                        _ => String::new(),
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                Value::String(s) => s
+                    .split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect(),
+                _ => return Err("exempt_uids must be a list of numeric UIDs".into()),
+            };
+            let mut uids = Vec::new();
+            for raw in raw {
+                let uid: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid UID in exempt_uids: {raw}"))?;
+                if !uids.contains(&uid) {
+                    uids.push(uid);
+                }
+            }
+            proxy.exempt_uids = uids;
         }
         if let Some(pw) = payload.get("password").and_then(|v| v.as_str()) {
             if !pw.is_empty() {
@@ -1569,18 +2458,37 @@ impl Daemon {
     fn apply_selected(&self, selected: &ProbeResult) -> Result<(), String> {
         let kind = selected.kind.as_str();
         let url = selected.url.as_str();
+        let prev = self.cfg.snapshot();
+        // Capture the pre-bypass DNS/protection state once so turning bypass
+        // off restores it instead of leaving bypass DNS active.
+        let rollback = prev.bypass.rollback.clone().unwrap_or_else(|| BypassRollback {
+            dns_enabled: prev.dns.enabled,
+            dns_upstream: prev.dns.upstream.clone(),
+            dns_hijack: prev.dns.hijack,
+            protected: prev.protected,
+        });
         // plain candidates are bare IPs, which the plain upstream accepts
         self.set_upstream(kind, url)?;
         let now = now_secs();
         self.cfg.update(|c| {
+            c.bypass.rollback = Some(rollback);
             c.bypass.last_selected = format!("{}:{}", kind, url);
             c.bypass.last_probe_at = now;
-            if c.bypass.auto_select {
-                c.bypass.enabled = true;
-            }
+            c.bypass.enabled = true;
             c.dns.enabled = true;
             c.dns.hijack = true;
             c.protected = true;
+            // Resume the bypass transport if it was paused when bypass was
+            // switched off earlier.
+            if c.bypass.paused_rotation && c.proxy.profiles.len() >= 2 {
+                c.proxy.rotation.enabled = true;
+                let interval = c.proxy.rotation.interval_secs.max(1);
+                c.proxy.rotation.next_at = now + interval as i64;
+                if !c.proxy.host.is_empty() && c.proxy.port != 0 {
+                    c.proxy.enabled = true;
+                }
+                c.bypass.paused_rotation = false;
+            }
         })?;
         // Make sure the DNS server is running with the new upstream.
         let running = self.dns.lock().unwrap().is_some();
@@ -1588,6 +2496,7 @@ impl Daemon {
             self.stop_dns();
         }
         self.start_dns();
+        self.apply_proxy();
         let _ = self.firewall.apply();
         Ok(())
     }
@@ -1600,6 +2509,10 @@ impl Daemon {
             obj.insert("dns_upstream".into(), json!(conf.dns.upstream));
             obj.insert("dns_hijack".into(), json!(conf.dns.hijack));
             obj.insert("protected".into(), json!(conf.protected));
+            obj.insert("proxy_enabled".into(), json!(conf.proxy.enabled));
+            obj.insert("rotation_enabled".into(), json!(conf.proxy.rotation.enabled));
+            obj.insert("paused_rotation".into(), json!(conf.bypass.paused_rotation));
+            obj.insert("has_rollback".into(), json!(conf.bypass.rollback.is_some()));
         }
         value
     }
@@ -1640,12 +2553,20 @@ impl Daemon {
         if let Some(v) = payload.get("probe_on_start") {
             bypass.probe_on_start = v.as_bool().unwrap_or(false);
         }
-        if let Some(v) = payload.get("enabled") {
-            bypass.enabled = v.as_bool().unwrap_or(false);
-        }
+        let disable_requested = match payload.get("enabled") {
+            Some(v) => {
+                let enabled = v.as_bool().unwrap_or(false);
+                bypass.enabled = enabled;
+                !enabled
+            }
+            None => false,
+        };
         self.cfg.update(|c| c.bypass = bypass)?;
-        if !self.cfg.snapshot().bypass.enabled {
-            // disabling via POST /api/bypass should not tear down DNS; only flag off
+        if disable_requested {
+            // Switching bypass off must actually stop bypass DNS and the
+            // bypass transport (proxy + rotation + helper tunnels), not just
+            // flip the flag.
+            return self.bypass_disable();
         }
         Ok(self.bypass_status())
     }
@@ -1702,14 +2623,260 @@ impl Daemon {
     }
 
     pub fn bypass_disable(&self) -> Result<Value, String> {
+        let before = self.cfg.snapshot();
+        let was_active = before.bypass.enabled;
+        let rollback = before.bypass.rollback.clone();
+        let paused_rotation = before.proxy.rotation.enabled;
         self.cfg.update(|c| {
             c.bypass.enabled = false;
+            c.bypass.paused_rotation = paused_rotation;
+            c.bypass.rollback = None;
+            // Bypass transport: never leave the transparent proxy or the
+            // timed rotation running while bypass is off.
+            c.proxy.rotation.enabled = false;
+            c.proxy.rotation.next_at = 0;
+            c.proxy.enabled = false;
+            if let Some(rb) = rollback {
+                c.dns.enabled = rb.dns_enabled;
+                c.dns.upstream = rb.dns_upstream;
+                c.dns.hijack = rb.dns_hijack;
+                c.protected = rb.protected;
+            } else if was_active {
+                // Legacy configs without a captured snapshot: fall back to
+                // the plain system resolver so bypass encrypted DNS stops.
+                c.dns.upstream.kind = "system".into();
+                c.dns.upstream.url.clear();
+            }
         })?;
-        Ok(self.bypass_status())
+        self.configure_upstream_from_cfg();
+        let conf = self.cfg.snapshot();
+        if conf.dns.enabled {
+            let running = self.dns.lock().unwrap().is_some();
+            if running {
+                self.stop_dns();
+            }
+            self.start_dns();
+        } else {
+            self.stop_dns();
+        }
+        self.wireguard.stop_all();
+        self.apply_proxy();
+        let _ = self.firewall.apply();
+        *self.public_ip.lock().unwrap() = None;
+        let mut out = self.bypass_status();
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("ok".into(), json!(true));
+            obj.insert(
+                "message".into(),
+                json!(if paused_rotation {
+                    "Bypass disabled · proxy and rotation stopped (rotation paused; re-activating bypass resumes it)"
+                } else {
+                    "Bypass disabled · bypass DNS restored, proxy and rotation stopped"
+                }),
+            );
+        }
+        Ok(out)
     }
 
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn slug_wg_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() { "wg".into() } else { out }
+}
+
+fn unique_wg_id(dir: &Path, profiles: &[ProxyProfile], base: &str) -> String {
+    let base = if base.is_empty() { "wg" } else { base };
+    for n in 1..=1000 {
+        let candidate = if n == 1 {
+            base.to_string()
+        } else {
+            format!("{base}-{n}")
+        };
+        let used = profiles
+            .iter()
+            .any(|p| p.wireguard && p.wg_id == candidate);
+        if !used && !dir.join(format!("{candidate}.conf")).exists() {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", now_secs())
+}
+
+fn allocate_wg_port(profiles: &[ProxyProfile]) -> Result<u16, String> {
+    for port in 18100u16..=18999 {
+        if profiles
+            .iter()
+            .any(|p| p.port == port && (p.host == "127.0.0.1" || p.host == "localhost"))
+        {
+            continue;
+        }
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    Err("no free loopback port in 18100-18999 for the WireGuard helper".into())
+}
+
+fn fs_remove_wg_files(dir: &Path, id: &str) -> std::io::Result<()> {
+    let conf = wireguard::config_path(dir, id).map_err(std::io::Error::other)?;
+    let _ = std::fs::remove_file(&conf);
+    let _ = std::fs::remove_file(conf.with_extension("log"));
+    Ok(())
+}
+
+fn endpoint_key_for(kind: &str, host: &str, port: u16) -> String {
+    format!(
+        "{}://{}:{}",
+        kind.to_ascii_lowercase(),
+        host.to_ascii_lowercase(),
+        port
+    )
+}
+
+fn profile_endpoint_key(profile: &ProxyProfile) -> String {
+    endpoint_key_for(&profile.kind, &profile.host, profile.port)
+}
+
+fn profile_key(profile: &ProxyProfile) -> String {
+    if profile.wireguard && !profile.wg_id.is_empty() {
+        format!("wg:{}", profile.wg_id)
+    } else {
+        format!(
+            "{}://{}:{}|{}",
+            profile.kind, profile.host, profile.port, profile.name
+        )
+    }
+}
+
+fn refresh_lists(
+    cfg: &ConfigStore,
+    mgr: &BlocklistManager,
+    only_missing: bool,
+) -> Value {
+    let conf = cfg.snapshot();
+    let cats: Vec<&'static str> = CATEGORIES
+        .iter()
+        .filter(|c| !only_missing || mgr.category_count(c.id) == 0)
+        .map(|c| c.id)
+        .collect();
+    let customs: Vec<(String, String)> = conf
+        .blocklists
+        .custom
+        .iter()
+        .filter(|e| !only_missing || mgr.custom_count(&e.id) == 0)
+        .map(|e| (e.id.clone(), e.url.clone()))
+        .collect();
+    let (categories, domains, custom_count) = std::thread::scope(|scope| {
+        let handles: Vec<_> = cats
+            .iter()
+            .map(|id| {
+                let id = *id;
+                scope.spawn(move || (id, mgr.refresh_category(id)))
+            })
+            .collect();
+        let mut custom_results = Vec::with_capacity(customs.len());
+        for (id, url) in &customs {
+            let result = mgr.refresh_custom(id, url);
+            custom_results.push(result);
+        }
+        let mut categories = 0usize;
+        let mut domains = 0usize;
+        for handle in handles {
+            if let Ok((_id, Ok(result))) = handle.join() {
+                categories += 1;
+                domains += result.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            }
+        }
+        for result in custom_results {
+            domains += result.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        }
+        (categories, domains, customs.len())
+    });
+    json!({
+        "ok": true,
+        "categories": categories,
+        "custom": custom_count,
+        "domains": domains
+    })
+}
+
+fn recent_rotation_history(
+    history: &[RotationRecord],
+    now: i64,
+    cooldown: i64,
+) -> Vec<RotationRecord> {
+    let mut out: Vec<RotationRecord> = history
+        .iter()
+        .filter(|r| r.at > 0 && r.at <= now + 300 && r.at >= now - cooldown)
+        .cloned()
+        .collect();
+    if out.len() > 512 {
+        let skip = out.len() - 512;
+        out.drain(0..skip);
+    }
+    out
+}
+
+fn profile_cooldown_until(
+    history: &[RotationRecord],
+    key: &str,
+    now: i64,
+    cooldown: i64,
+) -> Option<i64> {
+    if key.is_empty() {
+        return None;
+    }
+    history
+        .iter()
+        .filter(|r| r.profile_key == key)
+        .map(|r| (r.at + cooldown).min(now + cooldown))
+        .filter(|until| *until > now)
+        .max()
+}
+
+fn ip_cooldown_until(
+    history: &[RotationRecord],
+    ip: &str,
+    now: i64,
+    cooldown: i64,
+) -> Option<i64> {
+    if ip.is_empty() {
+        return None;
+    }
+    history
+        .iter()
+        .filter(|r| r.ip == ip)
+        .map(|r| (r.at + cooldown).min(now + cooldown))
+        .filter(|until| *until > now)
+        .max()
+}
+
+fn fmt_cooldown(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
     }
 }
 

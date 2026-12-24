@@ -13,7 +13,7 @@ fn usage() {
          COMMANDS:\n  status                          daemon status (default)
   setup [--standard] [--dry-run]  install + enable at boot with admin prompt (falls back to limited standard mode)
   autostart on|off|status         per-user login autostart for standard mode
-  on | off                        enable/disable protection\n  block <domain>                  block a domain\n  allow <domain>                  allow a domain (overrides lists)\n  unblock <domain>                remove a per-domain rule\n  app list                        list apps\n  app block|allow|reset <uid>     per-app firewall rule\n  set-policy allow|block          default app policy\n  list                            show blocklists\n  refresh                         re-download enabled lists\n  test <domain>                   check a domain against the rules\n  dns                             show DNS settings\n  upstream <type> [url]           set upstream (system|doh|dot|plain)\n  blockmode [mode]                show/set blocked reply (sinkhole|nxdomain|servfail|refused)\n  mode [both|dns|firewall]        show/set filtering modules\n  proxy                           show proxy settings + imported profiles\n  proxy-set <type> <host> <port> [user]\n  proxy-on | proxy-off\n  proxy-import <file|-> [--activate] [--replace]\n  proxy-import --url <url> [--activate] [--replace]\n  proxy-use <index>               activate an imported profile\n  proxy-remove <index>            delete an imported profile\n  proxy-test [host:port] [--index N]  test CONNECT/SOCKS5 tunnel\n  proxy-ip [--direct]             show the current public IP (through the proxy unless --direct)\n  proxy-rotate                    rotate to the next saved proxy and verify its public IP\n  proxy-auto on|off|status [--every-min N | --every-sec N]  automatic public-IP rotation\n  log [-n N]                      tail the DNS query log\n  bypass                          show Fortinet bypass status\n  bypass on|off                   enable/disable bypass profile\n  bypass probe [--full] [--apply] probe DoH/DoT endpoints\n  bypass activate                 probe (if needed) and apply bypass\n  bypass set <key> <value>        update a bypass setting\n  ui [--open]                     print (and optionally open) the web UI URL\n  token [--rotate]                show or rotate the API token\n"
+  on | off                        enable/disable protection\n  block <domain>                  block a domain\n  allow <domain>                  allow a domain (overrides lists)\n  unblock <domain>                remove a per-domain rule\n  app list                        list apps\n  app block|allow|reset <uid>     per-app firewall rule\n  set-policy allow|block          default app policy\n  list                            show blocklists\n  refresh                         re-download enabled lists\n  test <domain>                   check a domain against the rules\n  dns                             show DNS settings\n  upstream <type> [url]           set upstream (system|doh|dot|plain)\n  blockmode [mode]                show/set blocked reply (sinkhole|nxdomain|servfail|refused)\n  mode [both|dns|firewall]        show/set filtering modules\n  proxy                           show proxy settings + imported profiles\n  proxy-set <type> <host> <port> [user]\n  proxy-on | proxy-off\n  proxy-import <file|-> [--activate] [--replace]\n  proxy-import --url <url> [--activate] [--replace]\n  proxy-import-wg <file|-> [--name N] [--country CC] [--activate]  import a WireGuard .conf\n  proxy-use <index>               activate an imported profile\n  proxy-remove <index>            delete an imported profile\n  proxy-test [host:port] [--index N]  test CONNECT/SOCKS5 tunnel\n  proxy-ip [--direct]             show the current public IP (through the proxy unless --direct)\n  proxy-rotate                    rotate to the next saved proxy and verify its public IP\n  proxy-release <ip|profile> [--use] | --all  release a public IP/profile from cooldown (optionally switch now)\n  proxy-auto on|off|status [--every-min N | --every-sec N]  automatic public-IP rotation\n  log [-n N]                      tail the DNS query log\n  bypass                          show Fortinet bypass status\n  bypass on|off                   enable/disable bypass profile\n  bypass probe [--full] [--apply] probe DoH/DoT endpoints\n  bypass activate                 probe (if needed) and apply bypass\n  bypass set <key> <value>        update a bypass setting\n  ui [--open]                     print (and optionally open) the web UI URL\n  token [--rotate]                show or rotate the API token\n"
     );
 }
 
@@ -428,6 +428,35 @@ fn run(args: &[String]) -> Result<i32, String> {
             println!("proxy set: {kind}://{host}:{port}");
             Ok(0)
         }
+        "proxy-exempt-uids" => {
+            let raw = get(args, 1)?;
+            let mut uids = Vec::new();
+            for part in raw.split(',') {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                let uid: u32 = part
+                    .parse()
+                    .map_err(|_| format!("invalid UID: {part}"))?;
+                if !uids.contains(&uid) {
+                    uids.push(uid);
+                }
+            }
+            if uids.is_empty() {
+                return Err("provide one or more numeric UIDs".into());
+            }
+            call(
+                "POST",
+                "/api/proxy",
+                Some(&json!({"exempt_uids": uids})),
+            )?;
+            println!(
+                "proxy exempt UIDs: {}",
+                uids.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(", ")
+            );
+            Ok(0)
+        }
         "proxy-on" | "proxy-off" => {
             call("POST", "/api/proxy/toggle", Some(&json!({"enabled": cmd == "proxy-on"})))?;
             println!("proxy {}", if cmd == "proxy-on" { "enabled" } else { "disabled" });
@@ -494,6 +523,89 @@ fn run(args: &[String]) -> Result<i32, String> {
                         String::new()
                     },
                     if p["active"].as_bool().unwrap_or(false) { "  *ACTIVE*" } else { "" }
+                );
+            }
+            Ok(0)
+        }
+        "proxy-import-wg" | "proxy-wireguard" => {
+            use std::io::Read;
+            let mut spec: Option<String> = None;
+            let mut name: Option<String> = None;
+            let mut country: Option<String> = None;
+            let mut activate = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" => {
+                        i += 1;
+                        name = Some(get(args, i)?.to_string());
+                    }
+                    "--country" => {
+                        i += 1;
+                        country = Some(get(args, i)?.to_string());
+                    }
+                    "--activate" => activate = true,
+                    other if spec.is_none() => spec = Some(other.to_string()),
+                    other => return Err(format!("unexpected argument: {other}")),
+                }
+                i += 1;
+            }
+            let spec = spec.ok_or_else(|| "provide a WireGuard .conf file or '-' for stdin".to_string())?;
+            let (text, filename) = if spec == "-" {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf).map_err(|e| e.to_string())?;
+                (buf, None)
+            } else {
+                let text = std::fs::read_to_string(&spec).map_err(|e| format!("read {spec}: {e}"))?;
+                let filename = std::path::Path::new(&spec)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string());
+                (text, filename)
+            };
+            let mut payload = json!({
+                "text": text,
+                "activate": activate,
+            });
+            if let Some(n) = name {
+                payload["name"] = json!(n);
+            }
+            if let Some(c) = country {
+                payload["country"] = json!(c);
+            }
+            if let Some(f) = filename {
+                payload["filename"] = json!(f);
+            }
+            let data = call_timeout("POST", "/api/proxy/import-wireguard", Some(&payload), Duration::from_secs(20))?;
+            let p = &data["profile"];
+            println!(
+                "imported WireGuard profile [{}] {} ({}) on {}:{}",
+                p["index"].as_u64().unwrap_or(0),
+                p["name"].as_str().unwrap_or("?"),
+                if p["country"].as_str().unwrap_or("").is_empty() { "country auto" } else { p["country"].as_str().unwrap_or("") },
+                p["host"].as_str().unwrap_or("127.0.0.1"),
+                p["port"].as_u64().unwrap_or(0),
+            );
+            println!("endpoint : {}", p["endpoint"].as_str().unwrap_or("?"));
+            println!("wireguard: helper port {} · {} peer(s)", p["port"].as_u64().unwrap_or(0), p["peers"].as_u64().unwrap_or(0));
+            if data["activated"].as_bool().unwrap_or(false) {
+                if let Some(ip) = data["public_ip"]["ip"].as_str() {
+                    println!("activated: yes (public IP {ip})");
+                } else {
+                    println!("activated: yes");
+                }
+            } else if data["activation_requested"].as_bool().unwrap_or(false) {
+                let warning = data["warning"]
+                    .as_str()
+                    .or_else(|| data["error"].as_str())
+                    .unwrap_or("WireGuard tunnel verification failed");
+                println!("activated: no");
+                eprintln!("rethinkctl: {warning}");
+                return Ok(1);
+            } else {
+                println!(
+                    "activated: no (use `rethinkctl proxy-use {}` to test and select it; the tunnel is verified before switching)",
+                    p["index"].as_u64().unwrap_or(0)
                 );
             }
             Ok(0)
@@ -624,6 +736,78 @@ fn run(args: &[String]) -> Result<i32, String> {
                     .or_else(|| data["message"].as_str())
                     .unwrap_or("public IP rotation failed");
                 Err(msg.to_string())
+            }
+        }
+        "proxy-release" => {
+            let mut target: Option<String> = None;
+            let mut all = false;
+            let mut use_now = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--all" => all = true,
+                    "--use" => use_now = true,
+                    "--help" | "-h" => {
+                        println!(
+                            "rethinkctl proxy-release — release a public IP/profile from rotation cooldown\n\nUSAGE:\n  rethinkctl proxy-release <ip|profile> [--use]\n  rethinkctl proxy-release --all\n\nOPTIONS:\n  --use   switch to the matching saved profile now and verify its public IP\n  --all   clear all cooldown records"
+                        );
+                        return Ok(0);
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unexpected argument: {other}"));
+                    }
+                    other => {
+                        if target.is_some() {
+                            return Err("only one <ip|profile> selector is accepted".into());
+                        }
+                        target = Some(other.to_string());
+                    }
+                }
+                i += 1;
+            }
+            if !all && target.is_none() {
+                return Err("usage: rethinkctl proxy-release <ip|profile> [--use] | --all".into());
+            }
+            let mut payload = serde_json::Map::new();
+            if all {
+                payload.insert("all".into(), json!(true));
+            } else if let Some(t) = target {
+                let trimmed = t.trim();
+                if trimmed.contains('.') || trimmed.contains(':') {
+                    payload.insert("ip".into(), json!(trimmed));
+                } else {
+                    payload.insert("profile".into(), json!(trimmed));
+                }
+            }
+            if use_now {
+                payload.insert("use".into(), json!(true));
+            }
+            let timeout = if use_now { 120 } else { 20 };
+            let data = call_timeout(
+                "POST",
+                "/api/proxy/rotation/release",
+                Some(&Value::Object(payload)),
+                Duration::from_secs(timeout),
+            )?;
+            if data["ok"].as_bool().unwrap_or(false) {
+                println!(
+                    "{}",
+                    data["message"]
+                        .as_str()
+                        .unwrap_or("cooldown released")
+                );
+                if use_now {
+                    if let Some(ip) = data["public_ip"]["ip"].as_str().filter(|s| !s.is_empty()) {
+                        println!("public IP : {ip}");
+                    }
+                }
+                Ok(0)
+            } else {
+                Err(data["error"]
+                    .as_str()
+                    .or_else(|| data["message"].as_str())
+                    .unwrap_or("cooldown release failed")
+                    .to_string())
             }
         }
         "proxy-auto" => {
@@ -775,6 +959,9 @@ fn run(args: &[String]) -> Result<i32, String> {
                 "off" => {
                     let data = call("POST", "/api/bypass/disable", Some(&json!({})))?;
                     println!("bypass profile: {}", if data["active"].as_bool().unwrap_or(false) { "ON" } else { "OFF" });
+                    if let Some(msg) = data["message"].as_str() {
+                        println!("{msg}");
+                    }
                     Ok(0)
                 }
                 "probe" => {

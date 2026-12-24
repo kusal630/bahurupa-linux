@@ -17,13 +17,13 @@ Errors everywhere else: `{"error": "<message>"}` with 4xx/5xx.
 ## Endpoints
 
 ### GET /api/session
-`{"authed": true|false, "version": "0.3.0"}` — no auth required; lets the UI decide
+`{"authed": true|false, "version": "0.3.2"}` — no auth required; lets the UI decide
 whether to show the token screen.
 
 ### GET /api/status
 ```json
 {
-  "authed": true, "version": "0.3.0", "uptime_s": 1234,
+  "authed": true, "version": "0.3.2", "uptime_s": 1234,
   "protected": true, "mode": "both",
   "privileged": false, "limited": true, "admin_available": false,
   "dry_run": true, "platform": "linux",
@@ -101,17 +101,35 @@ Powers the Stats world map + contacted-provider rows.
 
 ### GET /api/blocklists
 ```json
-{"categories": [{"id":"ads","name":"Ads & tracking","enabled":true,
+{"categories": [{"id":"ads","name":"Ads","description":"Ad networks and advertising domains …",
+                 "enabled":true,
                  "source":"https://raw.githubusercontent.com/…/hosts",
-                 "domains":12345,"last_error":null}],
- "custom": [{"id":"c1","url":"https://…","enabled":true,"domains":200,"last_error":null}],
+                 "domains":12345,"last_error":null,"builtin":true}],
+ "custom": [{"id":"c1","name":"HaGeZi PRO mini","url":"https://…","enabled":true,
+             "domains":200,"last_error":null}],
+ "presets": [{"id":"hagezi-pro-mini","name":"HaGeZi PRO mini",
+              "description":"Ads, trackers, telemetry, malware, phishing and scam domains …",
+              "url":"https://…","added":true,"custom_id":"c1","enabled":true,
+              "domains":200,"downloaded":true}],
  "totals": {"domains": 50000, "enabled": 4}}
 ```
+`presets` is the catalog of selectable preset URL lists (HaGeZi PRO mini, HaGeZi Threat
+Intelligence mini, Phishing Army, HaGeZi NSFW/Social/Gambling mini, OISD Big,
+StevenBlack Fake News). `added`/`custom_id` let the UI show one-click Add or toggle/remove
+state; adding the same URL again reuses the existing custom list. Custom URL parsing
+auto-detects hosts, plain domain, dnsmasq, wildcard and Adblock formats. At daemon start
+missing built-in categories and custom lists are fetched in the background; enabling an
+empty category also triggers a background fetch, so category counts populate without a
+manual refresh. `POST /api/blocklists/refresh` refreshes all categories/custom lists
+synchronously.
 
 * `POST /api/blocklists` `{"id":"ads","enabled":false}` → `{"ok":true}`
-* `POST /api/blocklists/custom` `{"url":"https://…","enabled":true}` → `{"ok":true}`
+* `POST /api/blocklists/custom` `{"url":"https://…","enabled":true}` →
+  `{"ok":true,"id":"c1"}` (synchronous initial fetch; duplicate URL returns existing id)
 * `DELETE /api/blocklists/custom/<id>` → `{"ok":true}`
-* `POST /api/blocklists/refresh` → `{"ok":true,"categories":n,"domains":n}`
+* `POST /api/blocklists/refresh` → `{"ok":true,"categories":n,"custom":n,"domains":n}`;
+  `POST /api/blocklists/refresh?background=1` starts the refresh on a daemon thread and
+  returns `{"ok":true,"started":true}` immediately.
 * `POST /api/blocklists/test` `{"domain":"ads.example.com"}` →
   `{"blocked":true,"reason":"category:ads"}` (reason may be
   `builtin`, `custom:<url>`, `domain:block`, or `null` when allowed / overridden)
@@ -197,13 +215,31 @@ Unknown mode → `400`.
   Public-IP detection rejects private/loopback/CGNAT/documentation ranges.
   After a daemon restart, if no live check has run yet, `public_ip` falls back to the
   last verified `rotation.last_ip` with `"cached": true` until the next check/rotation.
+* `POST /api/proxy/rotation/release` → release a public IP and/or profile from the
+  rotation cooldown history so it can be reused. Body accepts any selector:
+  `{"ip":"104.28.225.171"}`, `{"profile_key":"socks5://127.0.0.1:18087|WARP-07"}`,
+  `{"profile":"WARP-07"}` (saved profile name or key), `{"index":6}` (saved profile
+  index), or `{"all":true}` to clear every cooldown record. Multiple selectors are
+  ANDed to target a specific record. Add `"use":true` to switch to the matching saved
+  profile immediately and verify its public IP through the tunnel (same verification
+  as rotation; `previous_ip`/`public_ip` updated); release-only returns the normal
+  proxy status. Response is proxy status plus `ok`, `released` (number of history
+  records removed), `message`, and for `use:true` `used_index`, `used_profile`,
+  `public_ip` (plus `profile_index`/`profile_name` for release-only when matched).
+  Empty selectors → `400`; an unmatched selector succeeds with `released:0`.
 * `POST /api/proxy/rotate` → manually rotate to the next saved profile (round-robin),
-  verifying the exit public IP through the proxy tunnel before applying. Failed or
-  same-IP candidates are skipped; the previous proxy is retained if all fail. Response
-  is proxy status plus `ok`, `message`, `error` (on failure), `attempts` (index,
-  profile, endpoint, ok, ip, same_ip, elapsed_ms, error), `previous_ip`, `new_ip`,
-  `changed`, `profile`, `elapsed_ms`. Requires at least two saved profiles; action
-  failures return HTTP 200 with `ok:false` and `error`.
+  verifying the exit public IP through the proxy tunnel before applying. Profiles in
+  pool-reuse cooldown are still probed so a WARP tunnel whose public IP changed is
+  noticed as fresh. It never selects the current/same public IP, skips failed endpoints
+  (and sibling profiles sharing an endpoint that failed at transport level), and prefers
+  a fresh exit. When every reachable distinct IP is in cooldown, it selects the
+  least-recently-used reachable distinct IP and marks it reused instead of failing; if no
+  different IP is reachable the previous proxy is retained and the error says so.
+  Response is proxy status plus `ok`, `message`, `error` (on failure), `reused`, `attempts`
+  (index, profile, endpoint, ok, ip, same_ip, cooldown, reused, selected, skipped,
+  endpoint_failed, elapsed_ms, error), `previous_ip`, `new_ip`, `changed`, `profile`,
+  `elapsed_ms`. Requires at least two saved profiles; action failures return HTTP 200
+  with `ok:false` and `error`.
 * `POST /api/proxy/rotation` `{"enabled":true,"interval_secs":300}` or
   `{"enabled":true,"interval_minutes":5}` → update the timed rotation schedule.
   Interval must be 1 second–30 days; enabling requires at least two saved profiles and
@@ -217,11 +253,28 @@ Unknown mode → `400`.
   that actually differ). It cannot defeat full TLS deep inspection, default-deny
   egress or ECH blocking.
 
+### WireGuard import
+* `POST /api/proxy/import-wireguard` (also `POST /api/proxy/wireguard`) with
+  `{"text":"<WireGuard .conf>","filename":"ProtonVPN_US-NY#12.conf","name":"…",
+  "country":"US","activate":false}` → proxy status plus `ok`, `imported`, `added`,
+  `total`, `index`, `activated`, `activation_requested`, `message`, `profile` and
+  optional `public_ip`/`error`. Accepts plain `[Interface]`/`[Peer]` WireGuard client
+  configs (Proton VPN, Mullvad, IVPN, wg-quick). Private keys are stored only in a 0600
+  file under `wireguard/` and never appear in JSON config, status, exports or CLI output.
+  Activation is verified end-to-end through the loopback SOCKS5 tunnel; if WireGuard UDP
+  is blocked, the profile is saved inactive and the current exit is preserved.
+* `POST /api/proxy/wireguard/helper` ensures the pinned `wireproxy` helper is installed
+  (returns proxy status + `ok`/`message`). The `.deb` bundles
+  `/usr/lib/rethinkd/wireproxy`; as a fallback the root daemon can run the packaged
+  `rethink-wg-helper install` automatically when importing/activating a profile, so no
+  terminal step is required from the user.
+* `GET /api/proxy` includes `wireguard: {helper, available, running, dir}`.
+
 ### GET /api/settings
 ```json
 {"theme":"dark","start_protected":true,"log_level":"info",
  "listen":"127.0.0.1:8777","token_hint":"a1b2c3d4",
- "version":"0.3.0","uptime_s":120,"dry_run":false}
+ "version":"0.3.2","uptime_s":120,"dry_run":false}
 ```
 * `POST /api/settings` → `{"ok":true}`
 

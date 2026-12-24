@@ -14,7 +14,7 @@ use std::time::Duration;
 const INDEX_HTML: &str = include_str!("../../../src/rethinkd/ui/index.html");
 const APP_JS: &str = include_str!("../../../src/rethinkd/ui/app.js");
 const STYLE_CSS: &str = include_str!("../../../src/rethinkd/ui/style.css");
-const ICON_SVG: &str = include_str!("../../../src/rethinkd/ui/icon.svg");
+const ICON_SVG: &str = include_str!("../assets/logo.svg");
 
 pub struct ApiServer {
     stop: Arc<AtomicBool>,
@@ -390,7 +390,13 @@ fn route(
             daemon.remove_custom_list(&percent_decode(cid)).map_err(bad)?;
             Ok(json!({"ok": true}))
         }
-        ("POST", ["api", "blocklists", "refresh"]) => Ok(daemon.refresh_blocklists()),
+        ("POST", ["api", "blocklists", "refresh"]) => {
+            if query.split('&').any(|p| p == "background=1" || p == "background=true") {
+                Ok(daemon.start_blocklist_refresh())
+            } else {
+                Ok(daemon.refresh_blocklists())
+            }
+        }
         ("POST", ["api", "blocklists", "test"]) => {
             let domain = payload.get("domain").and_then(|v| v.as_str()).unwrap_or("").trim();
             if domain.is_empty() {
@@ -445,6 +451,11 @@ fn route(
             Ok(json!({"ok": true}))
         }
         ("POST", ["api", "proxy", "import"]) => daemon.import_proxies(payload).map_err(bad),
+        ("POST", ["api", "proxy", "import-wireguard"])
+        | ("POST", ["api", "proxy", "wireguard"]) => daemon.import_wireguard(payload).map_err(bad),
+        ("POST", ["api", "proxy", "wireguard", "helper"]) => {
+            daemon.install_wireguard_helper().map_err(bad)
+        }
         ("POST", ["api", "proxy", "use"]) => {
             let index = payload
                 .get("index")
@@ -465,6 +476,9 @@ fn route(
         ("POST", ["api", "proxy", "public-ip"]) => Ok(daemon.check_public_ip(payload)),
         ("POST", ["api", "proxy", "rotate"]) => Ok(daemon.rotate_proxy_now()),
         ("POST", ["api", "proxy", "rotation"]) => daemon.configure_rotation(payload).map_err(bad),
+        ("POST", ["api", "proxy", "rotation", "release"]) => {
+            daemon.release_rotation_cooldown(payload).map_err(bad)
+        }
         ("POST", ["api", "mode"]) => {
             let mode = payload.get("mode").and_then(|v| v.as_str()).unwrap_or("");
             daemon.set_mode(mode).map_err(bad)?;

@@ -37,7 +37,7 @@ impl Default for DnsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct UpstreamConfig {
     #[serde(rename = "type")]
@@ -116,7 +116,8 @@ impl Default for FirewallConfig {
     }
 }
 
-/// A saved upstream proxy profile (imported from a list, URL or JSON).
+/// A saved upstream proxy profile (imported from a list, URL or JSON, or a
+/// WireGuard `.conf` imported through the userspace wireproxy helper).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ProxyProfile {
@@ -129,6 +130,14 @@ pub struct ProxyProfile {
     pub password: String,
     pub bypass_lan: bool,
     pub bypass_domains: Vec<String>,
+    /// True when this profile was imported from a WireGuard `.conf` and is
+    /// backed by a local loopback SOCKS5 listener started via `wireproxy`.
+    pub wireguard: bool,
+    /// Internal id of the sanitized WireGuard config stored under
+    /// `<config dir>/wireguard/<wg_id>.conf` (private key never in JSON).
+    pub wg_id: String,
+    /// Optional exit country/region label (e.g. `US`, `DE`, `Netherlands`).
+    pub country: String,
 }
 
 impl Default for ProxyProfile {
@@ -142,15 +151,64 @@ impl Default for ProxyProfile {
             password: String::new(),
             bypass_lan: true,
             bypass_domains: Vec::new(),
+            wireguard: false,
+            wg_id: String::new(),
+            country: String::new(),
         }
     }
 }
 
+/// One exit used by rotation within the reuse-cooldown window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RotationRecord {
+    /// Public IP observed through this exit (empty when only the profile was
+    /// selected manually and no IP check was performed).
+    pub ip: String,
+    /// Stable identity of the saved profile (WireGuard id or endpoint+name).
+    pub profile_key: String,
+    /// Human-readable profile name.
+    pub profile: String,
+    /// Unix seconds when this exit was used.
+    pub at: i64,
+}
+
+impl Default for RotationRecord {
+    fn default() -> Self {
+        Self {
+            ip: String::new(),
+            profile_key: String::new(),
+            profile: String::new(),
+            at: 0,
+        }
+    }
+}
+
+/// Default automatic rotation interval: 30 minutes per exit.
+pub const ROTATION_DEFAULT_INTERVAL_SECS: u64 = 30 * 60;
+
+/// How long an exit stays out of rotation before it may be reused: one full
+/// pass through the saved pool at the configured interval (for example 20
+/// exits every 30 minutes = a 10-hour cycle). Rotation therefore never lands
+/// on the same exit two steps in a row, while a sufficiently large pool keeps
+/// changing the public IP all day instead of locking every exit out for 24h.
+pub fn rotation_cooldown_secs(profile_count: usize, interval_secs: u64) -> i64 {
+    const MAX_COOLDOWN_SECS: i64 = 30 * 24 * 60 * 60;
+    let interval = interval_secs.max(1) as i64;
+    let count = profile_count.max(2) as i64;
+    interval
+        .saturating_mul(count)
+        .clamp(interval, MAX_COOLDOWN_SECS)
+}
+
 /// Automatic public-IP rotation through the saved proxy profiles.
 ///
-/// Rotation cycles round-robin across `profiles`, activates each candidate,
-/// verifies its exit public IP through the proxy tunnel, and skips candidates
-/// that fail or return the same IP as before.
+/// Rotation switches to saved profiles in order, verifies each candidate's
+/// exit public IP through the proxy tunnel, and records every used IP/profile.
+/// An exit or profile stays in cooldown for one full pass through the pool
+/// (`rotation_cooldown_secs`), so each rotation changes the visible IP and a
+/// pool of 20 exits at 30-minute intervals covers a 10-hour day. If every
+/// fresh exit is exhausted rotation waits clearly instead of repeating an IP.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxyRotationConfig {
@@ -169,19 +227,23 @@ pub struct ProxyRotationConfig {
     pub last_ip: String,
     /// Last rotation failure, empty when the last attempt succeeded.
     pub last_error: String,
+    /// Recently used exits (IPs + profiles); entries older than the reuse
+    /// cooldown are pruned automatically.
+    pub history: Vec<RotationRecord>,
 }
 
 impl Default for ProxyRotationConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            interval_secs: 300,
+            interval_secs: ROTATION_DEFAULT_INTERVAL_SECS,
             last_at: 0,
             next_at: 0,
             last_index: -1,
             last_profile: String::new(),
             last_ip: String::new(),
             last_error: String::new(),
+            history: Vec::new(),
         }
     }
 }
@@ -206,6 +268,10 @@ pub struct ProxyConfig {
     /// dialers) connect to public endpoints; without an exemption those
     /// connections would be redirected back into our own proxy and loop.
     pub exempt_cidrs: Vec<String>,
+    /// Local user IDs whose outbound TCP must bypass the transparent redirect.
+    /// Needed for helper daemons such as system Tor (which dials Tor relays
+    /// directly); otherwise their own connections loop back through us.
+    pub exempt_uids: Vec<u32>,
     /// Imported proxy list shown on the Proxy page.
     pub profiles: Vec<ProxyProfile>,
     /// Timed public-IP rotation across the saved profiles.
@@ -225,6 +291,7 @@ impl Default for ProxyConfig {
             bypass_lan: true,
             bypass_domains: Vec::new(),
             exempt_cidrs: default_exempt_cidrs(),
+            exempt_uids: Vec::new(),
             profiles: Vec::new(),
             rotation: ProxyRotationConfig::default(),
         }
@@ -257,6 +324,28 @@ impl ProxyConfig {
     }
 }
 
+/// Snapshot of protection/DNS settings captured before bypass activation so
+/// turning bypass off restores them (and tears down the bypass tunnel).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BypassRollback {
+    pub dns_enabled: bool,
+    pub dns_upstream: UpstreamConfig,
+    pub dns_hijack: bool,
+    pub protected: bool,
+}
+
+impl Default for BypassRollback {
+    fn default() -> Self {
+        Self {
+            dns_enabled: true,
+            dns_upstream: UpstreamConfig::default(),
+            dns_hijack: true,
+            protected: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BypassConfig {
@@ -271,6 +360,11 @@ pub struct BypassConfig {
     pub probe_on_start: bool,
     pub last_selected: String,
     pub last_probe_at: i64,
+    /// Pre-bypass DNS/protection state restored when bypass is disabled.
+    pub rollback: Option<BypassRollback>,
+    /// Remember that proxy rotation was active before bypass was disabled so
+    /// re-activating bypass can resume the timed schedule.
+    pub paused_rotation: bool,
 }
 
 impl Default for BypassConfig {
@@ -285,6 +379,8 @@ impl Default for BypassConfig {
             probe_on_start: false,
             last_selected: String::new(),
             last_probe_at: 0,
+            rollback: None,
+            paused_rotation: false,
         }
     }
 }
@@ -473,16 +569,35 @@ impl ConfigStore {
         if !BLOCK_MODES.contains(&next.dns.block_mode.as_str()) {
             next.dns.block_mode = "sinkhole".into();
         }
-        let rot = &mut next.proxy.rotation;
-        if rot.interval_secs == 0 {
-            rot.interval_secs = 300;
+        if next.proxy.rotation.interval_secs == 0 {
+            next.proxy.rotation.interval_secs = ROTATION_DEFAULT_INTERVAL_SECS;
         }
         const MAX_ROTATE_SECS: u64 = 30 * 24 * 3600;
-        if rot.interval_secs > MAX_ROTATE_SECS {
-            rot.interval_secs = MAX_ROTATE_SECS;
+        if next.proxy.rotation.interval_secs > MAX_ROTATE_SECS {
+            next.proxy.rotation.interval_secs = MAX_ROTATE_SECS;
         }
+        let cooldown = rotation_cooldown_secs(
+            next.proxy.profiles.len(),
+            next.proxy.rotation.interval_secs,
+        );
+        let rot = &mut next.proxy.rotation;
         if rot.last_index < -1 {
             rot.last_index = -1;
+        }
+        // Keep only bounded, correctly timestamped recent history. Future
+        // timestamps are clamped to "now" so imported configs cannot pin an
+        // exit in cooldown forever.
+        let now = now_secs();
+        rot.history.retain(|r| r.at > 0 && r.at <= now + 300);
+        for rec in &mut rot.history {
+            if rec.at > now {
+                rec.at = now;
+            }
+        }
+        rot.history.retain(|r| r.at >= now - cooldown);
+        if rot.history.len() > 512 {
+            let skip = rot.history.len() - 512;
+            rot.history.drain(0..skip);
         }
         for cat in crate::blocklists::CATEGORIES {
             next.blocklists

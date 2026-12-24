@@ -41,6 +41,36 @@ if command -v objdump >/dev/null 2>&1; then
   fi
 fi
 
+# Bundle the pinned MIT-licensed wireproxy helper so WireGuard/Proton VPN
+# .conf imports work immediately after package installation (no runtime
+# download or user terminal step). The daemon also auto-installs it on demand
+# as a fallback for source/unprivileged installs.
+WIREPROXY_VERSION="1.1.3"
+WIREPROXY_URL="https://github.com/windtf/wireproxy/releases/download/v${WIREPROXY_VERSION}/wireproxy_linux_amd64.tar.gz"
+WIREPROXY_SHA256="e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c"
+WIREPROXY_CACHE="target/wireproxy-linux-amd64-v${WIREPROXY_VERSION}"
+if [ "${SKIP_WIREPROXY:-0}" != "1" ] && [ "$ARCH" = "amd64" ]; then
+  if [ ! -x "$WIREPROXY_CACHE" ]; then
+    command -v curl >/dev/null || { echo "curl is required to fetch wireproxy" >&2; exit 1; }
+    command -v sha256sum >/dev/null || { echo "sha256sum is required to verify wireproxy" >&2; exit 1; }
+    command -v tar >/dev/null || { echo "tar is required to extract wireproxy" >&2; exit 1; }
+    wp_tmp="$(mktemp -d)"
+    trap 'rm -rf "$wp_tmp"' EXIT
+    echo "Fetching wireproxy v${WIREPROXY_VERSION} for the .deb..."
+    curl -fsSL --retry 3 --connect-timeout 15 -o "$wp_tmp/wireproxy.tar.gz" "$WIREPROXY_URL"
+    actual="$(sha256sum "$wp_tmp/wireproxy.tar.gz" | awk '{print $1}')"
+    if [ "$actual" != "$WIREPROXY_SHA256" ]; then
+      echo "wireproxy SHA-256 mismatch: expected $WIREPROXY_SHA256 got $actual" >&2
+      exit 1
+    fi
+    tar --no-same-owner -xzf "$wp_tmp/wireproxy.tar.gz" -C "$wp_tmp"
+    [ -f "$wp_tmp/wireproxy" ] || { echo "wireproxy tarball missing binary" >&2; exit 1; }
+    install -m 0755 "$wp_tmp/wireproxy" "$WIREPROXY_CACHE"
+    rm -rf "$wp_tmp"
+    trap - EXIT
+  fi
+fi
+
 mkdir -p "$OUT"
 rm -rf "$OUT/stage" "$OUT/rethinkd_${VERSION}_${ARCH}.deb"
 mkdir -p \
@@ -57,6 +87,11 @@ install -m 0755 target/release/rethinkctl "$STAGE/usr/bin/rethinkctl"
 install -m 0755 target/release/rethink-app "$STAGE/usr/bin/rethink-app"
 install -m 0755 packaging/rethink-root-ui "$STAGE/usr/bin/rethink-root-ui"
 install -m 0755 packaging/rethink-warp-helper "$STAGE/usr/bin/rethink-warp-helper"
+install -m 0755 packaging/rethink-wg-helper "$STAGE/usr/bin/rethink-wg-helper"
+if [ -x "$WIREPROXY_CACHE" ]; then
+  install -d -m 0755 "$STAGE/usr/lib/rethinkd"
+  install -m 0755 "$WIREPROXY_CACHE" "$STAGE/usr/lib/rethinkd/wireproxy"
+fi
 
 install -m 0644 systemd/rethinkd.service "$STAGE/usr/lib/systemd/system/rethinkd.service"
 install -m 0644 packaging/io.github.kusal630.RethinkRoot.desktop "$STAGE/usr/share/applications/io.github.kusal630.RethinkRoot.desktop"

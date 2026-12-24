@@ -68,6 +68,23 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.3.2" date="2026-12-24">
+      <description>
+        <p>WARP pool expansion, resilient public-IP rotation fallback, preset/custom DNS blocklists that populate automatically, and automatic WireGuard helper installation for Proton VPN configs.</p>
+        <ul>
+          <li>Rotation probes exits in cooldown and falls back to the least-recently-used distinct public IP when no fresh exit exists.</li>
+          <li>Blocklist categories show descriptions and auto-fetch on enable; recommended preset lists can be added in one click.</li>
+          <li>WireGuard .conf import automatically installs the pinned wireproxy helper without terminal steps.</li>
+          <li>WARP helper supports up to 19 WARP slots alongside Tor profiles.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.3.1" date="2026-12-24">
+      <description>
+        <p>Public-IP rotation reliability on Fortinet/filtered Wi-Fi: profiles sharing a failed endpoint (for example Tor slots on 127.0.0.1:9050 when Tor is blocked) are skipped after the first transport failure so the rotation reaches working WARP exits within its time budget, with clearer timeout diagnostics.</p>
+        <p>Combined WARP + Tor exit-pool helper mode, WireGuard .conf import, local-helper redirect-exempt UIDs, and rotation history/cooldown. Rotation still verifies every new exit IP and reports real errors.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-24">
       <description>
         <p>Verified Fortinet/filtered-Wi-Fi bypass: local WARP/MASQUE helper support, redirect-exempt tunnel endpoint CIDRs, and live verified transparent proxy bypass with timed public-IP rotation across distinct exits.</p>

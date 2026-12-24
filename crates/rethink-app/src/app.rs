@@ -149,11 +149,18 @@ pub struct RethinkApp {
     proxy_bypass_lan: bool,
     proxy_bypass_domains: String,
     proxy_exempt_cidrs: String,
+    proxy_exempt_uids: String,
     proxy_import_text: String,
     proxy_import_url: String,
     proxy_import_path: String,
     proxy_import_activate: bool,
     proxy_import_replace: bool,
+    // WireGuard import form
+    wg_import_text: String,
+    wg_import_name: String,
+    wg_import_country: String,
+    wg_import_path: String,
+    wg_import_activate: bool,
     proxy_test_target: String,
     // Proxy public IP + auto-rotation form
     rotation_dirty: bool,
@@ -239,15 +246,21 @@ impl RethinkApp {
             proxy_bypass_lan: true,
             proxy_bypass_domains: String::new(),
             proxy_exempt_cidrs: String::new(),
+            proxy_exempt_uids: String::new(),
             proxy_import_text: String::new(),
             proxy_import_url: String::new(),
             proxy_import_path: String::new(),
             proxy_import_activate: true,
             proxy_import_replace: false,
+            wg_import_text: String::new(),
+            wg_import_name: String::new(),
+            wg_import_country: String::new(),
+            wg_import_path: String::new(),
+            wg_import_activate: true,
             proxy_test_target: String::new(),
             rotation_dirty: false,
             rotation_enabled: false,
-            rotation_interval: "5".into(),
+            rotation_interval: "30".into(),
             proxy_ip_busy: None,
             proxy_rotate_busy: None,
             bypass_dirty: false,
@@ -419,10 +432,40 @@ impl RethinkApp {
         self.offline_ticks += 1;
         // Wait for the first background snapshot and a short grace period so a
         // running daemon is never mistaken for an offline one.
-        if self.started_at.elapsed() >= Duration::from_millis(2500) && self.offline_ticks >= 3 {
-            self.auto_started = true;
-            self.request_admin_mode(ctx, true);
+        if self.started_at.elapsed() < Duration::from_millis(2500) || self.offline_ticks < 3 {
+            return;
         }
+        self.auto_started = true;
+        if system_service_installed() {
+            // The root service is installed once and starts at every login;
+            // never re-prompt for admin just because it is still booting or
+            // temporarily stopped. The user can start it from Configure.
+            if !system_service_active() {
+                self.toast(
+                    "Root service rethinkd is installed but not running yet — use Configure → Start root service (no admin prompt at login)",
+                    false,
+                );
+            }
+            self.refresh();
+            return;
+        }
+        self.request_admin_mode(ctx, true);
+    }
+
+    fn request_standard_autostart(&mut self, ctx: &egui::Context) {
+        if self.elevating {
+            return;
+        }
+        self.elevating = true;
+        let tx = self.elevate_tx.clone();
+        let ctx = ctx.clone();
+        ctx.request_repaint();
+        self.toast("Configuring standard-mode login autostart…", true);
+        std::thread::spawn(move || {
+            let result = install_user_autostart_only();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
     }
 
     fn sync_forms(&mut self, ctx: &egui::Context) {
@@ -465,6 +508,16 @@ impl RethinkApp {
                         .join(", ")
                 })
                 .unwrap_or_default();
+            self.proxy_exempt_uids = p["exempt_uids"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_u64())
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
         }
         // Keep the rotation draft in sync with the daemon until the user edits
         // it; polling must never overwrite a half-typed interval.
@@ -475,7 +528,7 @@ impl RethinkApp {
                 .as_u64()
                 .map(|s| s as f64 / 60.0)
                 .or_else(|| rot["interval_minutes"].as_f64())
-                .unwrap_or(5.0)
+                .unwrap_or(30.0)
                 .max(1.0 / 60.0);
             self.rotation_interval = fmt_minutes(minutes);
         }
@@ -999,16 +1052,26 @@ fn fmt_time(ts: i64) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
 }
 
-/// Compact minutes text for the rotation interval field (5, 2.5, 0.25).
+/// Compact minutes text for the rotation interval field (30, 2.5, 0.25).
 fn fmt_minutes(m: f64) -> String {
     if !m.is_finite() {
-        return "5".into();
+        return "30".into();
     }
     if (m - m.round()).abs() < 0.005 {
         format!("{}", m.round() as i64)
     } else {
         let s = format!("{m:.2}");
         s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn fmt_short_duration(secs: u64) -> String {
+    if secs >= 3600 && secs % 3600 == 0 {
+        format!("{}h", secs / 3600)
+    } else if secs >= 60 && secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
     }
 }
 
@@ -1421,6 +1484,88 @@ fn check_domain_test(app: &mut RethinkApp) {
     }
 }
 
+fn system_service_installed() -> bool {
+    [
+        "/lib/systemd/system/rethinkd.service",
+        "/usr/lib/systemd/system/rethinkd.service",
+        "/etc/systemd/system/rethinkd.service",
+    ]
+    .iter()
+    .any(|p| std::path::Path::new(p).is_file())
+}
+
+fn system_service_enabled() -> bool {
+    let linked = [
+        "/etc/systemd/system/multi-user.target.wants/rethinkd.service",
+        "/etc/systemd/system/default.target.wants/rethinkd.service",
+        "/etc/systemd/system/graphical.target.wants/rethinkd.service",
+        "/lib/systemd/system/multi-user.target.wants/rethinkd.service",
+        "/usr/lib/systemd/system/multi-user.target.wants/rethinkd.service",
+    ]
+    .iter()
+    .any(|p| std::path::Path::new(p).exists());
+    linked
+        || std::process::Command::new("systemctl")
+            .args(["is-enabled", "--quiet", "rethinkd.service"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+}
+
+fn system_service_active() -> bool {
+    std::process::Command::new("systemctl")
+        .args(["is-active", "--quiet", "rethinkd.service"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn user_autostart_installed() -> bool {
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(home).join(".config"));
+    base.join("systemd/user/rethinkd.service").is_file()
+        || base.join("autostart/rethink-root-daemon.desktop").is_file()
+}
+
+fn install_user_autostart_only() -> (bool, String) {
+    let Some(bin) = find_rethinkd() else {
+        return (false, "rethinkd binary not found — install the package first".into());
+    };
+    let cfg = if let Ok(path) = std::env::var("RETHINK_CONFIG") {
+        if !path.trim().is_empty() {
+            PathBuf::from(path)
+        } else {
+            default_user_config()
+        }
+    } else {
+        default_user_config()
+    };
+    if let Some(parent) = cfg.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::process::Command::new(&bin)
+        .arg("--install-user-autostart")
+        .arg("--enable")
+        .arg("--config")
+        .arg(&cfg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(st) if st.success() => (
+            true,
+            format!("Standard-mode login autostart enabled ({})", cfg.display()),
+        ),
+        Ok(_) => (false, "Could not enable standard-mode login autostart".into()),
+        Err(e) => (false, format!("Could not enable login autostart: {e}")),
+    }
+}
+
 /// Request administrator permission through pkexec; on decline or failure start
 /// an unprivileged daemon so the app remains usable in standard mode.
 fn elevate_and_start(_auto: bool) -> (bool, String) {
@@ -1466,6 +1611,13 @@ fn elevate_and_start(_auto: bool) -> (bool, String) {
             // pkexec not installed: fall through to standard mode.
         }
         Err(_) => {}
+    }
+
+    if system_service_installed() {
+        return (
+            false,
+            "Administrator permission was not granted — the root service rethinkd is already installed; start it from Configure or with `sudo systemctl start rethinkd` (it starts automatically at every login without asking again)".into(),
+        );
     }
 
     // 2) Standard mode: configure per-user login autostart and start the
@@ -2829,14 +2981,87 @@ impl RethinkApp {
                 ui.add_space(5.0);
             }
             ui.add_space(4.0);
+            let presets = blocklists["presets"].as_array().cloned().unwrap_or_default();
+            if !presets.is_empty() {
+                ui.label(RichText::new("Recommended preset lists (one-click add)").size(11.5).strong().color(p.dim));
+                ui.add_space(2.0);
+                for preset in &presets {
+                    let pname = preset["name"].as_str().unwrap_or("Preset").to_string();
+                    let desc = preset["description"].as_str().unwrap_or("").to_string();
+                    let url = preset["url"].as_str().unwrap_or("").to_string();
+                    let added = preset["added"].as_bool().unwrap_or(false);
+                    let enabled = preset["enabled"].as_bool().unwrap_or(false);
+                    let domains = preset["domains"].as_u64().unwrap_or(0);
+                    let custom_id = preset["custom_id"].as_str().unwrap_or("").to_string();
+                    Frame::new()
+                        .fill(if enabled { alpha(p.accent, 12) } else { p.card2 })
+                        .stroke(Stroke::new(1.0, if enabled { alpha(p.accent, 90) } else { p.border }))
+                        .corner_radius(theme::RADIUS_MD)
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let cw = ui.available_width();
+                            if cw >= 560.0 {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.add(egui::Label::new(RichText::new(&pname).size(12.5).strong().color(p.text)).wrap());
+                                        ui.add(egui::Label::new(RichText::new(&desc).size(11.0).color(p.dim)).wrap());
+                                        if added {
+                                            ui.label(RichText::new(format!("{domains} domains · added")).size(10.5).color(p.dim));
+                                        }
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if added {
+                                            let mut val = enabled;
+                                            if switch(ui, &mut val).changed() {
+                                                self.send("POST", "/api/blocklists", Some(json!({"id": custom_id, "enabled": val})));
+                                            }
+                                            if ui.add(secondary_button("Remove")).clicked() {
+                                                self.send("DELETE", format!("/api/blocklists/custom/{custom_id}"), None);
+                                            }
+                                        } else if ui.add(primary_button("Add")).clicked() {
+                                            self.send("POST", "/api/blocklists/custom", Some(json!({"url": url, "enabled": true})));
+                                            self.toast(format!("Adding {pname}…"), true);
+                                        }
+                                    });
+                                });
+                            } else {
+                                ui.add(egui::Label::new(RichText::new(&pname).size(12.5).strong().color(p.text)).wrap());
+                                ui.add(egui::Label::new(RichText::new(&desc).size(11.0).color(p.dim)).wrap());
+                                ui.horizontal_wrapped(|ui| {
+                                    if added {
+                                        ui.label(RichText::new(format!("{domains} domains · added")).size(10.5).color(p.dim));
+                                        let mut val = enabled;
+                                        if switch(ui, &mut val).changed() {
+                                            self.send("POST", "/api/blocklists", Some(json!({"id": custom_id, "enabled": val})));
+                                        }
+                                        if ui.add(secondary_button("Remove")).clicked() {
+                                            self.send("DELETE", format!("/api/blocklists/custom/{custom_id}"), None);
+                                        }
+                                    } else if ui.add(primary_button("Add")).clicked() {
+                                        self.send("POST", "/api/blocklists/custom", Some(json!({"url": url, "enabled": true})));
+                                        self.toast(format!("Adding {pname}…"), true);
+                                    }
+                                });
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+                ui.add_space(2.0);
+            }
             let custom = blocklists["custom"].as_array().cloned().unwrap_or_default();
             if !custom.is_empty() {
-                ui.label(RichText::new("Custom URL lists").size(11.5).strong().color(p.dim));
+                ui.label(RichText::new("Added custom URL lists").size(11.5).strong().color(p.dim));
                 for entry in &custom {
                     let id = entry["id"].as_str().unwrap_or("").to_string();
                     let url = entry["url"].as_str().unwrap_or("").to_string();
                     let enabled = entry["enabled"].as_bool().unwrap_or(false);
                     let domains = entry["domains"].as_u64().unwrap_or(0);
+                    let name = entry["name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Custom URL list")
+                        .to_string();
                     Frame::new()
                         .fill(p.card2)
                         .corner_radius(theme::RADIUS_MD)
@@ -2848,14 +3073,14 @@ impl RethinkApp {
                                 if switch(ui, &mut val).changed() {
                                     self.send("POST", "/api/blocklists", Some(json!({"id": id, "enabled": val})));
                                 }
-                                ui.label(RichText::new("Custom URL list").size(12.0).strong().color(p.text));
+                                ui.label(RichText::new(&name).size(12.0).strong().color(p.text));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if icon_button(ui, Icon::Close, "", 2).on_hover_text("Remove custom list").clicked() {
                                         self.send("DELETE", format!("/api/blocklists/custom/{id}"), None);
                                     }
                                 });
                             });
-                            ui.add(egui::Label::new(RichText::new(&url).size(12.0).monospace().color(p.text)).wrap());
+                            ui.add(egui::Label::new(RichText::new(&url).size(11.0).monospace().color(p.dim)).wrap());
                             ui.label(RichText::new(format!("{domains} domains")).size(11.5).color(p.dim));
                         });
                     ui.add_space(4.0);
@@ -2872,7 +3097,8 @@ impl RethinkApp {
                     }
                 }
                 if ui.add(secondary_button("Refresh enabled lists")).clicked() {
-                    self.send("POST", "/api/blocklists/refresh", Some(json!({})));
+                    self.send("POST", "/api/blocklists/refresh?background=1", Some(json!({})));
+                    self.toast("Refreshing enabled blocklists in the background…", true);
                 }
             });
             ui.add_space(4.0);
@@ -3479,7 +3705,7 @@ impl RethinkApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             ui.label(RichText::new("Every").size(12.5).color(p.dim));
-                            if input(ui, &mut self.rotation_interval, "5", 88.0) {
+                            if input(ui, &mut self.rotation_interval, "30", 88.0) {
                                 self.rotation_dirty = true;
                             }
                             ui.label(RichText::new("minutes").size(12.5).color(p.dim));
@@ -3620,12 +3846,146 @@ impl RethinkApp {
                                 );
                             });
                         }
+                        ui.add_space(8.0);
+                        let cooldown_secs = rot["cooldown_secs"].as_u64().unwrap_or(1800);
+                        let cycle_secs = rot["cycle_secs"].as_u64().unwrap_or(cooldown_secs);
+                        let used_history = rot["history"].as_array().cloned().unwrap_or_default();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            pill(ui, &format!("{} cycle", fmt_short_duration(cycle_secs)), p.accent2);
+                            pill(
+                                ui,
+                                &format!("{} exit(s) in cooldown", used_history.len()),
+                                if used_history.is_empty() { p.mute } else { p.warn },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Each exit is used for one interval and held out for one full pass through the pool. Rotation prefers a fresh exit and a different public IP; once every reachable distinct IP is in cooldown it reuses the least-recently-used different IP. Release any entry below to make that public IP available again, or switch to its profile immediately.",
+                                )
+                                .size(11.0)
+                                .color(p.mute),
+                            )
+                            .wrap(),
+                        );
+                        if !used_history.is_empty() {
+                            ui.add_space(6.0);
+                            for rec in used_history.iter().take(8) {
+                                let ip = rec["ip"].as_str().unwrap_or("");
+                                let prof = rec["profile"].as_str().unwrap_or("?");
+                                let pkey = rec["profile_key"].as_str().unwrap_or("");
+                                let until = rec["cooldown_until"].as_i64().unwrap_or(0);
+                                let in_cooldown = until > now;
+                                let label = format!(
+                                    "{} · {} · {}",
+                                    if prof.is_empty() { "exit" } else { prof },
+                                    if ip.is_empty() { "no IP recorded" } else { ip },
+                                    if in_cooldown {
+                                        format!("cooldown {}", fmt_in(now, until))
+                                    } else {
+                                        "cooldown expired".to_string()
+                                    }
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(label)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.dim),
+                                        )
+                                        .wrap(),
+                                    );
+                                    let mut selector = serde_json::Map::new();
+                                    if !ip.is_empty() {
+                                        selector.insert("ip".into(), json!(ip));
+                                    }
+                                    if !pkey.is_empty() {
+                                        selector.insert("profile_key".into(), json!(pkey));
+                                    } else if !prof.is_empty() {
+                                        selector.insert("profile".into(), json!(prof));
+                                    }
+                                    if !selector.is_empty() {
+                                        let mut use_payload = selector.clone();
+                                        use_payload.insert("use".into(), json!(true));
+                                        let use_btn = ui.add_enabled(
+                                            !rotation_busy,
+                                            secondary_button("Use again").compact(),
+                                        );
+                                        if use_btn
+                                            .on_hover_text(
+                                                "Release this IP from cooldown and switch to this profile now, verifying the public IP",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.proxy_rotate_busy = Some(Instant::now());
+                                            self.send_tagged(
+                                                "POST",
+                                                "/api/proxy/rotation/release",
+                                                Some(Value::Object(use_payload)),
+                                                "rotate",
+                                                Some(120),
+                                            );
+                                        }
+                                        let clear_btn = ui.add_enabled(
+                                            !rotation_busy,
+                                            secondary_button("Clear cooldown").compact(),
+                                        );
+                                        if clear_btn
+                                            .on_hover_text(
+                                                "Remove this entry from the cooldown history so rotation may pick this public IP again",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.send(
+                                                "POST",
+                                                "/api/proxy/rotation/release",
+                                                Some(Value::Object(selector)),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                            if used_history.len() > 8 {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "+ {} more recently used exit(s)",
+                                            used_history.len() - 8
+                                        ))
+                                        .size(11.0)
+                                        .color(p.mute),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            ui.add_space(4.0);
+                            let clear_all = ui.add_enabled(
+                                !rotation_busy,
+                                secondary_button("Clear all cooldowns").compact(),
+                            );
+                            if clear_all
+                                .on_hover_text(
+                                    "Release every public IP in the rotation cooldown history",
+                                )
+                                .clicked()
+                            {
+                                self.send(
+                                    "POST",
+                                    "/api/proxy/rotation/release",
+                                    Some(json!({"all": true})),
+                                );
+                            }
+                        }
 
                         ui.add_space(10.0);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Rotation reduces correlation between exit IPs but needs at least two working exit proxies of your own; it cannot defeat full TLS deep inspection, default-deny egress, or ECH blocking.",
+                                    "Rotation reduces correlation between exit IPs but needs multiple working exit proxies of your own; it cannot defeat full TLS deep inspection, default-deny egress, or ECH blocking.",
                                 )
                                 .size(11.0)
                                 .color(p.mute),
@@ -3720,6 +4080,7 @@ impl RethinkApp {
                     "bypass_lan": self.proxy_bypass_lan,
                     "bypass_domains": self.proxy_bypass_domains,
                     "exempt_cidrs": self.proxy_exempt_cidrs,
+                    "exempt_uids": self.proxy_exempt_uids,
                 });
                 if !self.proxy_password.is_empty() {
                     body["password"] = json!(self.proxy_password);
@@ -3787,9 +4148,14 @@ impl RethinkApp {
                     if input(ui, &mut self.proxy_exempt_cidrs, "e.g. 162.159.192.0/20", 320.0) {
                         self.proxy_dirty = true;
                     }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Redirect-exempt UIDs").color(p.dim));
+                    if input(ui, &mut self.proxy_exempt_uids, "e.g. system Tor UID", 320.0) {
+                        self.proxy_dirty = true;
+                    }
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Public tunnel/VPN endpoints dialed by local helpers bypass the transparent redirect so they cannot loop.")
+                            RichText::new("Public tunnel/VPN endpoints and helper users (such as system Tor's UID) bypass the transparent redirect so their own connections cannot loop.")
                                 .size(11.0)
                                 .color(p.dim),
                         )
@@ -4037,6 +4403,138 @@ impl RethinkApp {
             );
         });
 
+        // WireGuard import
+        section_sub(ui, "Import WireGuard .conf", Some("Imported WireGuard profiles run through the pinned wireproxy helper on loopback SOCKS5 and can be selected or rotated like any proxy. The private key is stored only in a 0600 file under the daemon's wireguard directory — never in JSON, status, exports or CLI output. Activation is verified end-to-end through the tunnel first: if a Fortinet/college firewall blocks WireGuard UDP, the profile is saved inactive and the working exit is kept untouched (use Cloudflare WARP MASQUE via rethink-warp-helper on that network)."), |ui| {
+            let w = ui.available_width();
+            let wg_status = px["wireguard"].clone();
+            let helper_ok = wg_status["available"].as_bool().unwrap_or(false);
+            if !helper_ok {
+                quote_box(ui, p.warn, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        pill(ui, "WireGuard helper not installed yet", p.warn);
+                        ui.label(
+                            RichText::new("Importing or activating a WireGuard profile (or using the button) downloads and installs the pinned wireproxy helper automatically through the rethinkd service — no terminal needed.")
+                                .size(11.5)
+                                .color(p.warn),
+                        );
+                        if ui.add(primary_button("Install helper now")).clicked() {
+                            self.send_tagged(
+                                "POST",
+                                "/api/proxy/wireguard/helper",
+                                Some(json!({})),
+                                "wg-helper",
+                                Some(120),
+                            );
+                            self.toast("Installing WireGuard helper…", true);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
+            ui.add(
+                TextEdit::multiline(&mut self.wg_import_text)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(4)
+                    .hint_text("[Interface]\nPrivateKey = ...\nAddress = 10.x.y.z/32\nDNS = ...\n\n[Peer]\nPublicKey = ...\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = host:51820"),
+            );
+            ui.add_space(6.0);
+            let mut text_clicked = false;
+            let mut file_clicked = false;
+            if w >= 720.0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Name").color(p.dim));
+                    let _ = input(ui, &mut self.wg_import_name, "optional (e.g. Proton-US)", 200.0);
+                    ui.label(RichText::new("Country").color(p.dim));
+                    let _ = input(ui, &mut self.wg_import_country, "auto / US / DE", 120.0);
+                    let mut act = self.wg_import_activate;
+                    if switch(ui, &mut act).changed() {
+                        self.wg_import_activate = act;
+                    }
+                    ui.label(RichText::new("Activate now").size(12.0).color(p.text));
+                    if ui.add(primary_button("Import WireGuard config")).clicked() {
+                        text_clicked = true;
+                    }
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Name").color(p.dim));
+                    let _ = input(ui, &mut self.wg_import_name, "optional", 180.0);
+                    ui.label(RichText::new("Country").color(p.dim));
+                    let _ = input(ui, &mut self.wg_import_country, "auto / US", 110.0);
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let mut act = self.wg_import_activate;
+                    if switch(ui, &mut act).changed() {
+                        self.wg_import_activate = act;
+                    }
+                    ui.label(RichText::new("Activate now").size(12.0).color(p.text));
+                    if ui.add(primary_button("Import WireGuard config")).clicked() {
+                        text_clicked = true;
+                    }
+                });
+            }
+            ui.add_space(6.0);
+            if w >= 620.0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Or read .conf file").color(p.dim));
+                    let _ = input(ui, &mut self.wg_import_path, "/path/to/profile.conf", 300.0);
+                    if ui.add(secondary_button("Import .conf file")).clicked() {
+                        file_clicked = true;
+                    }
+                });
+            } else {
+                ui.label(RichText::new("Or read .conf file").color(p.dim));
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    let _ = input(ui, &mut self.wg_import_path, "/path/to/profile.conf", (w - 130.0).max(120.0));
+                    if ui.add(secondary_button("Import .conf file")).clicked() {
+                        file_clicked = true;
+                    }
+                });
+            }
+            if text_clicked {
+                let text = self.wg_import_text.trim().to_string();
+                if text.is_empty() {
+                    self.toast("Paste a WireGuard [Interface]/[Peer] .conf first", false);
+                } else {
+                    let mut body = json!({
+                        "text": text,
+                        "activate": self.wg_import_activate,
+                    });
+                    if !self.wg_import_name.trim().is_empty() {
+                        body["name"] = json!(self.wg_import_name.trim());
+                    }
+                    if !self.wg_import_country.trim().is_empty() {
+                        body["country"] = json!(self.wg_import_country.trim());
+                    }
+                    self.wg_import_text.clear();
+                    self.send("POST", "/api/proxy/import-wireguard", Some(body));
+                }
+            }
+            if file_clicked {
+                let path = self.wg_import_path.trim().to_string();
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        let mut body = json!({
+                            "text": text,
+                            "filename": std::path::Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                            "activate": self.wg_import_activate,
+                        });
+                        if !self.wg_import_name.trim().is_empty() {
+                            body["name"] = json!(self.wg_import_name.trim());
+                        }
+                        if !self.wg_import_country.trim().is_empty() {
+                            body["country"] = json!(self.wg_import_country.trim());
+                        }
+                        self.send("POST", "/api/proxy/import-wireguard", Some(body));
+                    }
+                    Err(e) => self.toast(format!("Cannot read {path}: {e}"), false),
+                }
+            }
+        });
+
         // Saved profiles
         section_sub(ui, &format!("Saved profiles ({})", profiles.len()), Some("Click Use to activate a profile, Test to verify its tunnel, or Remove to delete it"), |ui| {
             if profiles.is_empty() {
@@ -4051,6 +4549,8 @@ impl RethinkApp {
                 let user = prof["username"].as_str().unwrap_or("").to_string();
                 let active = prof["active"].as_bool().unwrap_or(false);
                 let selected = prof["selected"].as_bool().unwrap_or(false);
+                let is_wg = prof["wireguard"].as_bool().unwrap_or(false);
+                let country = prof["country"].as_str().unwrap_or("").to_string();
                 let color = if active { p.good } else if selected { p.accent } else { p.mute };
                 Frame::new()
                     .fill(if active { alpha(p.good, 12) } else { p.card2 })
@@ -4074,7 +4574,14 @@ impl RethinkApp {
                                 ui.vertical(|ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.add(egui::Label::new(RichText::new(&name).strong().size(12.5).color(p.text)).wrap());
-                                        pill(ui, &kind, if kind.ends_with('s') { p.accent2 } else { p.accent });
+                                        if is_wg {
+                                            pill(ui, "WireGuard", p.accent2);
+                                        } else {
+                                            pill(ui, &kind, if kind.ends_with('s') { p.accent2 } else { p.accent });
+                                        }
+                                        if !country.is_empty() {
+                                            pill(ui, &country, p.warn);
+                                        }
                                         if active {
                                             pill_dot(ui, "active", p.good);
                                         } else if selected {
@@ -4951,6 +5458,73 @@ impl RethinkApp {
                 kv(ui, "Token hint", settings["token_hint"].as_str().unwrap_or("?"));
             });
         });
+
+        let mut enable_root = false;
+        let mut enable_standard = false;
+        {
+            let p = pal();
+            section_sub(ui, "Root service & start at login", Some("One administrator approval installs rethinkd as a root systemd service that starts at every boot. After that the app connects with the stored token and never asks for a password again."), |ui| {
+                let admin = self.snapshot.privileged();
+                let connected = self.snapshot.connected;
+                let sys_installed = system_service_installed();
+                let sys_enabled = system_service_enabled();
+                let user_auto = user_autostart_installed();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    pill_dot(
+                        ui,
+                        if admin { "Root service active" } else if sys_installed { "Root service installed" } else { "Standard mode" },
+                        if admin { p.good } else if sys_installed { p.accent } else { p.warn },
+                    );
+                    if sys_installed {
+                        pill_dot(ui, if sys_enabled { "starts at boot" } else { "boot autostart off" }, if sys_enabled { p.good } else { p.warn });
+                    }
+                    if user_auto {
+                        pill_dot(ui, "standard login autostart on", p.accent2);
+                    }
+                });
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(if admin {
+                            "Running as root: firewall, port-53 hijack and transparent proxy are available, and the service starts with the system at every login without another password prompt."
+                        } else if sys_installed {
+                            "The root service is installed. If it is not running, start it once with the button below or `rethinkctl setup`; it will then start at every login automatically."
+                        } else {
+                            "You have not enabled the root service yet. Approve the admin prompt once now, and rethinkd will run at root level from every login without asking again. If you decline, standard (limited) mode can autostart at login without firewall or port-53 hijack."
+                        })
+                        .size(12.0)
+                        .color(p.dim),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    let label = if sys_installed && !admin {
+                        "Start / repair root service (asks once)"
+                    } else {
+                        "Enable root service + start at login (asks once)"
+                    };
+                    if ui.add(primary_button(label)).clicked() {
+                        enable_root = true;
+                    }
+                    if ui.add(secondary_button("Enable standard login autostart")).clicked() {
+                        enable_standard = true;
+                    }
+                    if !connected {
+                        ui.label(RichText::new("Daemon is offline").size(11.5).color(p.warn));
+                    }
+                });
+            });
+        }
+        if enable_root {
+            let ctx = ui.ctx().clone();
+            self.request_admin_mode(&ctx, false);
+        }
+        if enable_standard {
+            let ctx = ui.ctx().clone();
+            self.request_standard_autostart(&ctx);
+        }
 
         section_sub(ui, "Configuration backup (export / import)", Some("Exported JSON never contains the API token. Import keeps settings.listen unchanged."), |ui| {
             ui.horizontal_wrapped(|ui| {
