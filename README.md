@@ -8,7 +8,7 @@ Rethink Root runs one small daemon that can own DNS for the whole system, instal
 * **Desktop app**: `rethink-app` — native `eframe`/`egui` window (no browser, no Python/GTK bindings needed): Home, Firewall, DNS & Blocklists, Fortinet Bypass, Proxy, Logs & Activity, Statistics, Configure, About. Layouts adapt from a 360×320 tile through half/quarter/stacked COSMIC/Pop!_OS tilings to full screen.
 * **Web UI**: embedded vanilla HTML/CSS/JS served by the daemon itself — no CDN, no build step, works offline.
 * **CLI**: `rethinkctl` — terminal parity for every feature including `bypass`.
-* **Packaging**: `.deb` + systemd unit running with only `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, AppStream metainfo, desktop/icon assets and a Flatpak standard-mode manifest for COSMIC Store/Flathub metadata review.
+* **Packaging**: `.deb` + systemd unit running with only `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, AppStream metainfo, desktop/icon assets, an optional `rethink-warp-helper` installer for the verified WARP HTTP/2 bypass, and a Flatpak standard-mode manifest for COSMIC Store/Flathub metadata review.
 * Apache-2.0 licensed. No Python runtime is required by the Rust binaries.
 
 > The earlier Python implementation under `src/` and `bin/` is kept untouched as a reference; the Rust workspace in `crates/` is the shipping implementation.
@@ -21,9 +21,10 @@ Rethink Root runs one small daemon that can own DNS for the whole system, instal
 | --- | --- | --- |
 | **DNS filtering** | UDP+TCP server on `127.0.0.1:5300` (+ `127.0.0.42:53` when privileged), all port-53 traffic nat-redirected into it | ad / tracker / malware / social / gambling / adult / crypto lists, per-domain block & allow, sinkhole / NXDOMAIN / SERVFAIL / REFUSED replies, live query log |
 | **Encrypted DNS** | DoH (RFC 8484) + DoT (RFC 7858) over rustls with bootstrap IPs for well-known resolvers | system / plain / DoH / DoT upstreams; custom resolvers |
-| **Fortinet bypass** | Probes DoH/DoT/plain candidates, auto-selects the first working resolver, enables encrypted DNS + port-53 hijack; custom DoH/DoT endpoints | `rethinkctl bypass probe\|activate`, API and UI page; honest limitations listed in the app |
+| **Fortinet bypass** | Probes DoH/DoT/plain candidates, auto-selects the first working resolver, enables encrypted DNS + port-53 hijack; optional WARP/MASQUE HTTP/2 helper (`rethink-warp-helper`) supplies verified exits over TCP/443 when SNI/category filtering blocks sites | `rethinkctl bypass probe\|activate`, API and UI page; helper setup for filtered Wi-Fi; honest limitations listed in the app |
 | **Per-app firewall** | `RETHINK_APPS` chain jumped from `OUTPUT`, matched on `owner --uid-owner` | allow-list or block-list policy, per-app counters, app discovery from `/proc` |
-| **Transparent proxy** | `RETHINK_PROXY` chain REDIRECTs outbound TCP to a local listener which dials via your proxy | HTTP CONNECT, SOCKS5, and TLS-wrapped `https` / `socks5s` on TCP/443; LAN/domain bypass rules |
+| **Transparent proxy** | `RETHINK_PROXY` chain REDIRECTs outbound TCP to a local listener which dials via your proxy | HTTP CONNECT, SOCKS5, and TLS-wrapped `https` / `socks5s` on TCP/443; LAN/domain bypass rules; configurable redirect-exempt CIDRs (defaults cover WARP endpoints so local tunnel helpers never loop) |
+| **Public-IP rotation** | Cycles round-robin through saved proxy profiles and verifies the exit public IP through each tunnel | Manual “Rotate public IP” action + timed automatic rotation (1 s–30 days); skips failed/same-IP candidates and keeps the previous proxy if all fail; shows the real observed IP (needs ≥2 working exit proxies; verified live with distinct WARP exits) |
 | **Activity & stats** | in-memory rolling hour + 24h | queries/min series, top blocked domains, DNS/firewall/proxy event feed, GeoIP country/ASN stats |
 
 Everything is undoable: `rethinkctl off` or the UI switch removes our chains/jumps and leaves the rest of your firewall untouched, because rules only live in our own chains.
@@ -56,7 +57,7 @@ RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --ui          # p
 
 ```bash
 make deb
-sudo dpkg -i dist/rethinkd_0.2.0_amd64.deb
+sudo dpkg -i dist/rethinkd_0.3.0_amd64.deb
 sudo apt-get install -f        # pulls in iptables / xdg-utils if needed
 ```
 
@@ -150,6 +151,9 @@ rethinkctl mode [both|dns|firewall]
 rethinkctl proxy                        # proxy settings (JSON)
 rethinkctl proxy-set http|socks5|https|socks5s <host> <port> [user]
 rethinkctl proxy-on | proxy-off
+rethinkctl proxy-ip [--direct]          # show observed public IP (direct or via proxy)
+rethinkctl proxy-rotate                 # rotate to next verified proxy exit
+rethinkctl proxy-auto on|off|status [--every-min N | --every-sec N]
 rethinkctl log [-n N]                   # tail the DNS query log
 rethinkctl bypass status                # Fortinet bypass status + probe results
 rethinkctl bypass probe [--full] [--apply]
@@ -164,16 +168,69 @@ rethinkctl token [--rotate]
 
 `rethinkd` probes DoH endpoints over TCP/443 and DoT over TCP/853, picks the first working encrypted resolver, and switches the system resolver to it while keeping DNS filtering + port-53 hijack active. Bootstrap IPs let it reach well-known resolvers even when local DNS is poisoned; custom DoH/DoT endpoints can be configured when public ones are blocklisted. The proxy's `https`/`socks5s` modes wrap the proxy handshake in TLS on port 443.
 
-This is standards-based circumvention (encrypted DNS + user-controlled proxy), **not** exploit code. It **cannot** defeat full TLS deep inspection with a trusted CA, default-deny egress, all encrypted-DNS endpoints being blocked, or ECH stripping/blocking (the client does not use ECH). Fortinet CVEs are not used. DPI-resistant tunnels (Xray/VLESS+REALITY, Shadowsocks, obfs4) remain external tools. See [`docs/research-fortinet-bypass.md`](docs/research-fortinet-bypass.md) for sources, mechanisms and limitations.
+This is standards-based circumvention (encrypted DNS + user-controlled proxy/tunnel), **not** exploit code. It **cannot** defeat full TLS deep inspection with a trusted CA, default-deny egress, all encrypted-DNS/tunnel endpoints being blocked, or ECH stripping/blocking (the client does not use ECH). Fortinet CVEs are not used. See [`docs/research-fortinet-bypass.md`](docs/research-fortinet-bypass.md) for sources, mechanisms and limitations, and [`docs/fortinet-bypass-v2.md`](docs/fortinet-bypass-v2.md) for the 2026 FortiOS control review, live SNUC results and roadmap.
+
+### Verified on SNUC/FortiGate Wi-Fi with WARP (MASQUE over HTTP/2)
+
+On the filtered SNUC network, direct traffic to some categorised sites timed out
+(Netflix, Instagram, Twitch, Pornhub), ClientHello fragmentation did not help, and
+Tor/obfs4 endpoints were blocked. **Cloudflare WARP via MASQUE over HTTP/2 on TCP/443**
+worked through the transparent proxy: with two local exits, plain unmodified `curl`
+reached every tested site and timed rotation genuinely changed the public IP.
+
+```bash
+# 1. Optional unprivileged helper (Linux x86_64): pinned usque 5.0.0 + two --user services
+rethink-warp-helper install --accept-tos    # download + verify, enroll if needed, start services
+rethink-warp-helper status                  # service state, ports 18081/18082, exit IPs
+
+# 2. Register both exits as proxy profiles and enable protection + rotation
+rethinkctl proxy-import --replace - <<'EOF'
+socks5://127.0.0.1:18081#WARP-A
+socks5://127.0.0.1:18082#WARP-B
+EOF
+rethinkctl proxy-on
+rethinkctl on
+rethinkctl proxy-auto on --every-min 5
+rethinkctl proxy-rotate                    # or POST /api/proxy/rotate — verifies new IP first
+```
+
+`rethink-warp-helper` is provided by the `.deb` (it is not required for normal
+filtering/DNS/proxy use) and can be removed with `rethink-warp-helper uninstall`. It
+accepts Cloudflare's WARP terms on your behalf only with `--accept-tos`, enrolls two free
+WARP devices, pins the download by SHA-256, and stores credentials in
+`~/.local/share/rethink-warp` (0600). Enable `sudo loginctl enable-linger "$USER"` if you
+want the helpers to start at boot before login.
+
+Why it works and what it does **not** do:
+
+- WARP MASQUE rides inside normal TLS/HTTP/2 to TCP/443, so it survives SNI/category
+  blocking as long as Cloudflare's WARP endpoints are reachable. Two endpoints
+  (`162.159.198.2`, `162.159.199.2`) yielded distinct exits (`104.28.225.172` and
+  `104.28.225.171`) for real timed rotation.
+- The local helper dials public WARP endpoints. `proxy.exempt_cidrs` defaults to
+  `162.159.192.0/20`, `188.114.96.0/22`, `2606:4700:103::/48`; their traffic RETURNs before
+  the iptables REDIRECT, preventing an infinite loop into our own proxy. Any other local
+  tunnel helper dialing public endpoints needs its endpoint CIDRs added (Proxy page in the
+  native app or `POST /api/proxy`).
+- The transparent proxy relays **TCP** (HTTP/HTTPS). UDP/QUIC is not proxied, though
+  browsers fall back to TCP when UDP is blocked. This cannot guarantee access against
+  full TLS deep inspection with a trusted CA, default-deny egress that blocks Cloudflare,
+  ECH blocking, or WARP being blocklisted. Site-level blocks (HTTP 403 from the site's
+  own WAF) and CAPTCHAs remain the site's decision, not a tunnel failure.
+- Verified live on SNUC (2026-12-24): plain user `curl` returned Netflix 302, Instagram
+  200, Twitch 200, Pornhub 302, Wikipedia 301, Reddit 200, YouTube 200, GitHub 200, X 200,
+  Discord 200; direct root traffic to Netflix/Instagram/Twitch/Pornhub still timed out.
+  Timed auto-rotation fired after ~18 s in a 20 s test, changing the exit IP, with Netflix
+  still returning 302; the production schedule is 5 minutes.
 
 ## API & web UI
 
-The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.2). All `/api/*` routes except `/api/session` require `X-Auth-Token` or the `rethink_token` cookie. Bypass routes: `GET/POST /api/bypass`, `POST /api/bypass/probe`, `POST /api/bypass/activate`, `POST /api/bypass/disable`. Static web UI assets are embedded in the daemon binary.
+The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.3). All `/api/*` routes except `/api/session` require `X-Auth-Token` or the `rethink_token` cookie. Bypass routes: `GET/POST /api/bypass`, `POST /api/bypass/probe`, `POST /api/bypass/activate`, `POST /api/bypass/disable`. Proxy rotation routes: `GET/POST /api/proxy/public-ip`, `POST /api/proxy/rotate`, `POST /api/proxy/rotation`; `POST /api/proxy` also validates `exempt_cidrs`. Static web UI assets are embedded in the daemon binary.
 
 ## Repository layout
 
 ```text
-Cargo.toml                  Rust workspace (version 0.2.0)
+Cargo.toml                  Rust workspace (version 0.3.0)
 crates/rethink-core/        library: config, activity, dns (wire/upstream/server),
                             blocklists, http_client (rustls), firewall, proxy, geo,
                             bypass, client, util
@@ -183,9 +240,12 @@ crates/rethink-app/         native eframe/egui GUI + headless --selftest
 src/rethinkd/ui/            web UI assets embedded into rethinkd
 docs/api.md                 HTTP API contract
 docs/research-fortinet-bypass.md  research, sources, limitations
-packaging/, systemd/        packager, smoke test, desktop entries, unit file
+docs/fortinet-bypass-v2.md  deeper Fortinet/FortiOS bypass research + tunnel roadmap
+docs/android-parity.md      RethinkDNS Android parity matrix and gap list
+packaging/, systemd/        packager, smoke test, desktop entries, unit file, rethink-warp-helper
 src/, bin/, tests/          legacy Python implementation retained for reference
-AGENTS.md                   single-file project handoff for coding agents
+AGENTS.md                   project context for coding agents
+PROJECT_STATUS.md           living status tracker: done / in-progress / bugs / backlog
 ```
 
 ## Notes

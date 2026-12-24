@@ -1,4 +1,4 @@
-# rethinkd HTTP API contract (v0.2)
+# rethinkd HTTP API contract (v0.3)
 
 Base URL: `http://127.0.0.1:8777` (configurable). All API routes are JSON.
 
@@ -17,13 +17,13 @@ Errors everywhere else: `{"error": "<message>"}` with 4xx/5xx.
 ## Endpoints
 
 ### GET /api/session
-`{"authed": true|false, "version": "0.2.0"}` — no auth required; lets the UI decide
+`{"authed": true|false, "version": "0.3.0"}` — no auth required; lets the UI decide
 whether to show the token screen.
 
 ### GET /api/status
 ```json
 {
-  "authed": true, "version": "0.2.0", "uptime_s": 1234,
+  "authed": true, "version": "0.3.0", "uptime_s": 1234,
   "protected": true, "mode": "both",
   "privileged": false, "limited": true, "admin_available": false,
   "dry_run": true, "platform": "linux",
@@ -45,7 +45,7 @@ whether to show the token screen.
   "proxy": {"enabled": false, "type": null, "endpoint": null, "active_conns": 0, "relayed": 0,
             "last_error": null},
   "bypass": {"enabled": false, "provider": "auto", "prefer": "doh", "last_selected": ""},
-  "host": {"kernel": "6.x", "os": "Pop!_OS 26.04", "rust": "0.2.0", "uid": 1000}
+  "host": {"kernel": "6.x", "os": "Pop!_OS 26.04", "rust": "0.3.0", "uid": 1000}
 }
 ```
 `mode`: which modules run — `both` | `dns` | `firewall` (see `POST /api/mode`).
@@ -160,20 +160,68 @@ Unknown mode → `400`.
 ```json
 {"enabled": false, "type": "http", "host": "127.0.0.1", "port": 8080,
  "local_port": 0, "username": "", "password_set": false, "bypass_lan": true,
- "bypass_domains": ["*.local"], "active": 0, "relayed": 0, "last_error": null,
- "endpoint": null, "listening_port": 0}
+ "bypass_domains": ["*.local"],
+ "exempt_cidrs": ["162.159.192.0/20", "188.114.96.0/22", "2606:4700:103::/48"],
+ "active": 0, "relayed": 0, "last_error": null,
+ "endpoint": null, "listening_port": 0,
+ "profiles": [], "profile_count": 0, "last_test": null,
+ "public_ip": {"ip": "", "via_proxy": false, "endpoint": "", "at": 0,
+               "elapsed_ms": 0, "error": null},
+ "rotation": {"enabled": false, "interval_secs": 300, "interval_minutes": 5,
+              "busy": false, "last_at": 0, "next_at": 0, "last_index": -1,
+              "last_profile": "", "last_ip": "", "last_error": ""}}
 ```
 * `type`: `http` | `socks5` | `https` | `socks5s` (`https`/`socks5s` wrap the proxy
-  handshake in TLS, useful on port 443). `local_port` 0 reuses `port`; it is the local
-  iptables REDIRECT target port.
+  handshake in TLS, useful on port 443). `local_port` 0 picks the default local
+  transparent-proxy listener port (`18080`); it is the local iptables REDIRECT
+  target and never reuses `port` (which is the upstream proxy port and commonly
+  shares loopback with Tor/ss-local). Set it explicitly if 18080 is taken.
+* `exempt_cidrs`: destination CIDRs that RETURN before the transparent REDIRECT
+  (in addition to root's UID and LAN bypass). Defaults to Cloudflare WARP endpoint
+  ranges (`162.159.192.0/20`, `188.114.96.0/22`, `2606:4700:103::/48`) so a local
+  WARP/MASQUE/helper or VPN dialer does not loop back into our proxy. `POST /api/proxy`
+  accepts a JSON array or comma-separated string; bare IPs normalize to `/32` or `/128`,
+  and any invalid CIDR returns `400` without saving. IPv4 rules go to iptables and
+  IPv6 rules to ip6tables. Local helpers dialing other public endpoints need custom
+  entries here.
 * `POST /api/proxy` same shape (`password` write-only, omitted when empty) → `{"ok":true}`
 * `POST /api/proxy/toggle` `{"enabled":true}` → `{"ok":true}` (requires host+port set)
+* `POST /api/proxy/import`, `POST /api/proxy/use`, `DELETE /api/proxy/profile/<index>`,
+  `POST /api/proxy/test` manage and test saved proxy profiles (`http|socks5|https|socks5s`).
+
+### Public-IP check and rotation
+* `GET /api/proxy/public-ip` or `POST /api/proxy/public-ip` with optional
+  `{"direct":true}` (or `{"via_proxy":false}`) → proxy status plus `ok`, `message`,
+  `error` on failure, and `public_ip` `{ip, via_proxy, endpoint, at, elapsed_ms, error}`.
+  Uses the active proxy tunnel when enabled, otherwise a direct HTTPS IP-echo check.
+  Public-IP detection rejects private/loopback/CGNAT/documentation ranges.
+  After a daemon restart, if no live check has run yet, `public_ip` falls back to the
+  last verified `rotation.last_ip` with `"cached": true` until the next check/rotation.
+* `POST /api/proxy/rotate` → manually rotate to the next saved profile (round-robin),
+  verifying the exit public IP through the proxy tunnel before applying. Failed or
+  same-IP candidates are skipped; the previous proxy is retained if all fail. Response
+  is proxy status plus `ok`, `message`, `error` (on failure), `attempts` (index,
+  profile, endpoint, ok, ip, same_ip, elapsed_ms, error), `previous_ip`, `new_ip`,
+  `changed`, `profile`, `elapsed_ms`. Requires at least two saved profiles; action
+  failures return HTTP 200 with `ok:false` and `error`.
+* `POST /api/proxy/rotation` `{"enabled":true,"interval_secs":300}` or
+  `{"enabled":true,"interval_minutes":5}` → update the timed rotation schedule.
+  Interval must be 1 second–30 days; enabling requires at least two saved profiles and
+  activates the proxy/protection (auto-selecting the first profile if none active).
+  Returns proxy status plus `ok`, `message`; validation errors → `400`.
+  The daemon checks the schedule once per second and runs the same verified rotation.
+* Config `proxy.rotation` defaults:
+  `{"enabled":false,"interval_secs":300,"last_at":0,"next_at":0,"last_index":-1,
+  "last_profile":"","last_ip":"","last_error":""}`.
+* Honest limitation: rotation needs at least two working exit proxies (and exit IPs
+  that actually differ). It cannot defeat full TLS deep inspection, default-deny
+  egress or ECH blocking.
 
 ### GET /api/settings
 ```json
 {"theme":"dark","start_protected":true,"log_level":"info",
  "listen":"127.0.0.1:8777","token_hint":"a1b2c3d4",
- "version":"0.1.3","uptime_s":120,"dry_run":false}
+ "version":"0.3.0","uptime_s":120,"dry_run":false}
 ```
 * `POST /api/settings` → `{"ok":true}`
 

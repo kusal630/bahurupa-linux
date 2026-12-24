@@ -4,13 +4,13 @@ use crate::icons::{self, Icon};
 use crate::state::{handle_shortcut, Snapshot, UiCommand, WorkerMsg};
 use crate::theme::{self, Palette, THEMES};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, Response,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn pal() -> Palette {
     theme::pal()
@@ -148,12 +148,19 @@ pub struct RethinkApp {
     proxy_password: String,
     proxy_bypass_lan: bool,
     proxy_bypass_domains: String,
+    proxy_exempt_cidrs: String,
     proxy_import_text: String,
     proxy_import_url: String,
     proxy_import_path: String,
     proxy_import_activate: bool,
     proxy_import_replace: bool,
     proxy_test_target: String,
+    // Proxy public IP + auto-rotation form
+    rotation_dirty: bool,
+    rotation_enabled: bool,
+    rotation_interval: String,
+    proxy_ip_busy: Option<Instant>,
+    proxy_rotate_busy: Option<Instant>,
 
     // Bypass form
     bypass_dirty: bool,
@@ -231,12 +238,18 @@ impl RethinkApp {
             proxy_password: String::new(),
             proxy_bypass_lan: true,
             proxy_bypass_domains: String::new(),
+            proxy_exempt_cidrs: String::new(),
             proxy_import_text: String::new(),
             proxy_import_url: String::new(),
             proxy_import_path: String::new(),
             proxy_import_activate: true,
             proxy_import_replace: false,
             proxy_test_target: String::new(),
+            rotation_dirty: false,
+            rotation_enabled: false,
+            rotation_interval: "5".into(),
+            proxy_ip_busy: None,
+            proxy_rotate_busy: None,
             bypass_dirty: false,
             bypass_prefer: "doh".into(),
             bypass_provider: "auto".into(),
@@ -261,9 +274,31 @@ impl RethinkApp {
             method,
             path: path.into(),
             body,
+            tag: None,
+            timeout_secs: None,
         });
         // Wake the UI immediately after any action; the worker also wakes us
         // again as soon as the result and fresh snapshot arrive.
+        self.ctx.request_repaint();
+    }
+
+    /// Action with a UI tag (to clear a busy indicator) and an optional longer
+    /// timeout. Public-IP rotation can take a while across several proxies.
+    fn send_tagged(
+        &self,
+        method: &'static str,
+        path: impl Into<String>,
+        body: Option<Value>,
+        tag: &'static str,
+        timeout_secs: Option<u64>,
+    ) {
+        let _ = self.cmd_tx.send(UiCommand::Action {
+            method,
+            path: path.into(),
+            body,
+            tag: Some(tag),
+            timeout_secs,
+        });
         self.ctx.request_repaint();
     }
 
@@ -300,7 +335,12 @@ impl RethinkApp {
                     }
                     self.sync_forms(ctx);
                 }
-                WorkerMsg::ActionResult { ok, message } => {
+                WorkerMsg::ActionResult { ok, message, tag } => {
+                    match tag {
+                        Some("public-ip") => self.proxy_ip_busy = None,
+                        Some("rotate") => self.proxy_rotate_busy = None,
+                        _ => {}
+                    }
                     if !ok {
                         self.toast(message, false);
                     } else if message != "Done" {
@@ -321,6 +361,13 @@ impl RethinkApp {
             if t.at.elapsed() > Duration::from_secs(6) {
                 self.toast = None;
             }
+        }
+        // Safety net: never leave a spinner running if a worker result was lost.
+        if self.proxy_ip_busy.map_or(false, |t| t.elapsed() > Duration::from_secs(30)) {
+            self.proxy_ip_busy = None;
+        }
+        if self.proxy_rotate_busy.map_or(false, |t| t.elapsed() > Duration::from_secs(120)) {
+            self.proxy_rotate_busy = None;
         }
         // Follow OS light/dark switches while the "system" theme is selected.
         let requested = self.snapshot.settings["theme"].as_str().unwrap_or("dark");
@@ -409,6 +456,28 @@ impl RethinkApp {
                         .join(", ")
                 })
                 .unwrap_or_default();
+            self.proxy_exempt_cidrs = p["exempt_cidrs"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+        }
+        // Keep the rotation draft in sync with the daemon until the user edits
+        // it; polling must never overwrite a half-typed interval.
+        if !self.rotation_dirty {
+            let rot = &snap.proxy["rotation"];
+            self.rotation_enabled = rot["enabled"].as_bool().unwrap_or(false);
+            let minutes = rot["interval_secs"]
+                .as_u64()
+                .map(|s| s as f64 / 60.0)
+                .or_else(|| rot["interval_minutes"].as_f64())
+                .unwrap_or(5.0)
+                .max(1.0 / 60.0);
+            self.rotation_interval = fmt_minutes(minutes);
         }
         if !self.bypass_dirty {
             let c = &snap.bypass["config"];
@@ -449,30 +518,32 @@ fn section_sub(ui: &mut Ui, title: &str, subtitle: Option<&str>, add: impl FnOnc
     Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(14)
+        .corner_radius(theme::RADIUS_LG)
         .inner_margin(Margin::same(18))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 2],
-            blur: 10,
-            spread: 0,
-            color: p.shadow,
-        })
+        .shadow(p.elevation(1))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                let (bar, _) = ui.allocate_exact_size(egui::vec2(3.0, 16.0), Sense::hover());
+                let (bar, _) = ui.allocate_exact_size(egui::vec2(3.0, 14.0), Sense::hover());
                 ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
-                ui.label(RichText::new(title).size(15.0).strong().color(p.text));
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(RichText::new(title).size(15.0).strong().color(p.text))
+                        .wrap(),
+                );
             });
             if let Some(sub) = subtitle {
-                ui.add_space(2.0);
-                ui.label(RichText::new(sub).size(12.0).color(p.dim));
+                ui.add_space(3.0);
+                ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(p.dim)).wrap());
             }
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(6.0);
+            ui.add_space(11.0);
+            let (line, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+            ui.painter().rect_filled(line, CornerRadius::ZERO, p.divider());
+            ui.add_space(11.0);
             add(ui);
         });
-    ui.add_space(12.0);
+    ui.add_space(theme::SPACE_MD);
 }
 
 fn metric_card(ui: &mut Ui, label: &str, value: &str, sub: &str, color: Color32, spark: Option<&[f32]>) {
@@ -480,46 +551,53 @@ fn metric_card(ui: &mut Ui, label: &str, value: &str, sub: &str, color: Color32,
     Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(14)
-        .inner_margin(Margin::same(15))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 2],
-            blur: 10,
-            spread: 0,
-            color: p.shadow,
-        })
+        .corner_radius(theme::RADIUS_LG)
+        .inner_margin(Margin::same(16))
+        .shadow(p.elevation(1))
         .show(ui, |ui| {
             let inner = ui.available_width();
             ui.set_min_width(inner);
-            ui.set_min_height(74.0);
+            ui.set_min_height(84.0);
             let spark = spark.filter(|values| values.len() > 1);
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.2, color);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(label.to_uppercase()).size(10.5).strong().color(p.dim),
+                    )
+                    .wrap(),
+                );
+            });
+            ui.add_space(4.0);
             if let Some(values) = spark {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let spark_w = (inner * 0.32).clamp(48.0, 84.0);
-                    let text_w = (inner - spark_w - 8.0).max(60.0);
+                    let spark_w = (inner * 0.30).clamp(44.0, 78.0);
+                    let text_w = (inner - spark_w - 8.0).max(58.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(text_w, 0.0),
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_max_width(text_w);
-                            ui.add(egui::Label::new(RichText::new(label.to_uppercase()).size(10.5).strong().color(p.mute)).wrap());
-                            ui.add_space(1.0);
-                            ui.add(egui::Label::new(RichText::new(value).size(24.0).strong().color(color)).wrap());
+                            ui.add(
+                                egui::Label::new(RichText::new(value).size(26.0).strong().color(p.text))
+                                    .wrap(),
+                            );
                         },
                     );
                     ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                        sparkline(ui, values, color, spark_w, 30.0);
+                        sparkline(ui, values, color, spark_w, 28.0);
                     });
                 });
             } else {
-                ui.add(egui::Label::new(RichText::new(label.to_uppercase()).size(10.5).strong().color(p.mute)).wrap());
-                ui.add_space(1.0);
-                ui.add(egui::Label::new(RichText::new(value).size(24.0).strong().color(color)).wrap());
+                ui.add(
+                    egui::Label::new(RichText::new(value).size(26.0).strong().color(p.text)).wrap(),
+                );
             }
             if !sub.is_empty() {
                 ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(p.dim)).wrap());
+                ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(p.mute)).wrap());
             }
         });
 }
@@ -560,15 +638,16 @@ fn pill(ui: &mut Ui, text: &str, color: Color32) {
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), FontId::proportional(11.5), color);
-    let h = (galley.size().y + 7.0).max(21.0).round();
+    let h = (galley.size().y + 8.0).max(22.0).round();
     let w = galley.size().x + 18.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same((h * 0.5).round().clamp(0.0, 255.0) as u8), alpha(color, 26));
+    let radius = CornerRadius::same((h * 0.5).round().clamp(0.0, 255.0) as u8);
+    painter.rect_filled(rect, radius, alpha(color, 20));
     painter.rect_stroke(
         rect,
-        CornerRadius::same((h * 0.5).round().clamp(0.0, 255.0) as u8),
-        Stroke::new(1.0, alpha(color, 140)),
+        radius,
+        Stroke::new(1.0, alpha(color, 110)),
         StrokeKind::Inside,
     );
     painter.galley(
@@ -582,14 +661,14 @@ fn pill_dot(ui: &mut Ui, text: &str, color: Color32) {
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), FontId::proportional(11.5), color);
-    let h = (galley.size().y + 7.0).max(21.0).round();
+    let h = (galley.size().y + 8.0).max(22.0).round();
     let w = galley.size().x + 30.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), Sense::hover());
     let painter = ui.painter_at(rect);
     let radius = CornerRadius::same((h * 0.5).round().clamp(0.0, 255.0) as u8);
-    painter.rect_filled(rect, radius, alpha(color, 22));
-    painter.rect_stroke(rect, radius, Stroke::new(1.0, alpha(color, 110)), StrokeKind::Inside);
-    painter.circle_filled(egui::pos2(rect.left() + 12.0, rect.center().y), 3.2, color);
+    painter.rect_filled(rect, radius, alpha(color, 18));
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, alpha(color, 95)), StrokeKind::Inside);
+    painter.circle_filled(egui::pos2(rect.left() + 12.0, rect.center().y), 3.0, color);
     painter.galley(
         egui::pos2(rect.left() + 20.0, rect.center().y - galley.size().y * 0.5),
         galley,
@@ -599,129 +678,258 @@ fn pill_dot(ui: &mut Ui, text: &str, color: Color32) {
 
 fn switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
     let p = pal();
-    let desired = egui::vec2(40.0, 22.0);
-    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
-    if resp.clicked() {
+    let enabled = ui.is_enabled();
+    let desired = egui::vec2(42.0, 24.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, mut resp) = ui.allocate_exact_size(desired, sense);
+    if enabled && resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
-    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.13);
-    let radius = CornerRadius::same(11);
-    let track = if *on {
-        p.accent
-    } else if resp.hovered() {
-        p.border_strong
-    } else {
+    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.14);
+    let radius = CornerRadius::same(12);
+    let hovered = enabled && resp.hovered();
+    let track = if !enabled {
+        p.card2
+    } else if *on {
+        if hovered { Palette::mix(p.accent, p.accent_fg, 0.08) } else { p.accent }
+    } else if hovered {
         p.card3
+    } else {
+        p.card2
     };
     let painter = ui.painter_at(rect.expand(2.0));
     painter.rect_filled(rect, radius, track);
     painter.rect_stroke(
         rect,
         radius,
-        Stroke::new(1.0, if *on { p.accent } else { p.border_strong }),
+        Stroke::new(
+            1.0,
+            if !enabled {
+                p.border
+            } else if *on {
+                alpha(p.accent, 0)
+            } else {
+                p.border_strong
+            },
+        ),
         StrokeKind::Inside,
     );
-    let r = 7.0;
+    let r = 8.0;
     let cx = rect.left() + 4.0 + r + t * (desired.x - 8.0 - 2.0 * r);
-    painter.circle_filled(egui::pos2(cx, rect.center().y), r, if *on { p.accent_fg } else { p.dim });
+    let thumb = if !enabled {
+        p.mute
+    } else if *on {
+        p.accent_fg
+    } else {
+        p.dim
+    };
+    // Soft halo behind the thumb gives the control a little depth without
+    // costing an extra draw pass.
+    painter.circle_filled(egui::pos2(cx, rect.center().y), r + 1.5, alpha(thumb, 26));
+    painter.circle_filled(egui::pos2(cx, rect.center().y), r, thumb);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     resp
 }
 
-fn primary_button(text: &str) -> egui::Button<'static> {
-    let p = pal();
-    egui::Button::new(RichText::new(text).color(p.accent_fg).strong())
-        .fill(p.accent)
-        .stroke(Stroke::NONE)
-        .corner_radius(9)
+// ---- buttons ---------------------------------------------------------------
+//
+// A single custom-painted button widget keeps filled / tonal / outlined / text /
+// danger variants visually identical everywhere (radius, height, padding,
+// hover, disabled state) and lets us add leading vector icons.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionKind {
+    Filled,
+    Tonal,
+    Outlined,
+    Text,
+    Danger,
 }
 
-fn secondary_button(text: &str) -> egui::Button<'static> {
+struct ActionButton {
+    label: String,
+    kind: ActionKind,
+    icon: Option<Icon>,
+    compact: bool,
+}
+
+impl ActionButton {
+    fn new(label: impl Into<String>, kind: ActionKind) -> Self {
+        Self { label: label.into(), kind, icon: None, compact: false }
+    }
+
+    fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+}
+
+impl egui::Widget for ActionButton {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let p = pal();
+        let enabled = ui.is_enabled();
+        let (mut bg, mut fg, border) = match self.kind {
+            ActionKind::Filled => (p.accent, p.accent_fg, p.accent),
+            ActionKind::Tonal => (p.accent_soft, p.accent, Color32::TRANSPARENT),
+            ActionKind::Outlined => (Color32::TRANSPARENT, p.text, p.border_strong),
+            ActionKind::Text => (Color32::TRANSPARENT, p.accent, Color32::TRANSPARENT),
+            ActionKind::Danger => (p.bad_soft, p.bad, alpha(p.bad, 150)),
+        };
+        if !enabled {
+            bg = p.card2;
+            fg = p.mute;
+        }
+        let font = FontId::proportional(if self.compact { 12.0 } else { 12.5 });
+        let galley = ui.painter().layout_no_wrap(self.label.clone(), font, fg);
+        let icon_w = if self.icon.is_some() { 19.0 } else { 0.0 };
+        let pad_x = if self.compact { 10.0 } else { 14.0 };
+        let h = if self.compact { 28.0 } else { 32.0 };
+        let w = galley.size().x + pad_x * 2.0 + icon_w;
+        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), sense);
+        let hovered = enabled && resp.hovered();
+        let pressed = enabled && resp.is_pointer_button_down_on();
+        if hovered || pressed {
+            bg = match self.kind {
+                ActionKind::Filled => Palette::mix(p.accent, p.text, if pressed { 0.18 } else { 0.10 }),
+                ActionKind::Tonal => Palette::mix(p.accent_soft, p.accent, if pressed { 0.18 } else { 0.10 }),
+                ActionKind::Outlined | ActionKind::Text => p.card2,
+                ActionKind::Danger => Palette::mix(p.bad_soft, p.bad, if pressed { 0.16 } else { 0.08 }),
+            };
+        }
+        let radius = CornerRadius::same(theme::RADIUS_SM + 2);
+        let painter = ui.painter_at(rect);
+        if bg != Color32::TRANSPARENT {
+            painter.rect_filled(rect, radius, bg);
+        }
+        if border != Color32::TRANSPARENT {
+            painter.rect_stroke(rect, radius, Stroke::new(1.0, if enabled { border } else { p.border }), StrokeKind::Inside);
+        }
+        let mut text_x = rect.left() + pad_x;
+        if let Some(icon) = self.icon {
+            let icon_rect = Rect::from_center_size(
+                egui::pos2(text_x + 7.0, rect.center().y),
+                egui::vec2(14.0, 14.0),
+            );
+            icons::draw_icon(&painter, icon_rect, icon, fg);
+            text_x += icon_w;
+        }
+        painter.galley(
+            egui::pos2(text_x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+        if enabled && (hovered || pressed) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        resp
+    }
+}
+
+fn primary_button(text: &str) -> ActionButton {
+    ActionButton::new(text, ActionKind::Filled)
+}
+
+fn tonal_button(text: &str) -> ActionButton {
+    ActionButton::new(text, ActionKind::Tonal)
+}
+
+fn secondary_button(text: &str) -> ActionButton {
+    ActionButton::new(text, ActionKind::Outlined)
+}
+
+fn danger_button(text: &str) -> ActionButton {
+    ActionButton::new(text, ActionKind::Danger)
+}
+
+#[allow(dead_code)]
+fn text_button(text: &str) -> ActionButton {
+    ActionButton::new(text, ActionKind::Text).compact()
+}
+
+fn segment_button(ui: &mut Ui, label: &str, active: bool, hint: Option<&str>) -> Response {
     let p = pal();
-    egui::Button::new(RichText::new(text).color(p.text))
+    let font = FontId::proportional(12.0);
+    let probe = ui.painter().layout_no_wrap(label.to_string(), font.clone(), p.dim);
+    let w = probe.size().x + 20.0;
+    let h = 27.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click());
+    let hovered = resp.hovered();
+    let fg = if active { p.accent } else if hovered { p.text } else { p.dim };
+    let painter = ui.painter_at(rect);
+    let radius = CornerRadius::same(theme::RADIUS_SM);
+    if active {
+        painter.rect_filled(rect, radius, p.accent_soft);
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, Palette::alpha(p.accent, 80)),
+            StrokeKind::Inside,
+        );
+    } else if hovered {
+        painter.rect_filled(rect, radius, p.card3);
+    }
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    painter.galley(
+        egui::pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    let resp = if let Some(hint) = hint { resp.on_hover_text(hint) } else { resp };
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn segmented_inner(ui: &mut Ui, options: &[(&str, &str, Option<&str>)], current: &str) -> Option<String> {
+    let p = pal();
+    let mut chosen = None;
+    Frame::new()
         .fill(p.card2)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(9)
-}
-
-fn danger_button(text: &str) -> egui::Button<'static> {
-    let p = pal();
-    egui::Button::new(RichText::new(text).color(p.bad).strong())
-        .fill(alpha(p.bad, 24))
-        .stroke(Stroke::new(1.0, alpha(p.bad, 170)))
-        .corner_radius(9)
+        .corner_radius(theme::RADIUS_MD)
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for (value, label, hint) in options {
+                    let active = current.eq_ignore_ascii_case(value);
+                    if segment_button(ui, label, active, *hint).clicked() && !active {
+                        chosen = Some(value.to_string());
+                    }
+                }
+            });
+        });
+    chosen
 }
 
 /// Segmented control; returns the newly clicked value, if any.
 fn segmented(ui: &mut Ui, options: &[(&str, &str)], current: &str) -> Option<String> {
-    let p = pal();
-    let mut chosen = None;
-    Frame::new()
-        .fill(p.card2)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(10)
-        .inner_margin(Margin::same(3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
-                for (value, label) in options {
-                    let active = current.eq_ignore_ascii_case(value);
-                    let b = egui::Button::new(
-                        RichText::new(*label)
-                            .size(12.0)
-                            .strong()
-                            .color(if active { p.accent_fg } else { p.dim }),
-                    )
-                    .fill(if active { p.accent } else { Color32::TRANSPARENT })
-                    .stroke(Stroke::NONE)
-                    .corner_radius(8)
-                    .min_size(egui::vec2(0.0, 26.0));
-                    if ui.add(b).clicked() && !active {
-                        chosen = Some(value.to_string());
-                    }
-                }
-            });
-        });
-    chosen
+    let opts: Vec<(&str, &str, Option<&str>)> =
+        options.iter().map(|(v, l)| (*v, *l, None)).collect();
+    segmented_inner(ui, &opts, current)
 }
 
 /// Mode selector (Both / DNS / Firewall) with explanatory hover hints.
 fn mode_segmented(ui: &mut Ui, current: &str) -> Option<String> {
-    let p = pal();
-    let mut chosen = None;
-    Frame::new()
-        .fill(p.card2)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(10)
-        .inner_margin(Margin::same(3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
-                for (value, label, hint) in [
-                    ("both", "Both", "DNS + firewall filtering"),
-                    ("dns", "DNS", "DNS filtering only"),
-                    ("firewall", "Firewall", "Per-app firewall only"),
-                ] {
-                    let active = current.eq_ignore_ascii_case(value);
-                    let b = egui::Button::new(
-                        RichText::new(label)
-                            .size(12.0)
-                            .strong()
-                            .color(if active { p.accent_fg } else { p.dim }),
-                    )
-                    .fill(if active { p.accent } else { Color32::TRANSPARENT })
-                    .stroke(Stroke::NONE)
-                    .corner_radius(8)
-                    .min_size(egui::vec2(0.0, 26.0));
-                    if ui.add(b).on_hover_text(hint).clicked() && !active {
-                        chosen = Some(value.to_string());
-                    }
-                }
-            });
-        });
-    chosen
+    segmented_inner(
+        ui,
+        &[
+            ("both", "Both", Some("DNS + firewall filtering")),
+            ("dns", "DNS", Some("DNS filtering only")),
+            ("firewall", "Firewall", Some("Per-app firewall only")),
+        ],
+        current,
+    )
 }
 
 fn kv(ui: &mut Ui, key: &str, value: &str) {
@@ -776,12 +984,70 @@ fn input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> bool {
     .changed()
 }
 
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 fn fmt_time(ts: i64) -> String {
     if ts <= 0 {
         return "—".into();
     }
     let secs = ts % 86400;
     format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+/// Compact minutes text for the rotation interval field (5, 2.5, 0.25).
+fn fmt_minutes(m: f64) -> String {
+    if !m.is_finite() {
+        return "5".into();
+    }
+    if (m - m.round()).abs() < 0.005 {
+        format!("{}", m.round() as i64)
+    } else {
+        let s = format!("{m:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Human-readable duration (e.g. `4m 12s`, `2h 5m`).
+fn fmt_span(secs: i64) -> String {
+    let s = secs.abs();
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {}s", s / 60, s % 60)
+    } else if s < 86400 {
+        format!("{}h {}m", s / 3600, (s % 3600) / 60)
+    } else {
+        format!("{}d {}h", s / 86400, (s % 86400) / 3600)
+    }
+}
+
+fn fmt_ago(now: i64, ts: i64) -> String {
+    if ts <= 0 {
+        return "never".into();
+    }
+    let d = now - ts;
+    if d <= 0 {
+        "just now".into()
+    } else {
+        format!("{} ago", fmt_span(d))
+    }
+}
+
+fn fmt_in(now: i64, ts: i64) -> String {
+    if ts <= 0 {
+        return "not scheduled".into();
+    }
+    let d = ts - now;
+    if d <= 0 {
+        "due now".into()
+    } else {
+        format!("in {}", fmt_span(d))
+    }
 }
 
 fn fmt_uptime(secs: i64) -> String {
@@ -890,15 +1156,22 @@ fn bar_row(ui: &mut Ui, label: &str, value_text: &str, fraction: f32, color: Col
 fn quote_box(ui: &mut Ui, color: Color32, add: impl FnOnce(&mut Ui)) {
     let p = pal();
     Frame::new()
-        .fill(alpha(color, 18))
-        .stroke(Stroke::new(1.0, alpha(color, 90)))
-        .corner_radius(10)
-        .inner_margin(Margin::symmetric(12, 8))
+        .fill(alpha(color, if p.light { 14 } else { 18 }))
+        .stroke(Stroke::new(1.0, alpha(color, 75)))
+        .corner_radius(theme::RADIUS_MD)
+        .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            add(ui);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (bar, _) = ui.allocate_exact_size(egui::vec2(3.0, 18.0), Sense::hover());
+                ui.painter().rect_filled(bar, CornerRadius::same(2), color);
+                ui.vertical(|ui| {
+                    ui.set_min_width(ui.available_width());
+                    add(ui);
+                });
+            });
         });
-    let _ = p;
 }
 
 /// Two-pane layout that stacks vertically when the tile/window is narrow.
@@ -987,15 +1260,15 @@ fn compact_nav_button(ui: &mut Ui, page: Page, selected: bool, width: f32) -> eg
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::click());
     let painter = ui.painter_at(rect);
     if selected {
-        painter.rect_filled(rect, CornerRadius::same(8), alpha(p.accent, 34));
+        painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), p.accent_soft);
         painter.rect_stroke(
             rect,
-            CornerRadius::same(8),
-            Stroke::new(1.0, alpha(p.accent, 120)),
+            CornerRadius::same(theme::RADIUS_SM),
+            Stroke::new(1.0, alpha(p.accent, 80)),
             StrokeKind::Inside,
         );
     } else if resp.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(8), p.card2);
+        painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), p.card2);
     }
     let icon_rect = Rect::from_center_size(rect.center(), egui::vec2(17.0, 17.0));
     icons::draw_icon(
@@ -1008,68 +1281,85 @@ fn compact_nav_button(ui: &mut Ui, page: Page, selected: bool, width: f32) -> eg
 }
 
 fn icon_button(ui: &mut Ui, kind: Icon, label: &str, kind_style: u8) -> egui::Response {
-    // kind_style: 0 = secondary, 1 = primary, 2 = danger
+    // kind_style: 0 = secondary/outlined, 1 = primary, 2 = danger
     let p = pal();
     let (fg, bg, border) = match kind_style {
         1 => (p.accent_fg, p.accent, p.accent),
-        2 => (p.bad, alpha(p.bad, 24), alpha(p.bad, 170)),
+        2 => (p.bad, p.bad_soft, alpha(p.bad, 150)),
         _ => (p.text, p.card2, p.border),
     };
     let font = FontId::proportional(12.5);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
-    let w = galley.size().x + 42.0;
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
+    let w = if label.is_empty() { 32.0 } else { galley.size().x + 46.0 };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), Sense::click());
     let hovered = resp.hovered();
-    let fill = if hovered { Palette::mix(bg, fg, 0.10) } else { bg };
+    let fill = if hovered {
+        match kind_style {
+            1 => Palette::mix(p.accent, p.text, 0.12),
+            2 => Palette::mix(p.bad_soft, p.bad, 0.10),
+            _ => p.card3,
+        }
+    } else {
+        bg
+    };
+    let radius = CornerRadius::same(theme::RADIUS_SM + 2);
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(8), fill);
-    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, border), StrokeKind::Inside);
-    let icon_rect = Rect::from_center_size(egui::pos2(rect.left() + 17.0, rect.center().y), egui::vec2(14.0, 14.0));
-    icons::draw_icon(&painter, icon_rect, kind, fg);
-    painter.galley(egui::pos2(rect.left() + 29.0, rect.center().y - galley.size().y * 0.5), galley, fg);
+    painter.rect_filled(rect, radius, fill);
+    if border != Color32::TRANSPARENT {
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+    }
+    if label.is_empty() {
+        let icon_rect = Rect::from_center_size(rect.center(), egui::vec2(15.0, 15.0));
+        icons::draw_icon(&painter, icon_rect, kind, fg);
+    } else {
+        let icon_rect =
+            Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), egui::vec2(14.0, 14.0));
+        icons::draw_icon(&painter, icon_rect, kind, fg);
+        painter.galley(
+            egui::pos2(rect.left() + 31.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     resp
 }
 
 fn nav_row(ui: &mut Ui, selected: bool, kind: Icon, label: &str) -> egui::Response {
     let p = pal();
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 36.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 38.0), Sense::click());
     let hovered = resp.hovered();
     let painter = ui.painter_at(rect);
+    let radius = CornerRadius::same(theme::RADIUS_MD);
     if selected {
-        painter.rect_filled(rect, CornerRadius::same(9), alpha(p.accent, 30));
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(9),
-            Stroke::new(1.0, alpha(p.accent, 90)),
-            StrokeKind::Inside,
-        );
+        painter.rect_filled(rect, radius, p.accent_soft);
         let bar = Rect::from_min_size(
-            egui::pos2(rect.left() + 1.0, rect.center().y - 9.0),
+            egui::pos2(rect.left(), rect.center().y - 9.0),
             egui::vec2(3.0, 18.0),
         );
         painter.rect_filled(bar, CornerRadius::same(2), p.accent);
     } else if hovered {
-        painter.rect_filled(rect, CornerRadius::same(9), p.card2);
+        painter.rect_filled(rect, radius, p.card2);
     }
     let icon_rect = Rect::from_center_size(
-        egui::pos2(rect.left() + 24.0, rect.center().y),
-        egui::vec2(17.0, 17.0),
+        egui::pos2(rect.left() + 26.0, rect.center().y),
+        egui::vec2(18.0, 18.0),
     );
-    icons::draw_icon(
-        &painter,
-        icon_rect,
-        kind,
-        if selected { p.accent } else if hovered { p.text } else { p.dim },
-    );
-    let color = if selected { p.accent } else if hovered { p.text } else { p.dim };
+    let fg = if selected { p.accent } else if hovered { p.text } else { p.dim };
+    icons::draw_icon(&painter, icon_rect, kind, fg);
     painter.text(
-        egui::pos2(rect.left() + 44.0, rect.center().y),
+        egui::pos2(rect.left() + 46.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(13.0),
-        color,
+        fg,
     );
+    if hovered || selected {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     resp
 }
 
@@ -1309,39 +1599,41 @@ impl eframe::App for RethinkApp {
         // ---- navigation -----------------------------------------------------
         if wide {
             egui::SidePanel::left("nav")
-                .exact_width(226.0)
+                .exact_width(240.0)
                 .resizable(false)
                 .frame(
                     Frame::new()
                         .fill(p.sidebar)
                         .stroke(Stroke::new(1.0, p.border))
-                        .inner_margin(Margin::symmetric(13, 16)),
+                        .inner_margin(Margin::symmetric(14, 16)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), Sense::hover());
-                        ui.painter().rect_filled(logo_rect, CornerRadius::same(10), alpha(p.accent, 26));
+                        let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), Sense::hover());
+                        let logo_radius = CornerRadius::same(theme::RADIUS_MD);
+                        ui.painter().rect_filled(logo_rect, logo_radius, p.accent_soft);
                         ui.painter().rect_stroke(
                             logo_rect,
-                            CornerRadius::same(10),
-                            Stroke::new(1.0, alpha(p.accent, 110)),
+                            logo_radius,
+                            Stroke::new(1.0, alpha(p.accent, 90)),
                             StrokeKind::Inside,
                         );
-                        icons::draw_icon(&ui.painter_at(logo_rect), logo_rect.shrink(7.0), Icon::Logo, p.accent);
+                        icons::draw_icon(&ui.painter_at(logo_rect), logo_rect.shrink(8.0), Icon::Logo, p.accent);
+                        ui.add_space(2.0);
                         ui.vertical(|ui| {
-                            ui.add_space(1.0);
+                            ui.add_space(3.0);
                             ui.label(RichText::new("Rethink Root").size(16.0).strong().color(p.text));
                             ui.label(
-                                RichText::new(format!("v{} · native Rust", self.snapshot.version()))
+                                RichText::new(format!("Version {} · Rust", self.snapshot.version()))
                                     .size(10.5)
                                     .color(p.mute),
                             );
                         });
                     });
-                    ui.add_space(14.0);
+                    ui.add_space(16.0);
                     // Keep navigation scrollable and the status card pinned at
                     // the bottom so short sidebar tiles never overlap.
-                    let bottom_h = if self.snapshot.connected { 76.0 } else { 72.0 };
+                    let bottom_h = if self.snapshot.connected { 82.0 } else { 74.0 };
                     let nav_h = (ui.available_height() - bottom_h - 8.0).max(60.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), nav_h),
@@ -1358,15 +1650,15 @@ impl eframe::App for RethinkApp {
                                     for page in Page::ALL {
                                         if page.group() != last_group {
                                             if !last_group.is_empty() {
-                                                ui.add_space(8.0);
+                                                ui.add_space(10.0);
                                             }
                                             ui.label(
                                                 RichText::new(page.group())
-                                                    .size(9.5)
+                                                    .size(10.0)
                                                     .strong()
                                                     .color(p.mute),
                                             );
-                                            ui.add_space(2.0);
+                                            ui.add_space(4.0);
                                             last_group = page.group();
                                         }
                                         let selected = self.page == page;
@@ -1384,10 +1676,10 @@ impl eframe::App for RethinkApp {
                         let admin = self.snapshot.privileged();
                         let status_color = if protected { p.good } else { p.bad };
                         Frame::new()
-                            .fill(p.card2)
+                            .fill(p.card)
                             .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(10)
-                            .inner_margin(Margin::symmetric(11, 9))
+                            .corner_radius(theme::RADIUS_MD)
+                            .inner_margin(Margin::symmetric(12, 10))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
@@ -1407,7 +1699,7 @@ impl eframe::App for RethinkApp {
                                         );
                                     });
                                 });
-                                ui.add_space(3.0);
+                                ui.add_space(4.0);
                                 let priv_row = ui
                                     .horizontal(|ui| {
                                         ui.label(
@@ -1429,10 +1721,10 @@ impl eframe::App for RethinkApp {
                             });
                     } else {
                         Frame::new()
-                            .fill(p.card2)
+                            .fill(p.card)
                             .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(10)
-                            .inner_margin(Margin::symmetric(11, 9))
+                            .corner_radius(theme::RADIUS_MD)
+                            .inner_margin(Margin::symmetric(12, 10))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
@@ -1487,7 +1779,14 @@ impl eframe::App for RethinkApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::hover());
-                            ui.painter().rect_filled(logo_rect, CornerRadius::same(8), alpha(p.accent, 26));
+                            let logo_r = CornerRadius::same(theme::RADIUS_SM);
+                            ui.painter().rect_filled(logo_rect, logo_r, p.accent_soft);
+                            ui.painter().rect_stroke(
+                                logo_rect,
+                                logo_r,
+                                Stroke::new(1.0, alpha(p.accent, 80)),
+                                StrokeKind::Inside,
+                            );
                             icons::draw_icon(&ui.painter_at(logo_rect), logo_rect.shrink(5.5), Icon::Logo, p.accent);
                             ui.add(
                                 egui::Label::new(
@@ -1519,7 +1818,14 @@ impl eframe::App for RethinkApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
-                            ui.painter().rect_filled(logo_rect, CornerRadius::same(8), alpha(p.accent, 26));
+                            let logo_r = CornerRadius::same(theme::RADIUS_SM);
+                            ui.painter().rect_filled(logo_rect, logo_r, p.accent_soft);
+                            ui.painter().rect_stroke(
+                                logo_rect,
+                                logo_r,
+                                Stroke::new(1.0, alpha(p.accent, 80)),
+                                StrokeKind::Inside,
+                            );
                             icons::draw_icon(&ui.painter_at(logo_rect), logo_rect.shrink(6.0), Icon::Logo, p.accent);
                             ui.add_space(2.0);
                             // All nine tabs fit in one row at this width.
@@ -1557,15 +1863,9 @@ impl eframe::App for RethinkApp {
                 let label = if protected { "Protection ON" } else { "Protection OFF" };
                 let protect_btn = || {
                     if protected {
-                        egui::Button::new(RichText::new(label).strong().color(p.accent_fg))
-                            .fill(p.accent)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(9)
+                        primary_button(label)
                     } else {
-                        egui::Button::new(RichText::new(label).strong().color(p.bad))
-                            .fill(alpha(p.bad, 26))
-                            .stroke(Stroke::new(1.0, alpha(p.bad, 150)))
-                            .corner_radius(9)
+                        danger_button(label)
                     }
                 };
                 let header_inline = ui.available_width() >= 820.0;
@@ -1735,7 +2035,7 @@ impl RethinkApp {
         Frame::new()
             .fill(alpha(color, 20))
             .stroke(Stroke::new(1.0, alpha(color, 120)))
-            .corner_radius(16)
+            .corner_radius(theme::RADIUS_LG)
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1791,10 +2091,7 @@ impl RethinkApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let label = if protected { "Pause protection" } else { "Enable protection" };
                             let btn = if protected {
-                                egui::Button::new(RichText::new(label).color(p.text).strong())
-                                    .fill(p.card)
-                                    .stroke(Stroke::new(1.0, p.border_strong))
-                                    .corner_radius(9)
+                                secondary_button(label)
                             } else {
                                 primary_button(label)
                             };
@@ -1829,10 +2126,7 @@ impl RethinkApp {
                         ui.horizontal_wrapped(|ui| {
                             let label = if protected { "Pause protection" } else { "Enable protection" };
                             let btn = if protected {
-                                egui::Button::new(RichText::new(label).color(p.text).strong())
-                                    .fill(p.card)
-                                    .stroke(Stroke::new(1.0, p.border_strong))
-                                    .corner_radius(9)
+                                secondary_button(label)
                             } else {
                                 primary_button(label)
                             };
@@ -1997,7 +2291,7 @@ impl RethinkApp {
                 };
                 Frame::new()
                     .fill(p.card2)
-                    .corner_radius(8)
+                    .corner_radius(theme::RADIUS_SM)
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -2055,7 +2349,7 @@ impl RethinkApp {
                 let resp = Frame::new()
                     .fill(if active { alpha(color, 22) } else { p.card2 })
                     .stroke(Stroke::new(1.0, if active { color } else { p.border }))
-                    .corner_radius(11)
+                    .corner_radius(theme::RADIUS_MD)
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         let inner = ui.available_width();
@@ -2141,7 +2435,7 @@ impl RethinkApp {
                     Frame::new()
                         .fill(if explicit { alpha(eff_color, 12) } else { p.card2 })
                         .stroke(Stroke::new(1.0, if explicit { alpha(eff_color, 80) } else { p.border }))
-                        .corner_radius(10)
+                        .corner_radius(theme::RADIUS_MD)
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
@@ -2496,7 +2790,7 @@ impl RethinkApp {
                 let domains = cat["domains"].as_u64().unwrap_or(0);
                 Frame::new()
                     .fill(if enabled { alpha(p.accent, 12) } else { p.card2 })
-                    .corner_radius(9)
+                    .corner_radius(theme::RADIUS_MD)
                     .inner_margin(Margin::symmetric(10, 7))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -2545,7 +2839,7 @@ impl RethinkApp {
                     let domains = entry["domains"].as_u64().unwrap_or(0);
                     Frame::new()
                         .fill(p.card2)
-                        .corner_radius(9)
+                        .corner_radius(theme::RADIUS_MD)
                         .inner_margin(Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
@@ -2638,7 +2932,7 @@ impl RethinkApp {
         Frame::new()
             .fill(alpha(hero_color, 18))
             .stroke(Stroke::new(1.0, alpha(hero_color, 120)))
-            .corner_radius(16)
+            .corner_radius(theme::RADIUS_LG)
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -2848,7 +3142,7 @@ impl RethinkApp {
                 Frame::new()
                     .fill(if ok { alpha(p.good, 8) } else { alpha(p.bad, 10) })
                     .stroke(Stroke::new(1.0, alpha(color, 70)))
-                    .corner_radius(9)
+                    .corner_radius(theme::RADIUS_MD)
                     .inner_margin(Margin::symmetric(11, 8))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -2910,7 +3204,7 @@ impl RethinkApp {
                 let color = if implemented { p.good } else { p.warn };
                 Frame::new()
                     .fill(p.card2)
-                    .corner_radius(10)
+                    .corner_radius(theme::RADIUS_MD)
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -2953,6 +3247,394 @@ impl RethinkApp {
             _ => metric_card(ui, "Saved profiles", &profiles.len().to_string(), "imported proxies", p.warn, None),
         });
         ui.add_space(12.0);
+
+        // Public IP & rotation
+        let public_ip = px["public_ip"].clone();
+        let rot = px["rotation"].clone();
+        let profile_count = px["profile_count"]
+            .as_u64()
+            .unwrap_or(profiles.len() as u64) as usize;
+        let now = now_secs();
+        let current_rot_enabled = rot["enabled"].as_bool().unwrap_or(false);
+        let rotation_busy =
+            rot["busy"].as_bool().unwrap_or(false) || self.proxy_rotate_busy.is_some();
+        let ip_busy = self.proxy_ip_busy.is_some();
+        section_sub(
+            ui,
+            "Public IP & rotation",
+            Some("Check the current exit IP and rotate between saved proxy profiles"),
+            |ui| {
+                // ---- current public IP card ----
+                let ip = public_ip["ip"].as_str().unwrap_or("");
+                let has_ip = !ip.is_empty();
+                let via_proxy = public_ip["via_proxy"].as_bool().unwrap_or(false);
+                let endpoint = public_ip["endpoint"].as_str().unwrap_or("");
+                let ip_at = public_ip["at"].as_i64().unwrap_or(0);
+                let elapsed_ms = public_ip["elapsed_ms"].as_u64().unwrap_or(0);
+                let ip_err = public_ip["error"].as_str().unwrap_or("");
+                Frame::new()
+                    .fill(p.card2)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(theme::RADIUS_MD)
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(13.0, 13.0), Sense::hover());
+                            icons::draw_icon(
+                                &ui.painter_at(icon_rect),
+                                icon_rect,
+                                Icon::Globe,
+                                p.dim,
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("CURRENT PUBLIC IP")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(p.dim),
+                                )
+                                .wrap(),
+                            );
+                            if has_ip {
+                                if via_proxy {
+                                    pill(ui, "via proxy", p.accent);
+                                } else {
+                                    pill(ui, "direct", p.dim);
+                                }
+                            } else if !ip_err.is_empty() {
+                                pill(ui, "check failed", p.bad);
+                            } else {
+                                pill(ui, "not checked", p.mute);
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(if has_ip { ip } else { "—" })
+                                        .size(24.0)
+                                        .strong()
+                                        .monospace()
+                                        .color(if has_ip { p.text } else { p.mute }),
+                                )
+                                .wrap(),
+                            );
+                            let btn_label = if ip_busy { "Checking…" } else { "Refresh IP" };
+                            let refresh = ui.add_enabled(
+                                !ip_busy,
+                                tonal_button(btn_label).icon(Icon::Refresh),
+                            );
+                            let refresh = if ip_busy {
+                                refresh.on_disabled_hover_text("Public IP check in progress")
+                            } else {
+                                refresh
+                            };
+                            if refresh.clicked() {
+                                self.proxy_ip_busy = Some(Instant::now());
+                                self.send_tagged(
+                                    "POST",
+                                    "/api/proxy/public-ip",
+                                    Some(json!({})),
+                                    "public-ip",
+                                    Some(12),
+                                );
+                            }
+                        });
+                        ui.add_space(5.0);
+                        if via_proxy && !endpoint.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("via {endpoint}"))
+                                        .size(12.0)
+                                        .monospace()
+                                        .color(p.dim),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(2.0);
+                        }
+                        if ip_at > 0 {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "Last checked {} at {} · {} ms",
+                                        fmt_ago(now, ip_at),
+                                        fmt_time(ip_at),
+                                        elapsed_ms
+                                    ))
+                                    .size(11.5)
+                                    .color(p.mute),
+                                )
+                                .wrap(),
+                            );
+                        } else if ip_err.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Run a check to discover the exit IP used by direct traffic or the active proxy."
+                                    )
+                                    .size(11.5)
+                                    .color(p.mute),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if !ip_err.is_empty() {
+                            ui.add_space(8.0);
+                            quote_box(ui, p.bad, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("IP check failed: {ip_err}"))
+                                            .size(11.5)
+                                            .color(p.bad),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
+                    });
+                ui.add_space(theme::SPACE_SM);
+
+                // ---- rotation card ----
+                Frame::new()
+                    .fill(p.card2)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(theme::RADIUS_MD)
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("AUTO-ROTATION")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(p.dim),
+                                )
+                                .wrap(),
+                            );
+                            if current_rot_enabled {
+                                pill_dot(ui, "active", p.good);
+                            } else {
+                                pill_dot(ui, "off", p.mute);
+                            }
+                            if rotation_busy {
+                                pill_dot(ui, "rotating", p.warn);
+                            }
+                            if self.rotation_dirty {
+                                pill(ui, "unsaved changes", p.warn);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Switches to the next saved proxy profile and verifies the new exit IP on a schedule.",
+                                )
+                                .size(11.5)
+                                .color(p.dim),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        let can_enable = profile_count >= 2 || self.rotation_enabled;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let mut en = self.rotation_enabled;
+                            ui.add_enabled_ui(can_enable, |ui| {
+                                if switch(ui, &mut en).changed() {
+                                    self.rotation_enabled = en;
+                                    self.rotation_dirty = true;
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Enable automatic rotation")
+                                        .size(12.5)
+                                        .color(if can_enable { p.text } else { p.mute }),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        if profile_count < 2 {
+                            ui.add_space(3.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "Add at least two saved proxy profiles to enable rotation (currently {profile_count})."
+                                    ))
+                                    .size(11.5)
+                                    .color(p.warn),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        let mut save_schedule = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(RichText::new("Every").size(12.5).color(p.dim));
+                            if input(ui, &mut self.rotation_interval, "5", 88.0) {
+                                self.rotation_dirty = true;
+                            }
+                            ui.label(RichText::new("minutes").size(12.5).color(p.dim));
+                            let save = ui.add_enabled(
+                                !rotation_busy && (profile_count >= 2 || !self.rotation_enabled),
+                                primary_button("Save schedule"),
+                            );
+                            if save.clicked() {
+                                save_schedule = true;
+                            }
+                        });
+                        if save_schedule {
+                            let raw = self.rotation_interval.trim().replace(',', ".");
+                            match raw.parse::<f64>() {
+                                Ok(v) if v.is_finite() && v > 0.0 && v <= 43200.0 => {
+                                    self.rotation_dirty = false;
+                                    let enabled = self.rotation_enabled;
+                                    self.send(
+                                        "POST",
+                                        "/api/proxy/rotation",
+                                        Some(json!({
+                                            "enabled": enabled,
+                                            "interval_minutes": v
+                                        })),
+                                    );
+                                }
+                                _ => self.toast(
+                                    "Rotation interval must be greater than 0 and at most 43200 minutes",
+                                    false,
+                                ),
+                            }
+                        }
+                        ui.add_space(10.0);
+                        let (line, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 1.0),
+                            Sense::hover(),
+                        );
+                        ui.painter()
+                            .rect_filled(line, CornerRadius::ZERO, p.divider());
+                        ui.add_space(10.0);
+
+                        let can_rotate = profile_count >= 2 && !rotation_busy;
+                        let rotate_label = if rotation_busy {
+                            "Rotating…"
+                        } else {
+                            "Rotate public IP now"
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let btn = ui.add_enabled(
+                                can_rotate,
+                                primary_button(rotate_label).icon(Icon::Rotate),
+                            );
+                            let btn = if profile_count < 2 {
+                                btn.on_disabled_hover_text(
+                                    "Add at least two saved proxy profiles first",
+                                )
+                            } else if rotation_busy {
+                                btn.on_disabled_hover_text("A rotation is already in progress")
+                            } else {
+                                btn
+                            };
+                            if btn.clicked() {
+                                self.proxy_rotate_busy = Some(Instant::now());
+                                self.send_tagged(
+                                    "POST",
+                                    "/api/proxy/rotate",
+                                    Some(json!({})),
+                                    "rotate",
+                                    Some(120),
+                                );
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(if profile_count < 2 {
+                                        format!(
+                                            "Needs at least two saved profiles (currently {profile_count})."
+                                        )
+                                    } else if rotation_busy {
+                                        "Rotating and verifying the new exit IP…".to_string()
+                                    } else {
+                                        format!(
+                                            "Switch to the next of {profile_count} saved profiles."
+                                        )
+                                    })
+                                    .size(11.5)
+                                    .color(p.dim),
+                                )
+                                .wrap(),
+                            );
+                        });
+
+                        ui.add_space(8.0);
+                        let next_at = rot["next_at"].as_i64().unwrap_or(0);
+                        let last_at = rot["last_at"].as_i64().unwrap_or(0);
+                        let last_profile = rot["last_profile"].as_str().unwrap_or("");
+                        let last_ip = rot["last_ip"].as_str().unwrap_or("");
+                        let last_index = rot["last_index"].as_i64().unwrap_or(-1);
+                        let last_err = rot["last_error"].as_str().unwrap_or("");
+                        info_grid(ui, |ui| {
+                            kv(
+                                ui,
+                                "Next rotation",
+                                &if current_rot_enabled {
+                                    fmt_in(now, next_at)
+                                } else {
+                                    "not scheduled".into()
+                                },
+                            );
+                            let last_text = if last_at > 0 {
+                                format!("{} ({})", fmt_ago(now, last_at), fmt_time(last_at))
+                            } else {
+                                "never".to_string()
+                            };
+                            kv(ui, "Last rotation", &last_text);
+                            if !last_profile.is_empty() {
+                                let suffix = if last_index >= 0 {
+                                    format!(" (#{})", last_index + 1)
+                                } else {
+                                    String::new()
+                                };
+                                kv(ui, "Last profile", &format!("{last_profile}{suffix}"));
+                            }
+                            if !last_ip.is_empty() {
+                                kv(ui, "Last rotated IP", last_ip);
+                            }
+                        });
+                        if !last_err.is_empty() {
+                            ui.add_space(2.0);
+                            quote_box(ui, p.bad, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("Last rotation failed: {last_err}"))
+                                            .size(11.5)
+                                            .color(p.bad),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
+
+                        ui.add_space(10.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Rotation reduces correlation between exit IPs but needs at least two working exit proxies of your own; it cannot defeat full TLS deep inspection, default-deny egress, or ECH blocking.",
+                                )
+                                .size(11.0)
+                                .color(p.mute),
+                            )
+                            .wrap(),
+                        );
+                    });
+            },
+        );
 
         // Upstream configuration
         section_sub(ui, "Upstream proxy", Some("The transparent local listener redirects TCP traffic to this proxy endpoint"), |ui| {
@@ -3037,6 +3719,7 @@ impl RethinkApp {
                     "username": self.proxy_username,
                     "bypass_lan": self.proxy_bypass_lan,
                     "bypass_domains": self.proxy_bypass_domains,
+                    "exempt_cidrs": self.proxy_exempt_cidrs,
                 });
                 if !self.proxy_password.is_empty() {
                     body["password"] = json!(self.proxy_password);
@@ -3064,7 +3747,7 @@ impl RethinkApp {
                     }
                     ui.add_space(4.0);
                     ui.label(RichText::new("Local redirect port").color(p.dim));
-                    if input(ui, &mut self.proxy_local_port, "0 = reuse port", 140.0) {
+                    if input(ui, &mut self.proxy_local_port, "0 = auto (18080)", 140.0) {
                         self.proxy_dirty = true;
                     }
                 }
@@ -3099,6 +3782,19 @@ impl RethinkApp {
                     if input(ui, &mut self.proxy_bypass_domains, "comma-separated hostnames", 320.0) {
                         self.proxy_dirty = true;
                     }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Redirect-exempt CIDRs").color(p.dim));
+                    if input(ui, &mut self.proxy_exempt_cidrs, "e.g. 162.159.192.0/20", 320.0) {
+                        self.proxy_dirty = true;
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Public tunnel/VPN endpoints dialed by local helpers bypass the transparent redirect so they cannot loop.")
+                                .size(11.0)
+                                .color(p.dim),
+                        )
+                        .wrap(),
+                    );
                 }
             });
             ui.add_space(6.0);
@@ -3359,7 +4055,7 @@ impl RethinkApp {
                 Frame::new()
                     .fill(if active { alpha(p.good, 12) } else { p.card2 })
                     .stroke(Stroke::new(1.0, if active { alpha(p.good, 110) } else { p.border }))
-                    .corner_radius(10)
+                    .corner_radius(theme::RADIUS_MD)
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -3806,7 +4502,7 @@ impl RethinkApp {
                         };
                         Frame::new()
                             .fill(if i % 2 == 0 { p.card2 } else { Color32::TRANSPARENT })
-                            .corner_radius(6)
+                            .corner_radius(theme::RADIUS_SM)
                             .inner_margin(Margin::symmetric(10, 5))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
@@ -3860,7 +4556,7 @@ impl RethinkApp {
                         let blocked = entry["blocked"].as_bool().unwrap_or(false);
                         Frame::new()
                             .fill(if i % 2 == 0 { p.card2 } else { Color32::TRANSPARENT })
-                            .corner_radius(6)
+                            .corner_radius(theme::RADIUS_SM)
                             .inner_margin(Margin::symmetric(10, 5))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
@@ -3914,7 +4610,7 @@ impl RethinkApp {
         Frame::new()
             .fill(p2.card)
             .stroke(Stroke::new(1.0, p2.border))
-            .corner_radius(14)
+            .corner_radius(theme::RADIUS_LG)
             .inner_margin(Margin::same(18))
             .shadow(egui::epaint::Shadow {
                 offset: [0, 2],
@@ -4138,7 +4834,7 @@ impl RethinkApp {
                 let resp = Frame::new()
                     .fill(if active { alpha(color, 20) } else { p.card2 })
                     .stroke(Stroke::new(1.0, if active { color } else { p.border }))
-                    .corner_radius(11)
+                    .corner_radius(theme::RADIUS_MD)
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -4181,7 +4877,7 @@ impl RethinkApp {
                 let resp = Frame::new()
                     .fill(p.card2)
                     .stroke(Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { p.accent } else { p.border }))
-                    .corner_radius(10)
+                    .corner_radius(theme::RADIUS_MD)
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -4313,7 +5009,7 @@ impl RethinkApp {
         Frame::new()
             .fill(alpha(p.accent, 16))
             .stroke(Stroke::new(1.0, alpha(p.accent, 110)))
-            .corner_radius(16)
+            .corner_radius(theme::RADIUS_LG)
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());

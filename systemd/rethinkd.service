@@ -6,20 +6,29 @@ After=network-online.target
 
 [Service]
 Type=simple
-User=rethinkd
+# The daemon applies iptables rules and owns the config/token under
+# /etc/rethinkd. Running as root (with the capability bounding set narrowed
+# below) matches rethinkd --install-system and lets iptables' /run/xtables.lock
+# work regardless of which process created it. Group=rethinkd lets the
+# installing desktop user read the shared token/config via group permissions.
+User=root
 Group=rethinkd
 WorkingDirectory=/var/lib/rethinkd
 Environment=RETHINK_CONFIG=/etc/rethinkd/config.json
+Environment=XDG_CACHE_HOME=/var/lib/rethinkd/cache
 ExecStart=/usr/bin/rethinkd --config /etc/rethinkd/config.json
 Restart=on-failure
 RestartSec=2
+LimitNOFILE=4096
 
 # enough privilege to own the firewall and bind :53, nothing more
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/etc/rethinkd /var/lib/rethinkd
+# /run is needed for iptables' xtables lock; /etc/rethinkd and /var/lib are
+# the daemon's own config/token/cache (GeoIP and blocklist caches).
+ReadWritePaths=/etc/rethinkd /var/lib/rethinkd /run
 ProtectHome=true
 PrivateTmp=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK

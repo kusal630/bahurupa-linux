@@ -146,6 +146,46 @@ impl Default for ProxyProfile {
     }
 }
 
+/// Automatic public-IP rotation through the saved proxy profiles.
+///
+/// Rotation cycles round-robin across `profiles`, activates each candidate,
+/// verifies its exit public IP through the proxy tunnel, and skips candidates
+/// that fail or return the same IP as before.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyRotationConfig {
+    pub enabled: bool,
+    /// Seconds between automatic rotations (minimum 1, maximum 30 days).
+    pub interval_secs: u64,
+    /// Unix seconds of the last rotation attempt (success or failure).
+    pub last_at: i64,
+    /// Unix seconds when the next automatic rotation is due (0 = not scheduled).
+    pub next_at: i64,
+    /// Index of the last successfully activated profile (-1 = none).
+    pub last_index: i64,
+    /// Descriptive name of the last successfully activated profile.
+    pub last_profile: String,
+    /// Public IP observed through the last successfully activated proxy.
+    pub last_ip: String,
+    /// Last rotation failure, empty when the last attempt succeeded.
+    pub last_error: String,
+}
+
+impl Default for ProxyRotationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: 300,
+            last_at: 0,
+            next_at: 0,
+            last_index: -1,
+            last_profile: String::new(),
+            last_ip: String::new(),
+            last_error: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxyConfig {
@@ -161,8 +201,15 @@ pub struct ProxyConfig {
     pub password: String,
     pub bypass_lan: bool,
     pub bypass_domains: Vec<String>,
+    /// Destination CIDRs that must bypass the transparent redirect. Local
+    /// tunnel helpers (Cloudflare WARP / usque, bridge clients, external proxy
+    /// dialers) connect to public endpoints; without an exemption those
+    /// connections would be redirected back into our own proxy and loop.
+    pub exempt_cidrs: Vec<String>,
     /// Imported proxy list shown on the Proxy page.
     pub profiles: Vec<ProxyProfile>,
+    /// Timed public-IP rotation across the saved profiles.
+    pub rotation: ProxyRotationConfig,
 }
 
 impl Default for ProxyConfig {
@@ -177,17 +224,35 @@ impl Default for ProxyConfig {
             password: String::new(),
             bypass_lan: true,
             bypass_domains: Vec::new(),
+            exempt_cidrs: default_exempt_cidrs(),
             profiles: Vec::new(),
+            rotation: ProxyRotationConfig::default(),
         }
     }
 }
 
+/// Cloudflare WARP endpoint ranges used by the bundled/documented bypass helper
+/// (`usque` MASQUE over HTTP/2, WireGuard). Traffic to these ranges bypasses the
+/// transparent redirect so the tunnel itself never loops through our proxy.
+pub fn default_exempt_cidrs() -> Vec<String> {
+    vec![
+        "162.159.192.0/20".into(),
+        "188.114.96.0/22".into(),
+        "2606:4700:103::/48".into(),
+    ]
+}
+
 impl ProxyConfig {
+    /// Port of the local transparent-proxy listener that iptables REDIRECTs to.
+    /// Never reuse `port` by default: `port` is the *upstream* proxy port, which
+    /// is commonly a local SOCKS listener (Tor/ss-local/wireproxy) on the very
+    /// same loopback address; binding the listener there would collide with it
+    /// (or shadow it and loop into ourselves). An explicit `local_port` wins.
     pub fn listen_port(&self) -> u16 {
         if self.local_port != 0 {
             self.local_port
         } else {
-            self.port
+            18080
         }
     }
 }
@@ -407,6 +472,17 @@ impl ConfigStore {
         next.settings.listen = guard.settings.listen.clone();
         if !BLOCK_MODES.contains(&next.dns.block_mode.as_str()) {
             next.dns.block_mode = "sinkhole".into();
+        }
+        let rot = &mut next.proxy.rotation;
+        if rot.interval_secs == 0 {
+            rot.interval_secs = 300;
+        }
+        const MAX_ROTATE_SECS: u64 = 30 * 24 * 3600;
+        if rot.interval_secs > MAX_ROTATE_SECS {
+            rot.interval_secs = MAX_ROTATE_SECS;
+        }
+        if rot.last_index < -1 {
+            rot.last_index = -1;
         }
         for cat in crate::blocklists::CATEGORIES {
             next.blocklists

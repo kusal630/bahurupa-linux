@@ -174,7 +174,7 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
+pub(crate) fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")

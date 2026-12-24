@@ -272,6 +272,65 @@ fn spawn_http_proxy() -> u16 {
     port
 }
 
+fn spawn_ip_proxy(ip: &'static str) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut client = stream;
+                let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while head.len() < 16384 {
+                    match client.read(&mut b) {
+                        Ok(0) => return,
+                        Ok(_) => {
+                            head.push(b[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .is_err()
+                {
+                    return;
+                }
+                // Drain the tunneled HTTP GET before replying.
+                let _ = client.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut get = Vec::new();
+                let mut buf = [0u8; 512];
+                loop {
+                    match client.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            get.extend_from_slice(&buf[..n]);
+                            if get.windows(4).any(|w| w == b"\r\n\r\n") || get.len() > 4096 {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let body = format!("{ip}\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = client.write_all(resp.as_bytes());
+                let _ = client.flush();
+                let _ = client.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    port
+}
+
 fn relay_pair(a: TcpStream, b: TcpStream) {
     let (mut ar, mut aw) = (a.try_clone().unwrap(), a);
     let (mut br, mut bw) = (b.try_clone().unwrap(), b);
@@ -313,7 +372,7 @@ fn daemon_api_end_to_end() {
     let (status, s) = api(p, &d.token, "GET", "/api/status", None);
     assert_eq!(status, 200);
     assert_eq!(s["authed"], true);
-    assert_eq!(s["version"], "0.2.0");
+    assert_eq!(s["version"], "0.3.0");
     assert_eq!(s["protected"], true);
     assert_eq!(s["mode"], "both");
     assert_eq!(s["firewall"]["dry_run"], true);
@@ -434,6 +493,25 @@ fn daemon_api_end_to_end() {
     assert_eq!(px["password_set"], true);
     assert!(px.as_object().unwrap().get("password").is_none());
     assert_eq!(px["type"], "socks5s");
+    assert!(px["exempt_cidrs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "162.159.192.0/20"));
+    assert_eq!(
+        api(p, &d.token, "POST", "/api/proxy", Some(&json!({"exempt_cidrs": ["not-a-cidr"]}))).0,
+        400
+    );
+    let (status, _) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy",
+        Some(&json!({"exempt_cidrs": ["203.0.113.7", "2001:db8::/32"]})),
+    );
+    assert_eq!(status, 200);
+    let (_, px) = api(p, &d.token, "GET", "/api/proxy", None);
+    assert_eq!(px["exempt_cidrs"], json!(["203.0.113.7/32", "2001:db8::/32"]));
     assert_eq!(api(p, &d.token, "POST", "/api/proxy", Some(&json!({"enabled": false}))).0, 200);
 
     // --- config export/import validation ---
@@ -450,7 +528,7 @@ fn daemon_api_end_to_end() {
 
     // --- settings ---
     let (_, settings) = api(p, &d.token, "GET", "/api/settings", None);
-    assert_eq!(settings["version"], "0.2.0");
+    assert_eq!(settings["version"], "0.3.0");
     assert_eq!(settings["dry_run"], true);
     assert_eq!(settings["token_hint"].as_str().unwrap().len(), 8);
     assert_eq!(api(p, &d.token, "POST", "/api/settings", Some(&json!({"listen": "127.0.0.1:9"}))).0, 400);
@@ -526,6 +604,12 @@ fn daemon_proxy_import_use_and_tunnel_test() {
     let (_, before) = api(p, &d.token, "GET", "/api/proxy", None);
     assert_eq!(before["profile_count"], 0);
     assert_eq!(before["profiles"].as_array().unwrap().len(), 0);
+    assert!(before["rotation"].is_object());
+    assert_eq!(before["rotation"]["enabled"], false);
+    assert_eq!(before["rotation"]["interval_secs"], 300);
+    assert_eq!(before["rotation"]["last_index"], -1);
+    assert!(before["public_ip"].is_object());
+    assert_eq!(before["public_ip"]["ip"], "");
 
     // Bad imports are rejected cleanly.
     assert_eq!(
@@ -677,6 +761,285 @@ fn daemon_proxy_import_use_and_tunnel_test() {
     let (_, px) = api(p, &d.token, "GET", "/api/proxy", None);
     assert_eq!(px["enabled"], false);
     assert_eq!(px["listening_port"], 0);
+}
+
+#[test]
+fn daemon_proxy_public_ip_and_rotation_api() {
+    let d = start_daemon("proxy-rotate");
+    let p = d.port;
+    let local_listen = free_port();
+    assert_eq!(
+        api(
+            p,
+            &d.token,
+            "POST",
+            "/api/proxy",
+            Some(&json!({"local_port": local_listen, "enabled": false}))
+        )
+        .0,
+        200
+    );
+
+    // Enabling auto-rotation with fewer than two profiles is a 400.
+    let (status, body) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/rotation",
+        Some(&json!({"enabled": true})),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].is_string());
+    // Invalid values are rejected with 400.
+    for bad in [
+        json!({"interval_secs": 0}),
+        json!({"interval_secs": 99999999999u64}),
+        json!({"interval_minutes": 0}),
+        json!({"interval_minutes": -1}),
+        json!({"enabled": "yes"}),
+        json!({"interval_minutes": "abc"}),
+    ] {
+        let (status, body) = api(p, &d.token, "POST", "/api/proxy/rotation", Some(&bad));
+        assert_eq!(status, 400, "{bad} -> {body}");
+        assert!(body["error"].is_string(), "{body}");
+    }
+    // Manual rotation without enough profiles returns 200 with ok:false.
+    let (status, rot) = api(p, &d.token, "POST", "/api/proxy/rotate", Some(&json!({})));
+    assert_eq!(status, 200, "{rot}");
+    assert_eq!(rot["ok"], false);
+    assert!(rot["error"].is_string());
+    assert_eq!(rot["changed"], false);
+    assert!(rot["attempts"].as_array().unwrap().is_empty());
+
+    // Two mock HTTP proxies with different public IP echo bodies.
+    let port_a = spawn_ip_proxy("1.2.3.4");
+    let port_b = spawn_ip_proxy("5.6.7.8");
+    let text = format!("http://127.0.0.1:{port_a}#Alpha\nhttp://127.0.0.1:{port_b}#Beta\n");
+    let (status, imported) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/import",
+        Some(&json!({"text": text})),
+    );
+    assert_eq!(status, 200, "{imported}");
+    assert_eq!(imported["profile_count"], 2);
+
+    // Enabling rotation with interval_minutes activates profile 0 and schedules.
+    let before = rethink_core::config::now_secs();
+    let (status, cfg) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/rotation",
+        Some(&json!({"enabled": true, "interval_minutes": 1})),
+    );
+    assert_eq!(status, 200, "{cfg}");
+    assert_eq!(cfg["ok"], true);
+    assert_eq!(cfg["rotation"]["enabled"], true);
+    assert_eq!(cfg["rotation"]["interval_secs"], 60);
+    assert!(cfg["rotation"]["next_at"].as_i64().unwrap() >= before + 60);
+    assert_eq!(cfg["enabled"], true);
+    assert_eq!(cfg["profiles"][0]["active"], true);
+    let (_, status_doc) = api(p, &d.token, "GET", "/api/status", None);
+    assert_eq!(status_doc["protected"], true);
+
+    // Public IP check through the active proxy (POST and GET forms).
+    let (status, checked) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/public-ip",
+        Some(&json!({})),
+    );
+    assert_eq!(status, 200, "{checked}");
+    assert_eq!(checked["ok"], true, "{checked}");
+    assert_eq!(checked["public_ip"]["ip"], "1.2.3.4");
+    assert_eq!(checked["public_ip"]["via_proxy"], true);
+    assert_eq!(
+        checked["public_ip"]["endpoint"],
+        format!("http://127.0.0.1:{port_a}")
+    );
+    assert!(checked["public_ip"]["elapsed_ms"].is_u64());
+    let (status, checked_get) = api(p, &d.token, "GET", "/api/proxy/public-ip", None);
+    assert_eq!(status, 200, "{checked_get}");
+    assert_eq!(checked_get["public_ip"]["ip"], "1.2.3.4");
+
+    // Manual rotation switches to profile 1, verifies its IP and persists.
+    let (status, rotated) = api(p, &d.token, "POST", "/api/proxy/rotate", Some(&json!({})));
+    assert_eq!(status, 200, "{rotated}");
+    assert_eq!(rotated["ok"], true, "{rotated}");
+    assert_eq!(rotated["changed"], true);
+    assert_eq!(rotated["previous_ip"], "1.2.3.4");
+    assert_eq!(rotated["new_ip"], "5.6.7.8");
+    assert_eq!(rotated["profile"]["index"], 1);
+    assert_eq!(rotated["profile"]["name"], "Beta");
+    assert_eq!(
+        rotated["profile"]["endpoint"],
+        format!("http://127.0.0.1:{port_b}")
+    );
+    assert!(!rotated["attempts"].as_array().unwrap().is_empty());
+    assert_eq!(rotated["rotation"]["last_index"], 1);
+    assert_eq!(rotated["rotation"]["last_profile"], "Beta");
+    assert_eq!(rotated["rotation"]["last_ip"], "5.6.7.8");
+    assert_eq!(rotated["profiles"][1]["active"], true);
+    assert_eq!(rotated["profiles"][0]["active"], false);
+    assert_eq!(rotated["host"].as_str(), Some("127.0.0.1"));
+    assert_eq!(rotated["port"], json!(port_b));
+    let disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(d.dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(disk["proxy"]["rotation"]["last_ip"], "5.6.7.8");
+    assert_eq!(disk["proxy"]["rotation"]["last_profile"], "Beta");
+    assert_eq!(disk["proxy"]["rotation"]["last_index"], 1);
+    assert_eq!(disk["proxy"]["port"], json!(port_b));
+
+    // One failing profile is skipped and the next working profile is chosen.
+    let dead_port = {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let (status, added) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/import",
+        Some(&json!({"text": format!("http://127.0.0.1:{dead_port}#Dead\n")})),
+    );
+    assert_eq!(status, 200, "{added}");
+    assert_eq!(added["profile_count"], 3);
+    let (status, skipped) = api(p, &d.token, "POST", "/api/proxy/rotate", Some(&json!({})));
+    assert_eq!(status, 200, "{skipped}");
+    assert_eq!(skipped["ok"], true, "{skipped}");
+    assert_eq!(skipped["profile"]["index"], 0);
+    assert_eq!(skipped["profile"]["name"], "Alpha");
+    assert_eq!(skipped["previous_ip"], "5.6.7.8");
+    assert_eq!(skipped["new_ip"], "1.2.3.4");
+    assert_eq!(skipped["changed"], true);
+    let attempts = skipped["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{skipped}");
+    assert_eq!(attempts[0]["index"], 2);
+    assert_eq!(attempts[0]["ok"], false);
+    assert!(attempts[0]["error"].is_string());
+    assert_eq!(attempts[1]["index"], 0);
+    assert_eq!(attempts[1]["ok"], true);
+    assert_eq!(attempts[1]["ip"], "1.2.3.4");
+
+    // Scheduler: enabling with a 1 s interval fires via the daemon maintenance loop.
+    let (status, sched) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/rotation",
+        Some(&json!({"enabled": true, "interval_secs": 1})),
+    );
+    assert_eq!(status, 200, "{sched}");
+    assert_eq!(sched["rotation"]["interval_secs"], 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut fired = false;
+    while Instant::now() < deadline {
+        let (_, px) = api(p, &d.token, "GET", "/api/proxy", None);
+        if px["rotation"]["last_at"].as_i64().unwrap_or(0) > 0
+            && px["rotation"]["last_ip"] == "5.6.7.8"
+        {
+            fired = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(fired, "scheduler did not fire auto-rotation");
+
+    // Disabling clears next_at and stops further rotations.
+    let (status, disabled) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/rotation",
+        Some(&json!({"enabled": false})),
+    );
+    assert_eq!(status, 200, "{disabled}");
+    assert_eq!(disabled["rotation"]["enabled"], false);
+    assert_eq!(disabled["rotation"]["next_at"], 0);
+    let wait_busy = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, px) = api(p, &d.token, "GET", "/api/proxy", None);
+        if !px["rotation"]["busy"].as_bool().unwrap_or(false) {
+            break;
+        }
+        if Instant::now() > wait_busy {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (_, before_idle) = api(p, &d.token, "GET", "/api/proxy", None);
+    let last_at = before_idle["rotation"]["last_at"].as_i64().unwrap_or(0);
+    std::thread::sleep(Duration::from_millis(2200));
+    let (_, after_idle) = api(p, &d.token, "GET", "/api/proxy", None);
+    assert_eq!(after_idle["rotation"]["last_at"].as_i64().unwrap_or(0), last_at);
+}
+
+#[test]
+fn daemon_proxy_rotation_same_ip_is_rejected() {
+    let d = start_daemon("proxy-same-ip");
+    let p = d.port;
+    let local_listen = free_port();
+    assert_eq!(
+        api(
+            p,
+            &d.token,
+            "POST",
+            "/api/proxy",
+            Some(&json!({"local_port": local_listen, "enabled": false}))
+        )
+        .0,
+        200
+    );
+    let port_a = spawn_ip_proxy("1.2.3.4");
+    let port_b = spawn_ip_proxy("1.2.3.4");
+    let text = format!("http://127.0.0.1:{port_a}#One\nhttp://127.0.0.1:{port_b}#Two\n");
+    let (status, _) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/import",
+        Some(&json!({"text": text})),
+    );
+    assert_eq!(status, 200);
+    let (status, used) = api(p, &d.token, "POST", "/api/proxy/use", Some(&json!({"index": 0})));
+    assert_eq!(status, 200, "{used}");
+    let (status, checked) = api(p, &d.token, "POST", "/api/proxy/public-ip", Some(&json!({})));
+    assert_eq!(status, 200, "{checked}");
+    assert_eq!(checked["public_ip"]["ip"], "1.2.3.4");
+
+    let (status, rotated) = api(p, &d.token, "POST", "/api/proxy/rotate", Some(&json!({})));
+    assert_eq!(status, 200, "{rotated}");
+    assert_eq!(rotated["ok"], false, "{rotated}");
+    assert_eq!(rotated["changed"], false);
+    assert!(rotated["new_ip"].is_null());
+    assert!(
+        rotated["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("same public IP"),
+        "{rotated}"
+    );
+    assert!(
+        rotated["rotation"]["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("same public IP"),
+        "{rotated}"
+    );
+    let attempts = rotated["attempts"].as_array().unwrap();
+    assert!(!attempts.is_empty());
+    assert!(attempts
+        .iter()
+        .all(|a| a["ok"] == true && a["same_ip"] == true));
+
+    // The previously active profile stays active.
+    let (_, px) = api(p, &d.token, "GET", "/api/proxy", None);
+    assert_eq!(px["port"], json!(port_a));
+    assert_eq!(px["profiles"][0]["active"], true);
+    assert_eq!(px["profiles"][1]["active"], false);
 }
 
 #[test]

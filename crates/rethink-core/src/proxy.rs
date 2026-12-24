@@ -311,8 +311,11 @@ fn connect_addr(ip: &str, port: u16, timeout: Duration) -> Result<TcpStream, Str
             .ok_or_else(|| format!("resolve {ip}: no address"))?,
     };
     let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect {addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
+    // Honour the caller's deadline for the proxy handshake as well: a proxy
+    // that accepts TCP but never answers must not block for 20 s.
+    let io_timeout = timeout.max(Duration::from_millis(500));
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
     let _ = stream.set_nodelay(true);
     Ok(stream)
 }
@@ -371,6 +374,259 @@ pub fn dial_via_proxy(
         http_handshake(&mut stream, target_ip, target_port, username, password)?;
     }
     Ok(UpstreamStream::Plain(stream))
+}
+
+/// True when `ip` is a globally routable address that a public IP echo service
+/// could plausibly report. Private, loopback, link-local, CGNAT, documentation,
+/// benchmark and reserved ranges are rejected so a misconfigured proxy or a
+/// captive portal page cannot masquerade as the real exit address.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            // IPv4-mapped/compatible forms never appear here (they parse as V6).
+            let o = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // 100.64.0.0/10 CGNAT
+                || o[0] == 0 // 0.0.0.0/8 "this network"
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2) // 192.0.2.0/24 TEST-NET-1
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmark
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100) // 198.51.100.0/24 TEST-NET-2
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113) // 203.0.113.0/24 TEST-NET-3
+                || o[0] >= 240) // 240.0.0.0/4 reserved (incl. broadcast)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link local
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)) // 2001:db8::/32 documentation
+        }
+    }
+}
+
+/// Extract a public IP address from the small text/JSON/HTML bodies returned
+/// by public IP echo services.
+pub fn parse_public_ip(text: &str) -> Option<String> {
+    for token in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '<' | '>' | '{' | '}' | '"' | ',' | ';' | '=' | '\'')
+    }) {
+        let t = token.trim_matches(|c: char| {
+            !(c.is_ascii_hexdigit() || c == '.' || c == ':' || c == '[' || c == ']')
+        });
+        let t = t.trim_matches(['[', ']']);
+        if t.is_empty() {
+            continue;
+        }
+        let Ok(ip) = t.parse::<IpAddr>() else { continue };
+        if is_public_ip(ip) {
+            return Some(ip.to_string());
+        }
+    }
+    None
+}
+
+fn http_get_via_tunnel(
+    kind: &str,
+    host: &str,
+    port: u16,
+    username: &str,
+    password: &str,
+    target_host: &str,
+    target_port: u16,
+    path: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let upstream = dial_via_proxy(
+        kind,
+        host,
+        port,
+        username,
+        password,
+        target_host,
+        target_port,
+        timeout,
+    )?;
+    let read_timeout = Duration::from_millis(200).min(timeout);
+    if let UpstreamStream::Plain(stream) = &upstream {
+        let _ = stream.set_read_timeout(Some(read_timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+    }
+    let (mut reader, mut writer) = upstream.into_split()?;
+    let request = format!(
+        "GET {path} HTTP/1.0\r\nHost: {target_host}\r\nUser-Agent: rethinkd-public-ip\r\nAccept: text/plain, application/json\r\nConnection: close\r\n\r\n"
+    );
+    writer
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("write HTTP request through proxy: {e}"))?;
+    let _ = writer.flush();
+    let deadline = Instant::now() + timeout;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 2048];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > 32 * 1024 {
+                    break;
+                }
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                    if let Some(cl) = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                    {
+                        if raw.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) if is_timeout_err(&e) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            Err(e) => {
+                if raw.is_empty() {
+                    return Err(format!("read HTTP response through proxy: {e}"));
+                }
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    if raw.is_empty() {
+        return Err(format!("no response from {target_host} through proxy"));
+    }
+    let resp = http_client::parse_response(&raw)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("HTTP {} from {target_host}{path}", resp.status));
+    }
+    Ok(resp.body)
+}
+
+/// Probe the computer's public IP directly (outside the proxy).
+pub fn fetch_public_ip_direct(timeout: Duration) -> Result<String, String> {
+    const URLS: &[&str] = &[
+        "https://api.ipify.org",
+        "https://checkip.amazonaws.com",
+        "https://icanhazip.com",
+        "https://ifconfig.me/ip",
+    ];
+    let deadline = Instant::now() + timeout;
+    let mut errors = Vec::new();
+    for url in URLS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(250) {
+            break;
+        }
+        let attempt = remaining.min(Duration::from_secs(4));
+        match http_client::request(
+            "GET",
+            url,
+            &[("User-Agent", "rethinkd-public-ip")],
+            None,
+            attempt,
+            4096,
+        ) {
+            Ok(resp) if (200..300).contains(&resp.status) => {
+                let text = String::from_utf8_lossy(&resp.body);
+                if let Some(ip) = parse_public_ip(&text) {
+                    return Ok(ip);
+                }
+                errors.push(format!("{url}: no IP in response"));
+            }
+            Ok(resp) => errors.push(format!("{url}: HTTP {}", resp.status)),
+            Err(e) => errors.push(format!("{url}: {e}")),
+        }
+    }
+    Err(format!(
+        "could not detect public IP directly ({})",
+        if errors.is_empty() { "timeout".into() } else { errors.join("; ") }
+    ))
+}
+
+/// Probe the public IP seen by the internet when exiting through the given
+/// upstream proxy. Works for plain and TLS-wrapped HTTP/SOCKS5 proxies.
+pub fn fetch_public_ip_via_proxy(
+    kind: &str,
+    host: &str,
+    port: u16,
+    username: &str,
+    password: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    const PROBES: &[(&str, u16, &str)] = &[
+        ("api.ipify.org", 80, "/"),
+        ("icanhazip.com", 80, "/"),
+        ("ifconfig.me", 80, "/ip"),
+        ("checkip.amazonaws.com", 80, "/"),
+    ];
+    if host.is_empty() || port == 0 {
+        return Err("proxy needs host and port".into());
+    }
+    let deadline = Instant::now() + timeout;
+    let mut errors = Vec::new();
+    for (target, target_port, path) in PROBES {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(250) {
+            break;
+        }
+        let attempt = remaining.min(Duration::from_secs(4));
+        match http_get_via_tunnel(
+            kind,
+            host,
+            port,
+            username,
+            password,
+            target,
+            *target_port,
+            path,
+            attempt,
+        ) {
+            Ok(body) => {
+                let text = String::from_utf8_lossy(&body);
+                if let Some(ip) = parse_public_ip(&text) {
+                    return Ok(ip);
+                }
+                errors.push(format!("{target}: no IP in response"));
+            }
+            Err(err) => {
+                let proxy_unreachable = err.contains("connect ")
+                    || err.contains("proxy ")
+                    || err.contains("SOCKS5")
+                    || err.contains("TLS handshake")
+                    || err.starts_with("proxy");
+                errors.push(format!("{target}: {err}"));
+                if proxy_unreachable {
+                    break;
+                }
+            }
+        }
+    }
+    Err(format!(
+        "public IP check failed via {kind}://{host}:{port}: {}",
+        if errors.is_empty() {
+            "timeout".into()
+        } else {
+            errors.join("; ")
+        }
+    ))
 }
 
 /// Establish a tunnel through a proxy, optionally exchange a small HTTP probe,

@@ -36,10 +36,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
-            libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+            libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev \
+            appstream desktop-file-utils
+
+      - name: Validate desktop and AppStream metadata
+        run: |
+          desktop-file-validate \
+            packaging/io.github.kusal630.RethinkRoot.desktop \
+            packaging/rethinkd-web.desktop \
+            packaging/rethinkd.desktop \
+            packaging/flatpak/io.github.kusal630.RethinkRoot.desktop
+          appstreamcli validate --no-net packaging/io.github.kusal630.RethinkRoot.metainfo.xml
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build release binaries, .deb, source tarball and checksums
         run: ./packaging/build-deb.sh
@@ -64,8 +74,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Verify VERSION matches Cargo.toml
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content VERSION -Raw).Trim()
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch 'version = "([^"]+)"') { throw 'version not found in Cargo.toml' }
+          $cargoVersion = $Matches[1]
+          if ($version -ne $cargoVersion) { throw "VERSION=$version Cargo.toml=$cargoVersion" }
+
       - name: Build release binaries
-        run: cargo build --release -p rethinkd -p rethinkctl -p rethink-app
+        run: cargo build --release --locked -p rethinkd -p rethinkctl -p rethink-app
 
       - name: Package zip
         shell: pwsh
@@ -130,8 +150,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Verify VERSION matches Cargo.toml
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          cargo_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          [ "$version" = "$cargo_version" ] || {
+            echo "VERSION=$version Cargo.toml=$cargo_version" >&2
+            exit 1
+          }
+
       - name: Build release binaries
-        run: cargo build --release -p rethinkd -p rethinkctl -p rethink-app
+        run: cargo build --release --locked -p rethinkd -p rethinkctl -p rethink-app
 
       - name: Package tarball
         run: |
@@ -187,7 +217,21 @@ jobs:
       - macos
     # Tag push (v*) or a manual dispatch that named a tag.
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '')
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.tag }}
+      REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify release tag matches VERSION
+        run: |
+          set -euo pipefail
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::release tag $TAG does not match VERSION v$VERSION" >&2
+            exit 1
+          fi
+
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -199,8 +243,6 @@ jobs:
       - name: Create or update release (never deletes existing releases)
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.tag }}
-          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           shopt -s nullglob

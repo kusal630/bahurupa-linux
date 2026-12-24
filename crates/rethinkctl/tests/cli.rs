@@ -5,9 +5,11 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const CTL: &str = env!("CARGO_BIN_EXE_rethinkctl");
+static FIXTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn free_port() -> u16 {
     TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
@@ -38,8 +40,9 @@ impl Drop for Fixture {
 impl Fixture {
     fn start() -> Option<Self> {
         let bin = daemon_binary()?;
+        let n = FIXTURE_COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "rethinkctl-test-{}-{}",
+            "rethinkctl-test-{}-{}-{n}",
             std::process::id(),
             rethink_core::config::now_secs()
         ));
@@ -133,6 +136,64 @@ impl ConfigToken {
     }
 }
 
+fn spawn_ip_proxy(ip: &'static str) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut client = stream;
+                let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while head.len() < 16384 {
+                    match client.read(&mut b) {
+                        Ok(0) => return,
+                        Ok(_) => {
+                            head.push(b[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = client.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut get = Vec::new();
+                let mut buf = [0u8; 512];
+                loop {
+                    match client.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            get.extend_from_slice(&buf[..n]);
+                            if get.windows(4).any(|w| w == b"\r\n\r\n") || get.len() > 4096 {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let body = format!("{ip}\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = client.write_all(resp.as_bytes());
+                let _ = client.flush();
+                let _ = client.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    port
+}
+
 #[test]
 fn cli_without_daemon_reports_connection_errors() {
     let dir = std::env::temp_dir().join(format!("rethinkctl-nodaemon-{}", std::process::id()));
@@ -171,7 +232,7 @@ fn cli_commands_against_live_daemon() {
     let out = fx.ctl(&[]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("protection : ON"));
-    assert!(fx.ctl_ok(&["status"]).contains("rethinkd 0.2.0"));
+    assert!(fx.ctl_ok(&["status"]).contains("rethinkd 0.3.0"));
 
     // on/off
     assert!(fx.ctl_ok(&["off"]).contains("protection disabled"));
@@ -297,4 +358,158 @@ fn cli_commands_against_live_daemon() {
     // New token is accepted by the daemon immediately (read from disk per request).
     let out = fx.ctl_ok(&["status"]);
     assert!(out.contains("protection : ON"), "{out}");
+}
+
+#[test]
+fn cli_setup_and_autostart_help_do_not_run_commands() {
+    let dir = std::env::temp_dir().join(format!(
+        "rethinkctl-help-{}-{}",
+        std::process::id(),
+        rethink_core::config::now_secs()
+    ));
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let cfg = dir.join("config.json");
+    for args in [
+        &["setup", "--help"][..],
+        &["setup", "-h"][..],
+        &["autostart", "--help"][..],
+        &["autostart", "-h"][..],
+    ] {
+        let out = Command::new(CTL)
+            .args(args)
+            .env("RETHINK_CONFIG", &cfg)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env_remove("RETHINK_TOKEN")
+            .output()
+            .expect("run rethinkctl");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{args:?} failed:\n{text}");
+        assert!(text.contains("USAGE"), "{args:?}:\n{text}");
+        if args[0] == "setup" {
+            assert!(text.contains("rethinkctl setup"), "{args:?}:\n{text}");
+        } else {
+            assert!(text.contains("rethinkctl autostart"), "{args:?}:\n{text}");
+        }
+        assert!(!text.contains("Requesting administrator"), "{args:?}:\n{text}");
+        // Help must never create a config, unit file or desktop entry.
+        assert!(!cfg.exists(), "{args:?} created config");
+    }
+    assert!(!home.join(".config/systemd/user/rethinkd.service").exists());
+    assert!(!home.join(".config/autostart/rethink-root-daemon.desktop").exists());
+    // --help is also listed in the usage text for the new rotation commands.
+    let help = Command::new(CTL).arg("--help").output().unwrap();
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("proxy-ip"), "{help_text}");
+    assert!(help_text.contains("proxy-rotate"), "{help_text}");
+    assert!(help_text.contains("proxy-auto"), "{help_text}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn cli_proxy_ip_rotate_and_auto_commands() {
+    let Some(fx) = Fixture::start() else {
+        eprintln!("skipping: sibling rethinkd binary not built");
+        return;
+    };
+    let local = free_port();
+    let (status, _) = fx.api(
+        "POST",
+        "/api/proxy",
+        Some(&json!({"local_port": local, "enabled": false})),
+    );
+    assert_eq!(status, 200);
+    let port_a = spawn_ip_proxy("1.2.3.4");
+    let port_b = spawn_ip_proxy("5.6.7.8");
+    let text = format!("http://127.0.0.1:{port_a}#Alpha\nhttp://127.0.0.1:{port_b}#Beta\n");
+    let (status, imported) = fx.api(
+        "POST",
+        "/api/proxy/import",
+        Some(&json!({"text": text, "activate": true})),
+    );
+    assert_eq!(status, 200, "{imported}");
+
+    // proxy-ip reports the observed exit IP through the active proxy.
+    let out = fx.ctl_ok(&["proxy-ip"]);
+    assert!(out.contains("1.2.3.4"), "{out}");
+    assert!(out.contains("via       : proxy"), "{out}");
+    assert!(out.contains(&format!("http://127.0.0.1:{port_a}")), "{out}");
+
+    // proxy-auto status shows the default schedule.
+    let out = fx.ctl_ok(&["proxy-auto", "status"]);
+    assert!(out.contains("auto-rotation : OFF"), "{out}");
+    assert!(out.contains("interval      : 5 min"), "{out}");
+    assert!(out.contains("profiles      : 2"), "{out}");
+
+    // Numbers and subcommands are validated before any API call.
+    for bad in [
+        vec!["proxy-auto", "on", "--every-min", "abc"],
+        vec!["proxy-auto", "on", "--every-min", "0"],
+        vec!["proxy-auto", "on", "--every-sec", "0"],
+        vec!["proxy-auto", "on", "--every-sec", "99999999999"],
+        vec!["proxy-auto", "sideways"],
+    ] {
+        let out = fx.ctl(&bad);
+        assert!(!out.status.success(), "{bad:?} should fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).starts_with("rethinkctl:"),
+            "{bad:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Enable with --every-min 2 and verify persisted schedule.
+    let out = fx.ctl_ok(&["proxy-auto", "on", "--every-min", "2"]);
+    assert!(out.contains("2 min"), "{out}");
+    let (_, px) = fx.api("GET", "/api/proxy", None);
+    assert_eq!(px["rotation"]["enabled"], true);
+    assert_eq!(px["rotation"]["interval_secs"], 120);
+    assert!(px["rotation"]["next_at"].as_i64().unwrap() > 0);
+    let out = fx.ctl_ok(&["proxy-auto", "status"]);
+    assert!(out.contains("auto-rotation : ON"), "{out}");
+    assert!(out.contains("interval      : 2 min"), "{out}");
+    assert!(out.contains("next rotation : in "), "{out}");
+
+    // Change the interval in seconds.
+    let out = fx.ctl_ok(&["proxy-auto", "on", "--every-sec", "45"]);
+    assert!(out.contains("45s"), "{out}");
+    let (_, px) = fx.api("GET", "/api/proxy", None);
+    assert_eq!(px["rotation"]["interval_secs"], 45);
+
+    // Manual rotation verifies profile 1 and prints attempts.
+    let out = fx.ctl_ok(&["proxy-rotate"]);
+    assert!(out.contains("Rotated to Beta"), "{out}");
+    assert!(out.contains("5.6.7.8"), "{out}");
+    assert!(out.contains("attempts : 1"), "{out}");
+    let (_, px) = fx.api("GET", "/api/proxy", None);
+    assert_eq!(px["rotation"]["last_ip"], "5.6.7.8");
+    assert_eq!(px["rotation"]["last_profile"], "Beta");
+
+    // Disable auto-rotation.
+    let out = fx.ctl_ok(&["proxy-auto", "off"]);
+    assert!(out.contains("Auto-rotation disabled"), "{out}");
+    let (_, px) = fx.api("GET", "/api/proxy", None);
+    assert_eq!(px["rotation"]["enabled"], false);
+    assert_eq!(px["rotation"]["next_at"], 0);
+
+    // A dead proxy makes proxy-ip fail non-zero with a clear error.
+    let dead = free_port();
+    let (status, _) = fx.api(
+        "POST",
+        "/api/proxy",
+        Some(&json!({"type": "http", "host": "127.0.0.1", "port": dead, "enabled": true})),
+    );
+    assert_eq!(status, 200);
+    let failed = fx.ctl(&["proxy-ip"]);
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).starts_with("rethinkctl:"),
+        "{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
 }

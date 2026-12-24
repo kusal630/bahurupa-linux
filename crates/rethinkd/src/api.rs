@@ -461,6 +461,10 @@ fn route(
             daemon.remove_proxy_profile(index as usize).map_err(bad)
         }
         ("POST", ["api", "proxy", "test"]) => daemon.test_proxy(payload).map_err(bad),
+        ("GET", ["api", "proxy", "public-ip"]) => Ok(daemon.check_public_ip(payload)),
+        ("POST", ["api", "proxy", "public-ip"]) => Ok(daemon.check_public_ip(payload)),
+        ("POST", ["api", "proxy", "rotate"]) => Ok(daemon.rotate_proxy_now()),
+        ("POST", ["api", "proxy", "rotation"]) => daemon.configure_rotation(payload).map_err(bad),
         ("POST", ["api", "mode"]) => {
             let mode = payload.get("mode").and_then(|v| v.as_str()).unwrap_or("");
             daemon.set_mode(mode).map_err(bad)?;

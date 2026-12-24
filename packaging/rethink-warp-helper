@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# rethink-warp-helper — optional local Cloudflare WARP (MASQUE over HTTP/2)
+# helper for Rethink Root's transparent proxy on filtered Wi-Fi networks.
+#
+# It downloads the pinned MIT-licensed `usque` release, enrolls two free WARP
+# devices pointing at different endpoints (distinct exit IPs for rotation),
+# and installs/enables two per-user systemd services listening on loopback
+# SOCKS5 ports 18081/18082. Rethink Root's default redirect-exempt CIDRs
+# cover the WARP endpoint ranges, so the helpers never loop through our proxy.
+set -euo pipefail
+
+VERSION="5.0.0"
+URL="https://github.com/Diniboy1123/usque/releases/download/v${VERSION}/usque_${VERSION}_linux_amd64.zip"
+# SHA-256 of the pinned release zip (update together with VERSION/URL).
+ZIP_SHA256="5a59df1db181e4bb3b8f362534c033d5a547477656c231b6bea906b01ce7be72"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/rethink-warp"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+PORT_A=18081
+PORT_B=18082
+ACCEPT_TOS=0
+
+usage() {
+  cat <<'EOF'
+USAGE:
+  rethink-warp-helper install [--accept-tos] [--port-a N] [--port-b N]
+  rethink-warp-helper status
+  rethink-warp-helper uninstall
+  rethink-warp-helper --help
+
+The helper is only needed on networks that filter/block sites by SNI or
+category (Fortinet/FortiGate-style Wi-Fi). It runs as your user, exposes two
+loopback SOCKS5 endpoints with different WARP exits, and does not modify root
+firewall or DNS settings by itself.
+
+install    Download/verify usque, enroll two WARP devices if needed, and
+           install + start two --user systemd services. Requires network and
+           explicit acceptance of Cloudflare's WARP terms (--accept-tos).
+status     Show service state, local ports and each exit's public IP.
+uninstall  Stop/disable the services and remove the helper data directory.
+EOF
+}
+
+die() { echo "rethink-warp-helper: $*" >&2; exit 1; }
+
+need_cmd() { command -v "$1" >/dev/null 2>&1 || die "$1 is required"; }
+
+set_endpoint() {
+  local file="$1" endpoint="$2"
+  sed -i \
+    -e "s|\"endpoint_v4\": *\"[^\"]*\"|\"endpoint_v4\": \"${endpoint}\"|" \
+    -e "s|\"endpoint_h2_v4\": *\"[^\"]*\"|\"endpoint_h2_v4\": \"${endpoint}\"|" \
+    "$file"
+}
+
+write_unit() {
+  local key="$1" label="$2" port="$3"
+  cat > "$UNIT_DIR/rethink-warp-${key}.service" <<EOF
+[Unit]
+Description=Rethink Root WARP helper ${label} (MASQUE HTTP/2)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=${DATA_DIR}/usque socks --http2 --always-reconnect -c ${DATA_DIR}/config-${key}.json -p ${port} -b 127.0.0.1
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
+wait_port() {
+  local port="$1"
+  for _ in $(seq 1 40); do
+    if ss -ltnH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}$"; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  return 1
+}
+
+exit_ip() {
+  local port="$1" out=""
+  for _ in 1 2 3; do
+    out="$(timeout 9 curl -sS --max-time 8 --socks5-hostname "127.0.0.1:${port}" \
+      https://api.ipify.org 2>/dev/null | head -c 64 || true)"
+    if [ -n "$out" ]; then
+      printf '%s' "$out"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+cmd_install() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --accept-tos) ACCEPT_TOS=1 ;;
+      --port-a) shift; PORT_A="${1:-}" ;;
+      --port-b) shift; PORT_B="${1:-}" ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown install option: $1" ;;
+    esac
+    shift
+  done
+  [ "$ACCEPT_TOS" = 1 ] || die "pass --accept-tos to accept Cloudflare's WARP terms"
+  [ "$PORT_A" != "$PORT_B" ] || die "port-a and port-b must differ"
+  [[ "$PORT_A" =~ ^[0-9]+$ && "$PORT_B" =~ ^[0-9]+$ ]] || die "ports must be numeric"
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64|Linux-amd64) ;;
+    *) die "this helper currently ships the Linux x86_64 usque binary only" ;;
+  esac
+  need_cmd curl; need_cmd sha256sum; need_cmd ss; need_cmd systemctl
+  need_cmd python3; need_cmd sed; need_cmd timeout
+  systemctl --user show-environment >/dev/null 2>&1 || die "systemd --user session is not available"
+
+  mkdir -p "$DATA_DIR" "$UNIT_DIR"
+  chmod 700 "$DATA_DIR"
+
+  if [ ! -x "$DATA_DIR/usque" ]; then
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/rethink-warp.XXXXXX")"
+    trap 'rm -rf "$tmp"' RETURN
+    echo "Downloading usque ${VERSION} ..."
+    curl -fsSL --retry 2 --max-time 120 -o "$tmp/usque.zip" "$URL" || die "download failed: $URL"
+    got="$(sha256sum "$tmp/usque.zip" | awk '{print $1}')"
+    [ "$got" = "$ZIP_SHA256" ] || die "checksum mismatch for usque ${VERSION} (got $got)"
+    python3 - "$tmp/usque.zip" "$tmp/unpack" <<'PY'
+import sys, zipfile
+zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])
+PY
+    install -m 700 "$tmp/unpack/usque" "$DATA_DIR/usque"
+  fi
+
+  for key in a b; do
+    cfg="$DATA_DIR/config-${key}.json"
+    if [ ! -s "$cfg" ]; then
+      echo "Registering WARP device ${key} ..."
+      ( cd "$DATA_DIR" && ./usque register --accept-tos -c "$cfg" ) >/dev/null
+      chmod 600 "$cfg"
+    fi
+  done
+  [ -s "$DATA_DIR/config-a.json" ] && [ -s "$DATA_DIR/config-b.json" ] || die "WARP registration failed"
+  chmod 600 "$DATA_DIR/config-a.json" "$DATA_DIR/config-b.json"
+  set_endpoint "$DATA_DIR/config-a.json" "162.159.198.2"
+  set_endpoint "$DATA_DIR/config-b.json" "162.159.199.2"
+
+  write_unit a A "$PORT_A"
+  write_unit b B "$PORT_B"
+
+  systemctl --user daemon-reload
+  systemctl --user enable rethink-warp-a.service rethink-warp-b.service >/dev/null
+  systemctl --user restart rethink-warp-a.service rethink-warp-b.service
+  wait_port "$PORT_A" || die "WARP A did not start listening on ${PORT_A}"
+  wait_port "$PORT_B" || die "WARP B did not start listening on ${PORT_B}"
+  printf 'PORT_A=%s\nPORT_B=%s\n' "$PORT_A" "$PORT_B" > "$DATA_DIR/ports.conf"
+
+  if command -v loginctl >/dev/null 2>&1; then
+    linger="$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true)"
+    if [ "$linger" != "yes" ]; then
+      echo "Note: run 'sudo loginctl enable-linger $USER' to start the helpers at boot before login."
+    fi
+  fi
+
+  echo "WARP helpers are running:"
+  echo "  A  socks5://127.0.0.1:${PORT_A}  exit $(exit_ip "$PORT_A" || echo unreachable)"
+  echo "  B  socks5://127.0.0.1:${PORT_B}  exit $(exit_ip "$PORT_B" || echo unreachable)"
+  cat <<EOF
+
+Next steps in Rethink Root:
+  rethinkctl proxy-import --replace - <<'PROXIES'
+socks5://127.0.0.1:${PORT_A}#WARP-A
+socks5://127.0.0.1:${PORT_B}#WARP-B
+PROXIES
+  rethinkctl proxy-on
+  rethinkctl on
+  rethinkctl proxy-auto on --every-min 5
+
+The helper only provides the two exits; rethinkd's default redirect-exempt
+CIDRs (162.159.192.0/20, 188.114.96.0/22, 2606:4700:103::/48) keep the WARP
+connections from looping through the transparent proxy. Bypass remains
+best-effort encrypted DNS + user tunnel; it cannot defeat full TLS deep
+inspection with a trusted CA, default-deny egress, or ECH blocking.
+EOF
+}
+
+cmd_status() {
+  if [ -f "$DATA_DIR/ports.conf" ]; then
+    # shellcheck disable=SC1091
+    . "$DATA_DIR/ports.conf"
+  fi
+  echo "data dir: $DATA_DIR"
+  for key in a b; do
+    unit="rethink-warp-${key}.service"
+    state="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
+    port="$PORT_A"; [ "$key" = b ] && port="$PORT_B"
+    ip="$(exit_ip "$port" || true)"
+    printf '  %s  service=%s  port=%s  exit_ip=%s\n' "$key" "${state:-unknown}" "$port" "${ip:-unreachable}"
+  done
+}
+
+cmd_uninstall() {
+  for key in a b; do
+    unit="rethink-warp-${key}.service"
+    systemctl --user disable --now "$unit" >/dev/null 2>&1 || true
+    rm -f "$UNIT_DIR/$unit"
+  done
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  rm -rf "$DATA_DIR"
+  echo "WARP helper services and data removed."
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift || true
+case "$cmd" in
+  install) cmd_install "$@" ;;
+  status) cmd_status ;;
+  uninstall) cmd_uninstall ;;
+  -h|--help|help) usage ;;
+  "") usage; exit 2 ;;
+  *) die "unknown command: $cmd (try --help)" ;;
+esac

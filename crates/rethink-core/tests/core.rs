@@ -3,21 +3,24 @@
 use rethink_core::activity::Activity;
 use rethink_core::blocklists::{normalise, parse_list, BlocklistManager, BUILTIN, CATEGORIES};
 use rethink_core::bypass::{candidates, BypassManager};
-use rethink_core::config::{BypassConfig, ConfigStore, CustomList};
+use rethink_core::config::{BypassConfig, ConfigStore, CustomList, ProxyRotationConfig};
 use rethink_core::dns::wire::{
     answer_ips, build_query, build_reply, parse_query, qtype_id, qtype_name, rcode_of,
 };
 use rethink_core::firewall::{
     app_rules, dns_rules, family_of, is_lan_ip, listen_port, proxy_rules, Firewall,
 };
-use rethink_core::proxy::{domain_matches, parse_proxies, peek_sni, verify_tunnel};
+use rethink_core::proxy::{
+    domain_matches, fetch_public_ip_via_proxy, is_public_ip, parse_proxies, parse_public_ip,
+    peek_sni, verify_tunnel,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -240,12 +243,21 @@ fn firewall_rule_generation_separates_families_and_dry_run() {
     assert!(dns6.iter().any(|r| r.contains(&"::1/128".to_string())));
     assert!(!dns6.iter().any(|r| r.contains(&"127.0.0.0/8".to_string())));
 
-    let proxy4 = proxy_rules(8080, 0, true, 4);
+    let exempt = vec!["162.159.192.0/20".to_string(), "2606:4700:103::/48".to_string(), "bogus".to_string()];
+    let proxy4 = proxy_rules(8080, 0, true, &exempt, 4);
     assert!(proxy4.iter().any(|r| r.contains(&"192.168.0.0/16".to_string())));
     assert!(proxy4.iter().any(|r| r.contains(&"8080".to_string())));
-    let proxy6 = proxy_rules(8080, 0, true, 6);
+    // Tunnel endpoints on public Cloudflare ranges must RETURN before REDIRECT.
+    let ret_idx = proxy4.iter().position(|r| r.contains(&"162.159.192.0/20".to_string())).unwrap();
+    let red_idx = proxy4.iter().position(|r| r.contains(&"REDIRECT".to_string())).unwrap();
+    assert!(ret_idx < red_idx);
+    assert!(!proxy4.iter().any(|r| r.contains(&"2606:4700:103::/48".to_string())));
+    assert!(!proxy4.iter().any(|r| r.contains(&"bogus".to_string())));
+    let proxy6 = proxy_rules(8080, 0, true, &exempt, 6);
     assert!(proxy6.iter().any(|r| r.contains(&"fc00::/7".to_string())));
+    assert!(proxy6.iter().any(|r| r.contains(&"2606:4700:103::/48".to_string())));
     assert!(!proxy6.iter().any(|r| r.contains(&"192.168.".to_string())));
+    assert!(!proxy6.iter().any(|r| r.contains(&"162.159.192.0/20".to_string())));
 
     // Dry-run firewall never executes iptables yet reports success.
     let dir = temp_dir("fw");
@@ -528,6 +540,135 @@ fn spawn_socks5_proxy(require_auth: Option<(&'static str, &'static str)>) -> u16
     port
 }
 
+/// HTTP CONNECT proxy that answers the tunneled HTTP GET with a fixed IP body.
+fn spawn_ip_echo_http_proxy(ip: &'static str) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut client = stream;
+                let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while head.len() < 16384 {
+                    match client.read(&mut b) {
+                        Ok(0) => return,
+                        Ok(_) => {
+                            head.push(b[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                // Read the tunneled HTTP request before replying.
+                let _ = client.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut get = Vec::new();
+                let mut buf = [0u8; 512];
+                loop {
+                    match client.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            get.extend_from_slice(&buf[..n]);
+                            if get.windows(4).any(|w| w == b"\r\n\r\n") || get.len() > 4096 {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let body = format!("{ip}\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = client.write_all(resp.as_bytes());
+                let _ = client.flush();
+                let _ = client.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    port
+}
+
+/// SOCKS5 proxy that ignores the requested target and serves a fixed IP on GET.
+fn spawn_ip_echo_socks5_proxy(ip: &'static str) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut client = stream;
+                let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut greeting = [0u8; 2];
+                if client.read_exact(&mut greeting).is_err() || greeting[0] != 5 {
+                    return;
+                }
+                let mut methods = vec![0u8; greeting[1] as usize];
+                if client.read_exact(&mut methods).is_err() {
+                    return;
+                }
+                if client.write_all(&[5, 0]).is_err() {
+                    return;
+                }
+                let mut req = [0u8; 4];
+                if client.read_exact(&mut req).is_err() || req[0] != 5 || req[1] != 1 {
+                    return;
+                }
+                let addr_len = match req[3] {
+                    1 => 4,
+                    4 => 16,
+                    3 => {
+                        let mut l = [0u8; 1];
+                        if client.read_exact(&mut l).is_err() {
+                            return;
+                        }
+                        l[0] as usize
+                    }
+                    _ => return,
+                };
+                let mut addr = vec![0u8; addr_len];
+                let mut port_b = [0u8; 2];
+                if client.read_exact(&mut addr).is_err() || client.read_exact(&mut port_b).is_err() {
+                    return;
+                }
+                if client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).is_err() {
+                    return;
+                }
+                let _ = client.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut get = Vec::new();
+                let mut buf = [0u8; 512];
+                loop {
+                    match client.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            get.extend_from_slice(&buf[..n]);
+                            if get.windows(4).any(|w| w == b"\r\n\r\n") || get.len() > 4096 {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let body = format!("{ip}\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = client.write_all(resp.as_bytes());
+                let _ = client.flush();
+                let _ = client.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    port
+}
+
 #[test]
 fn proxy_tunnels_verify_http_socks5_and_auth() {
     let echo = spawn_echo_server();
@@ -571,6 +712,171 @@ fn proxy_tunnels_verify_http_socks5_and_auth() {
         "http", "127.0.0.1", spawn_http_connect_proxy(None), "", "", "127.0.0.1", unused, timeout
     )
     .is_err());
+}
+
+#[test]
+fn public_ip_parsing_accepts_public_and_rejects_non_public() {
+    assert_eq!(parse_public_ip("1.2.3.4\n").as_deref(), Some("1.2.3.4"));
+    assert_eq!(parse_public_ip("{\"ip\":\"5.6.7.8\"}").as_deref(), Some("5.6.7.8"));
+    assert_eq!(
+        parse_public_ip("<html><body><div>Your IP: 8.8.4.4</div></body></html>").as_deref(),
+        Some("8.8.4.4")
+    );
+    assert_eq!(
+        parse_public_ip("2001:4860:4860::8888\n").as_deref(),
+        Some("2001:4860:4860::8888")
+    );
+    assert_eq!(
+        parse_public_ip("[2606:4700:4700::1111]").as_deref(),
+        Some("2606:4700:4700::1111")
+    );
+    for bad in [
+        "10.0.0.1",
+        "127.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.1.1",
+        "100.64.0.1",
+        "100.127.255.254",
+        "0.0.0.0",
+        "255.255.255.255",
+        "203.0.113.10",
+        "198.51.100.7",
+        "192.0.2.1",
+        "198.18.0.1",
+        "192.0.0.8",
+        "::1",
+        "fe80::1",
+        "fc00::1",
+        "fd12:3456::1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+        "2001:db8::1",
+        "not an ip",
+        "",
+    ] {
+        assert_eq!(parse_public_ip(bad), None, "should reject {bad:?}");
+    }
+    assert!(is_public_ip("1.2.3.4".parse().unwrap()));
+    assert!(!is_public_ip("192.168.0.1".parse().unwrap()));
+}
+
+#[test]
+fn proxy_listen_port_defaults_to_dedicated_redirect_port() {
+    let mut cfg = rethink_core::config::ProxyConfig::default();
+    cfg.host = "127.0.0.1".into();
+    cfg.port = 19050;
+    cfg.local_port = 0;
+    // Must never reuse the upstream port: a local SOCKS listener on 127.0.0.1:19050
+    // (Tor/ss-local/wireproxy) would collide with our transparent listener.
+    assert_eq!(cfg.listen_port(), 18080);
+    cfg.local_port = 18123;
+    assert_eq!(cfg.listen_port(), 18123);
+}
+
+#[test]
+fn proxy_rotation_config_defaults_and_import_normalisation() {
+    let defaults = ProxyRotationConfig::default();
+    assert!(!defaults.enabled);
+    assert_eq!(defaults.interval_secs, 300);
+    assert_eq!(defaults.last_at, 0);
+    assert_eq!(defaults.next_at, 0);
+    assert_eq!(defaults.last_index, -1);
+    assert!(defaults.last_profile.is_empty());
+    assert!(defaults.last_ip.is_empty());
+    assert!(defaults.last_error.is_empty());
+
+    // Backward-compatible config file without proxy.rotation gets defaults.
+    let dir = temp_dir("rotcfg");
+    let path = dir.join("config.json");
+    std::fs::write(
+        &path,
+        r#"{"proxy":{"type":"socks5","host":"127.0.0.1","port":1080}}"#,
+    )
+    .unwrap();
+    let store = ConfigStore::new(&path, None);
+    let snap = store.snapshot();
+    assert_eq!(snap.proxy.host, "127.0.0.1");
+    assert_eq!(snap.proxy.rotation.interval_secs, 300);
+    assert_eq!(snap.proxy.rotation.last_index, -1);
+    assert!(!snap.proxy.rotation.enabled);
+
+    // Export includes the rotation block and survives a round-trip.
+    let exported = store.export_value();
+    assert!(exported["proxy"]["rotation"].is_object(), "{exported}");
+    assert_eq!(exported["proxy"]["rotation"]["interval_secs"], 300);
+    store.import_value(&exported).unwrap();
+    assert_eq!(store.snapshot().proxy.rotation.interval_secs, 300);
+
+    // Import clamps zero / oversized intervals and invalid last_index.
+    store
+        .import_value(&json!({"proxy": {"rotation": {"interval_secs": 0, "last_index": -9}}}))
+        .unwrap();
+    let rot = store.snapshot().proxy.rotation;
+    assert_eq!(rot.interval_secs, 300);
+    assert_eq!(rot.last_index, -1);
+
+    let max = 30u64 * 24 * 3600;
+    store
+        .import_value(&json!({"proxy": {"rotation": {"interval_secs": max + 100, "last_index": 2}}}))
+        .unwrap();
+    let rot = store.snapshot().proxy.rotation;
+    assert_eq!(rot.interval_secs, max);
+    assert_eq!(rot.last_index, 2);
+
+    store
+        .import_value(&json!({"proxy": {"rotation": {
+            "enabled": true,
+            "interval_secs": 123,
+            "last_index": 1,
+            "last_profile": "P1",
+            "last_ip": "1.2.3.4",
+            "last_error": "none"
+        }}}))
+        .unwrap();
+    let rot = store.snapshot().proxy.rotation;
+    assert!(rot.enabled);
+    assert_eq!(rot.interval_secs, 123);
+    assert_eq!(rot.last_index, 1);
+    assert_eq!(rot.last_profile, "P1");
+    assert_eq!(rot.last_ip, "1.2.3.4");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn public_ip_via_mock_http_and_socks5_proxies() {
+    let http_port = spawn_ip_echo_http_proxy("1.2.3.4");
+    let ip = fetch_public_ip_via_proxy("http", "127.0.0.1", http_port, "", "", Duration::from_secs(4))
+        .expect("HTTP proxy public IP");
+    assert_eq!(ip, "1.2.3.4");
+
+    let socks_port = spawn_ip_echo_socks5_proxy("5.6.7.8");
+    let ip = fetch_public_ip_via_proxy(
+        "socks5",
+        "127.0.0.1",
+        socks_port,
+        "",
+        "",
+        Duration::from_secs(4),
+    )
+    .expect("SOCKS5 proxy public IP");
+    assert_eq!(ip, "5.6.7.8");
+
+    // A dead proxy fails fast instead of waiting for all IP-echo targets.
+    let unused = {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let started = Instant::now();
+    let err =
+        fetch_public_ip_via_proxy("http", "127.0.0.1", unused, "", "", Duration::from_secs(4))
+            .unwrap_err();
+    assert!(err.contains("public IP check failed"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "dead proxy took {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

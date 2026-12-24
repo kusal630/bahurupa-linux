@@ -1,0 +1,136 @@
+# Android parity audit — RethinkDNS (Android) vs Rethink Root (Linux)
+
+Status: 2026-12-22. Scope: feature parity only, no code changes. Sources: this repo
+(`crates/`, `docs/api.md`, `PROJECT_STATUS.md`) and the RethinkDNS Android README
+(`github.com/celzero/rethink-app`, fetched 2026-12-22). Items marked *(assumed)* are
+known app behavior not stated in that README; verify against a current build before
+treating them as hard requirements.
+
+Legend: **impl** = implemented, **part** = partial, **miss** = missing.
+
+## 1. Feature matrix
+
+| Area | RethinkDNS Android (expected) | Rethink Root Linux (current) | Gap |
+| --- | --- | --- | --- |
+| DNS filtering & blocklists | Cloud resolver with user denylists/allowlists; ~100+ list catalog; per-app DNS rules; DNS rewrites | **part** — 7 built-in categories + builtin seed, custom URL lists (hosts/domains/dnsmasq/adblock), walk-up suffix matching (`blocklists.rs`, `/api/blocklists*`) | Catalog breadth, per-app DNS rules, rewrites, wildcard/regex syntax (`normalise()` rejects `*`) |
+| Custom domain rules | Wildcard/regex denylists, allowlist overrides, rewrites | **part** — exact-domain block/allow with suffix walk-up (`domains.block/allow`, `POST /api/dns/domain`) | No wildcard/regex, no rewrite (A/CNAME override), no tags |
+| Per-app firewall | Per-app allow/block by UID, no root (VPNService) | **impl** — `iptables -m owner --uid-owner` chains `RETHINK_APPS`, policy allow/block, `/proc` discovery (`firewall.rs`, `/api/apps`, `/api/policy`) | Root/CAP_NET_ADMIN required; no conditions (see automation) |
+| Encrypted DNS | DoH, DoT, **DNSCrypt**, **ODoH**, custom endpoints, WireGuard DNS | **part** — DoH (POST, rustls, bootstrap IPs) + DoT, plain/system (`dns/upstream.rs`, `/api/dns/upstream`) | DNSCrypt and ODoH missing; DoH is HTTP/1.1 only (Quad9 505 bug) |
+| Proxy / VPN / transparent proxy | TCP+UDP over SOCKS5, HTTP CONNECT, WireGuard; split tunnel | **part** — TCP-only transparent proxy (`SO_ORIGINAL_DST`), http/socks5/https/socks5s, profiles import (`proxy.rs`, `/api/proxy*`) | No UDP/QUIC relay, no per-app routing, no WireGuard |
+| Public-IP rotation / proxy profiles | Multi-hop upstreams, per-app tunnel selection, RPN exit network | **impl** — profiles import/use/test; verified manual + timed rotation across saved profiles with real exit-IP checks, API/CLI/UI/tests; `exempt_cidrs` for local tunnel helpers | No per-app tunnel selection or multi-hop chaining; needs ≥2 working exit profiles |
+| Filtered-network bypass | Not a product feature (encrypted DNS is default) | **impl** — DoH/DoT/plain probing, provider auto-select, activate/disable (`bypass.rs`, `/api/bypass*`, UI page), plus optional `rethink-warp-helper` WARP MASQUE HTTP/2 exits verified on SNUC | Linux-only extra; honest DPI/ECH limits documented |
+| Logs & activity | DNS log with latency, per-app filter, search; connection log | **part** — DNS ring log (no latency) + activity events, search/filter/tabs (`activity.rs`, `/api/activity`, `page_logs`) | No per-query latency, no per-app DNS attribution, no export |
+| Statistics / GeoIP / network monitor | Per-app connection report card, data usage, charts | **part** — query series/hourly, top blocked, types, GeoIP country/ASN (`geo.rs`, `/api/stats*`, `page_stats`) | No per-app bytes/connections timeline, no live network monitor |
+| Firewall custom rules | IP + domain denylists, app categories | **miss** — only per-UID rules; domain/IP blocking is DNS-only | IP denylist (nftables set), domain→IP correlation |
+| App policies / conditions | Screen on/off, foreground/background, metered/unmetered, store categories | **part** — global policy + per-app allow/block only (`firewall.apps`, `firewall.policy`) | No condition engine; no category grouping |
+| Themes / settings | Light/dark/auto, accent, per-screen prefs | **impl** — dark/light/true-black themes, modern teal/surface redesign (`theme.rs`, `app.rs`), Configure page | Accent picker, per-screen prefs still missing |
+| Automation / scheduling | Rules per Wi-Fi network, time/state triggers | **part** — timed proxy rotation scheduler implemented (1 s–30 days); no general automation engine | Per-SSID/per-network profiles, time windows, lock-screen rules |
+| WireGuard / other tunnels | Multi-hop WireGuard, split tunnel, external tunnels | **miss** — documented as external software (`bypass.rs` limitations) | Native WireGuard + route/app selection |
+| Backup / config import-export | Export/import settings & rules *(assumed)* | **impl** — `GET/POST /api/config` (token never exported, `settings.listen` preserved), UI backup section | Add rotation/profiles to export (automatic), optional scheduled backup |
+| Permissions / privilege model | No root, single VPN slot, always-on VPN | **part** — root systemd service vs honest "standard (limited)"; `privileged/limited/admin_available/features` in status | No polkit-free CAP_NET_ADMIN split; unprivileged = no per-app/transparent |
+| Updates / versioning | Store + in-app release check *(assumed)* | **part** — `v0.3.0`, CI release workflow, `.deb`/tarball; no in-app update check | Update check/notify, changelog in About |
+| Platforms | Android 6+ (Play/F-Droid), Fire OS | **part** — Linux primary; Windows/macOS compile via cfg with honest limited mode | Linux-only data plane; packaging (Flathub) pending |
+| Widgets / quick actions / notifications | QS tile, home widget, persistent notification | **miss** — desktop window only; no tray icon | Tray icon + quick toggle, desktop notifications on block spikes |
+| Localization | Weblate, many languages | **miss** — English only | i18n scaffolding (egui `rust-i18n` or similar) |
+
+## 2. Prioritized gaps
+
+### P0 — required for an honest "parity" claim
+
+1. ~~**Finish proxy public-IP rotation.**~~ **Done in v0.3.0** (API routes, scheduler,
+   CLI `proxy-ip|proxy-rotate|proxy-auto`, Proxy UI, tests, docs; live-verified on
+   SNUC with distinct WARP exits).
+2. ~~**Resolver capability handling (Quad9 505).**~~ **Fixed in v0.3.0** — known DoH
+   providers fall back once to their DoT endpoint when DoH returns HTTP 505, cached and
+   reset on config change (`dns/upstream.rs`, `tests/upstream_resilience.rs`).
+3. **DNSCrypt + ODoH upstreams.** Add `dnscrypt`/`odoh` to `UpstreamConfig.kind`
+   with probe support (`bypass.rs` candidates), validation, and UI/CLI options.
+   DNSCrypt needs a small cert-fetch/AEAD implementation (or a vetted crate);
+   ODoH needs a target+proxy pair — keep both behind capability flags in
+   `features` so failure is honest.
+4. **Wildcard/regex + rewrite domain rules.** Extend `DomainsConfig` with rule kinds
+   (`exact|suffix|wildcard|regex`) and an optional rewrite target; teach
+   `blocklists::check` and `Blocklists::configure` to compile them once; expose in
+   `POST /api/dns/domain` and the DNS page. Keep suffix matching for plain domains.
+5. **Per-app network monitor.** Extend `firewall.rs` `/proc` scanning to sample
+   per-UID RX/TX and connection counts on a slow timer (5 s), keep a short ring, and
+   expose `GET /api/apps/usage`; render on Firewall/Home. This is Android's
+   "network monitor" and the main reason users open the app.
+
+### P1 — important, differentiates the product
+
+6. **Automation / per-network rules.** New `automation` config block (list of
+   `{when: ssid|network_kind|time_window|session_locked, then: mode|policy|proxy}`),
+   a daemon evaluator on the existing 1 s maintenance tick, SSID via `nmcli -t`,
+   lock state via logind `LockedHint`. API `/api/automation*`, UI section.
+7. **WireGuard client + split tunnel.** Integrate `wireguard-go`/kernel WG config
+   import (parse `[Interface]/[Peer]`), bring the link up in a namespace or with
+   policy routing, and map per-app UIDs to routes (`ip rule add uidrange`). Treat as
+   an alternative to the transparent proxy, not a replacement.
+8. **UDP proxying.** Add a TUN or nfqueue path for UDP/QUIC (current `proxy.rs` is
+   TCP-only, documented). At minimum, block QUIC (UDP/443) so apps fall back to TCP
+   when the proxy is on.
+9. **IP denylists / domain→IP enforcement.** nftables/ipset set fed by resolved
+   answer IPs (`dns/wire.rs` already extracts answers) plus user IP/CIDR lists;
+   surface as a Firewall sub-section with counters.
+10. **Tray icon + desktop notifications + quick toggle.** `ksni`/`tray-icon` crate,
+    notify on protection change, block-rate spike, rotation result, and daemon
+    disconnect. Cheap, high perceived parity.
+
+### P2 — nice-to-have
+
+11. Per-app DNS rules and per-app proxy/tunnel selection (needs the automation and
+    routing work above).
+12. In-app update check (read GitHub releases API, show version + changelog in About).
+13. i18n scaffolding and translated strings (Weblate-compatible extraction).
+14. Scheduled config backup + profile bundles (rotation state included).
+15. Blocklist catalog expansion (many more categories, per-list domain counts,
+    update timestamps, "last updated" badges).
+16. DoH3/QUIC and ECH (only if the rustls stack supports it; document honestly).
+17. Flathub/COSMIC Store submission and desktop-integration polish.
+
+## 3. Honest notes / Linux constraints
+
+- **No Android VPNService equivalent.** Android captures all traffic rootless in one
+  VPN slot; Linux must use `iptables`/`nftables` REDIRECT plus `owner` match, which
+  needs root or `CAP_NET_ADMIN`. Unprivileged mode is genuinely "standard (limited)":
+  DNS filtering works, per-app/transparent proxy do not. The UI already says so via
+  `privileged/limited/features` — keep that honesty.
+- **iptables vs nftables.** Current executor shells out to `iptables`/`ip6tables`.
+  Modern distros default to nftables; consider a native `nft` backend with the same
+  chain names and idempotent jumps. `owner --uid-owner` exists in both.
+- **Transparent proxy is TCP-only** (documented in `proxy.rs`). UDP/QUIC needs TUN
+  or nfqueue; until then, block UDP/443 when proxying so browsers use TCP.
+- **Metered/unmetered and screen-on/off are Android concepts.** Approximate with
+  NetworkManager's metered flag and logind `LockedHint`; label them as approximations
+  in the UI, not as exact Android parity.
+- **Play Store app categories do not exist.** Use `.desktop` categories/`Categories=`
+  or a user-defined app grouping instead.
+- **Android's blocklists are cloud-side** (Play policy forbids on-device lists);
+  Linux runs them locally, which is a deliberate advantage — no need to mirror the
+  cloud resolver.
+- **Equivalent already:** DNS block modes (4 vs Android's sinkhole/NXDOMAIN),
+  per-app allow/block, DoH/DoT with bootstrap IPs, profiles import, GeoIP stats,
+  config export/import, token auth, low-RAM daemon, root/limited privilege labelling.
+- **Intentionally different:** Fortinet bypass probing (Android does not ship this),
+  systemd/pkexec install model, `.deb` packaging, loopback HTTP API + web UI.
+- **Assumptions:** README fetched successfully, so the Android protocol list
+  (DoH/ODoH/DoT/DNSCrypt, WireGuard, SOCKS5/HTTP CONNECT, per-app conditions) is
+  current. Backup granularity, widgets, notification behavior, and in-app update
+  checks are marked *(assumed)* — confirm on a device before implementing.
+
+## 4. In-progress work to align with (do not duplicate)
+
+- **Proxy public-IP rotation — completed in v0.3.0:** API routes, scheduler tick,
+  Proxy UI with interval/public-IP controls, CLI, tests, live verification on SNUC
+  (`rethink-warp-helper` WARP exits). Rotation also adds `proxy.exempt_cidrs` for
+  local tunnel helpers. No WIP remains here.
+- **Full modern/materialistic UI redesign — completed in v0.3.0:** theme/surface
+  redesign, responsive 360×320 → 1180×800+ tiling verified via Xephyr captures,
+  near-zero idle repaint.
+- **Remaining parity items:** DNSCrypt/ODoH, wildcard/regex/rewrite domain rules,
+  per-app network monitor, automation rules, tray icon/notifications, localization,
+  in-app update check. `docs/android-parity.md` remains the gap tracker.
+- **Known bugs fixed in v0.3.0:** Quad9 DoH HTTP/1.1 505 (DoT fallback),
+  `rethinkctl setup --help` executing setup, rotation dead-code warnings, proxy
+  listener/upstream port collision, local tunnel helper redirect loop.

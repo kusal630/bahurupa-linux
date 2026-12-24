@@ -153,6 +153,11 @@ pub fn doh_exchange(url: &str, query: &[u8], timeout: Duration) -> Result<Vec<u8
         128 * 1024,
     )?;
     if resp.status != 200 {
+        if resp.status == 505 {
+            return Err(format!(
+                "DoH HTTP 505 from {url}: server rejected HTTP/1.1 (requires HTTP/2)"
+            ));
+        }
         return Err(format!("DoH HTTP {} from {url}", resp.status));
     }
     if resp.body.len() < 12 {
@@ -161,8 +166,54 @@ pub fn doh_exchange(url: &str, query: &[u8], timeout: Duration) -> Result<Vec<u8
     Ok(resp.body)
 }
 
+/// Extract the HTTP status code from a `DoH HTTP <code> ...` error string.
+pub fn doh_error_status(err: &str) -> Option<u16> {
+    let rest = err.strip_prefix("DoH HTTP ")?;
+    rest.split_whitespace().next()?.parse::<u16>().ok()
+}
+
+/// Map a DoH URL to a DoT fallback endpoint for known encrypted-DNS providers.
+///
+/// Some resolvers (notably Quad9) reject HTTP/1.1 requests with HTTP 505 even
+/// though their DoH endpoint works over HTTP/2. Rather than failing every query
+/// forever, `Upstream` falls back to the same provider's DoT endpoint over TLS.
+/// Unknown hosts deliberately return `None`: we must not send DNS queries to an
+/// arbitrary HTTPS server's port 853.
+pub fn fallback_dot_for_doh(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        &authority[1..end]
+    } else {
+        authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority)
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let dot_host = match host.as_str() {
+        "dns.quad9.net" => "dns.quad9.net",
+        "dns.google" => "dns.google",
+        "cloudflare-dns.com" => "cloudflare-dns.com",
+        "one.one.one.one" => "one.one.one.one",
+        "dns.adguard-dns.com" => "dns.adguard-dns.com",
+        _ => return None,
+    };
+    Some(format!("tls://{dot_host}:853"))
+}
+
+struct UpstreamState {
+    kind: String,
+    url: String,
+    /// Working DoT fallback discovered after this DoH endpoint returned HTTP 505.
+    /// Cleared whenever the configured upstream changes.
+    doh_dot_fallback: Option<String>,
+}
+
 pub struct Upstream {
-    state: Mutex<(String, String)>,
+    state: Mutex<UpstreamState>,
     timeout: Duration,
 }
 
@@ -175,7 +226,11 @@ impl Default for Upstream {
 impl Upstream {
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(("system".into(), String::new())),
+            state: Mutex::new(UpstreamState {
+                kind: "system".into(),
+                url: String::new(),
+                doh_dot_fallback: None,
+            }),
             timeout: Duration::from_secs(5),
         }
     }
@@ -196,20 +251,24 @@ impl Upstream {
             return Err("DoT upstream url must be tls://host[:port]".into());
         }
         let mut g = self.state.lock().unwrap();
-        *g = (kind, url);
+        g.kind = kind;
+        g.url = url;
+        g.doh_dot_fallback = None;
         Ok(())
     }
 
     pub fn kind(&self) -> String {
-        self.state.lock().unwrap().0.clone()
+        self.state.lock().unwrap().kind.clone()
     }
 
     pub fn url(&self) -> String {
-        self.state.lock().unwrap().1.clone()
+        self.state.lock().unwrap().url.clone()
     }
 
     pub fn endpoint(&self) -> String {
-        let (kind, url) = self.state.lock().unwrap().clone();
+        let g = self.state.lock().unwrap();
+        let (kind, url) = (g.kind.clone(), g.url.clone());
+        drop(g);
         match kind.as_str() {
             "system" => {
                 let servers: Vec<String> = system_nameservers()
@@ -233,8 +292,62 @@ impl Upstream {
         }
     }
 
+    fn resolve_doh(
+        &self,
+        url: &str,
+        cached_fallback: Option<&str>,
+        query: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(dot) = cached_fallback {
+            match dot_exchange(dot, query, timeout) {
+                Ok(reply) => return Ok(reply),
+                Err(dot_err) => {
+                    // Drop the stale fallback so the next query re-evaluates DoH.
+                    let mut g = self.state.lock().unwrap();
+                    if g.kind == "doh"
+                        && g.url == url
+                        && g.doh_dot_fallback.as_deref() == Some(dot)
+                    {
+                        g.doh_dot_fallback = None;
+                    }
+                    return Err(format!("DoT fallback {dot} for {url} failed: {dot_err}"));
+                }
+            }
+        }
+        match doh_exchange(url, query, timeout) {
+            Ok(reply) => Ok(reply),
+            Err(err) => {
+                if doh_error_status(&err) != Some(505) {
+                    return Err(err);
+                }
+                let dot = match fallback_dot_for_doh(url) {
+                    Some(dot) => dot,
+                    None => return Err(format!("{err}; no known DoT fallback for this DoH host")),
+                };
+                match dot_exchange(&dot, query, timeout) {
+                    Ok(reply) => {
+                        let mut g = self.state.lock().unwrap();
+                        if g.kind == "doh" && g.url == url {
+                            g.doh_dot_fallback = Some(dot);
+                        }
+                        Ok(reply)
+                    }
+                    Err(dot_err) => Err(format!("{err}; DoT fallback {dot} failed: {dot_err}")),
+                }
+            }
+        }
+    }
+
     pub fn resolve(&self, query: &[u8]) -> Result<Vec<u8>, String> {
-        let (kind, url) = self.state.lock().unwrap().clone();
+        let (kind, url, cached_fallback) = {
+            let g = self.state.lock().unwrap();
+            (
+                g.kind.clone(),
+                g.url.clone(),
+                g.doh_dot_fallback.clone(),
+            )
+        };
         let timeout = self.timeout;
         match kind.as_str() {
             "system" => {
@@ -272,7 +385,7 @@ impl Upstream {
                 }
                 Err(last)
             }
-            "doh" => doh_exchange(&url, query, timeout),
+            "doh" => self.resolve_doh(&url, cached_fallback.as_deref(), query, timeout),
             "dot" => dot_exchange(&url, query, timeout),
             _ => Err(format!("unknown upstream type: {kind}")),
         }

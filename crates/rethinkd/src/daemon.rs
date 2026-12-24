@@ -3,19 +3,22 @@
 use rethink_core::activity::Activity;
 use rethink_core::blocklists::{normalise, BlocklistManager, CATEGORIES};
 use rethink_core::bypass::{ProbeResult, BypassManager};
-use rethink_core::config::{random_token, ConfigStore, BLOCK_MODES, MODES};
+use rethink_core::config::{random_token, ConfigStore, ProxyProfile, BLOCK_MODES, MODES};
 use rethink_core::dns::server::{DnsHooks, DnsServer};
 use rethink_core::dns::upstream::{system_nameservers, Upstream};
 use rethink_core::dns::wire::qtype_name;
 use rethink_core::firewall::{discover_apps, Firewall};
 use rethink_core::geo::Geo;
-use rethink_core::proxy::{parse_proxies, profiles_contain, verify_tunnel, TransparentProxy};
+use rethink_core::proxy::{
+    fetch_public_ip_direct, fetch_public_ip_via_proxy, parse_proxies, profiles_contain, verify_tunnel,
+    TransparentProxy,
+};
 use rethink_core::util::{euid, has_admin_privileges, has_capability, has_kernel_firewall, kernel_release, now_secs, os_name};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -30,6 +33,8 @@ pub struct Daemon {
     pub bypass: Arc<BypassManager>,
     pub dns: Mutex<Option<DnsServer>>,
     pub last_proxy_test: Mutex<Option<Value>>,
+    pub public_ip: Mutex<Option<Value>>,
+    rotation_busy: AtomicBool,
     pub started: i64,
     pub dry_run: bool,
     pub verbose: bool,
@@ -68,6 +73,8 @@ impl Daemon {
             bypass,
             dns: Mutex::new(None),
             last_proxy_test: Mutex::new(None),
+            public_ip: Mutex::new(None),
+            rotation_busy: AtomicBool::new(false),
             started: now_secs(),
             dry_run,
             verbose,
@@ -458,9 +465,13 @@ impl Daemon {
     }
 
     // -- proxy -----------------------------------------------------------
+    pub fn is_stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
     pub fn proxy_status(&self) -> Value {
         let conf = self.cfg.snapshot();
-        let proxy = conf.proxy;
+        let proxy = conf.proxy.clone();
         let stats = self.proxy.status();
         let endpoint = if proxy.enabled && !proxy.host.is_empty() && proxy.port != 0 {
             Some(format!("{}://{}:{}", proxy.kind, proxy.host, proxy.port))
@@ -472,10 +483,7 @@ impl Daemon {
             .iter()
             .enumerate()
             .map(|(index, p)| {
-                let current = proxy.kind == p.kind
-                    && proxy.host.eq_ignore_ascii_case(&p.host)
-                    && proxy.port == p.port
-                    && proxy.username == p.username;
+                let current = profile_matches_active(&proxy, p);
                 json!({
                     "index": index,
                     "name": p.name,
@@ -489,6 +497,25 @@ impl Daemon {
                 })
             })
             .collect();
+        let public_ip = self.public_ip.lock().unwrap().clone().unwrap_or_else(|| {
+            let cached = proxy.rotation.last_ip.clone();
+            let via = !cached.is_empty() && proxy.enabled;
+            json!({
+                "ip": cached,
+                "via_proxy": via,
+                "endpoint": if via {
+                    format!("{}://{}:{}", proxy.kind, proxy.host, proxy.port)
+                } else {
+                    String::new()
+                },
+                "at": if via { proxy.rotation.last_at } else { 0 },
+                "elapsed_ms": 0,
+                "error": Value::Null,
+                "cached": via
+            })
+        });
+        let rot = &proxy.rotation;
+        let interval = rot.interval_secs.max(1);
         json!({
             "enabled": proxy.enabled,
             "type": proxy.kind,
@@ -499,6 +526,7 @@ impl Daemon {
             "password_set": !proxy.password.is_empty(),
             "bypass_lan": proxy.bypass_lan,
             "bypass_domains": proxy.bypass_domains,
+            "exempt_cidrs": proxy.exempt_cidrs,
             "active": stats.get("active").cloned().unwrap_or(json!(0)),
             "relayed": stats.get("relayed").cloned().unwrap_or(json!(0)),
             "bypassed": stats.get("bypassed").cloned().unwrap_or(json!(0)),
@@ -507,8 +535,524 @@ impl Daemon {
             "listening_port": stats.get("port").cloned().unwrap_or(json!(0)),
             "profiles": profiles,
             "profile_count": proxy.profiles.len(),
-            "last_test": self.last_proxy_test.lock().unwrap().clone()
+            "last_test": self.last_proxy_test.lock().unwrap().clone(),
+            "public_ip": public_ip,
+            "rotation": {
+                "enabled": rot.enabled,
+                "interval_secs": interval,
+                "interval_minutes": (interval + 59) / 60,
+                "busy": self.rotation_busy.load(Ordering::SeqCst),
+                "last_at": rot.last_at,
+                "next_at": rot.next_at,
+                "last_index": rot.last_index,
+                "last_profile": rot.last_profile,
+                "last_ip": rot.last_ip,
+                "last_error": rot.last_error
+            }
         })
+    }
+
+    /// Probe the current public IP (directly or through the active proxy) and
+    /// cache it for the Proxy page and rotation status.
+    pub fn check_public_ip(&self, payload: &Map<String, Value>) -> Value {
+        let conf = self.cfg.snapshot();
+        let force_direct = payload.get("direct").and_then(|v| v.as_bool()).unwrap_or(false)
+            || payload
+                .get("via_proxy")
+                .and_then(|v| v.as_bool())
+                .map(|v| !v)
+                .unwrap_or(false);
+        let via_proxy = !force_direct
+            && conf.proxy.enabled
+            && !conf.proxy.host.is_empty()
+            && conf.proxy.port != 0;
+        let endpoint = if via_proxy {
+            format!("{}://{}:{}", conf.proxy.kind, conf.proxy.host, conf.proxy.port)
+        } else {
+            String::new()
+        };
+        let started = Instant::now();
+        let result = if via_proxy {
+            fetch_public_ip_via_proxy(
+                &conf.proxy.kind,
+                &conf.proxy.host,
+                conf.proxy.port,
+                &conf.proxy.username,
+                &conf.proxy.password,
+                Duration::from_secs(6),
+            )
+        } else {
+            fetch_public_ip_direct(Duration::from_secs(8))
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let at = now_secs();
+        let mut out = self.proxy_status();
+        let obj = match result {
+            Ok(ip) => {
+                let obj = json!({
+                    "ip": ip,
+                    "via_proxy": via_proxy,
+                    "endpoint": endpoint,
+                    "at": at,
+                    "elapsed_ms": elapsed_ms,
+                    "error": Value::Null
+                });
+                *self.public_ip.lock().unwrap() = Some(obj.clone());
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("ok".into(), json!(true));
+                    o.insert(
+                        "message".into(),
+                        json!(format!(
+                            "Public IP {} ({})",
+                            ip,
+                            if via_proxy {
+                                format!("via {endpoint}")
+                            } else {
+                                "direct".to_string()
+                            }
+                        )),
+                    );
+                }
+                obj
+            }
+            Err(err) => {
+                let obj = json!({
+                    "ip": "",
+                    "via_proxy": via_proxy,
+                    "endpoint": endpoint,
+                    "at": at,
+                    "elapsed_ms": elapsed_ms,
+                    "error": err
+                });
+                *self.public_ip.lock().unwrap() = Some(obj.clone());
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("ok".into(), json!(false));
+                    o.insert("message".into(), json!(format!("Public IP check failed: {err}")));
+                    o.insert("error".into(), json!(err));
+                }
+                obj
+            }
+        };
+        if let Some(o) = out.as_object_mut() {
+            o.insert("public_ip".into(), obj);
+        }
+        out
+    }
+
+    /// Update the automatic public-IP rotation schedule. Enabling rotation
+    /// activates a saved profile, turns the transparent proxy on, and ensures
+    /// protection is enabled so outbound TCP actually uses the selected exit.
+    pub fn configure_rotation(&self, payload: &Map<String, Value>) -> Result<Value, String> {
+        const MIN_SECS: u64 = 1;
+        const MAX_SECS: u64 = 30 * 24 * 3600;
+        let mut conf = self.cfg.snapshot();
+        let mut interval_changed = false;
+        if let Some(v) = payload.get("interval_secs") {
+            let secs = parse_u64_value(v).ok_or_else(|| "interval_secs must be a number".to_string())?;
+            if !(MIN_SECS..=MAX_SECS).contains(&secs) {
+                return Err(format!("interval_secs must be {MIN_SECS}-{MAX_SECS}"));
+            }
+            conf.proxy.rotation.interval_secs = secs;
+            interval_changed = true;
+        }
+        if let Some(v) = payload.get("interval_minutes") {
+            let mins = parse_f64_value(v).ok_or_else(|| "interval_minutes must be a number".to_string())?;
+            if !mins.is_finite() || mins <= 0.0 || mins * 60.0 > MAX_SECS as f64 {
+                return Err("interval_minutes must be between 1 minute and 30 days".into());
+            }
+            let secs = ((mins * 60.0).round() as u64).max(MIN_SECS);
+            conf.proxy.rotation.interval_secs = secs;
+            interval_changed = true;
+        }
+        if let Some(v) = payload.get("enabled") {
+            conf.proxy.rotation.enabled = v
+                .as_bool()
+                .ok_or_else(|| "enabled must be a boolean".to_string())?;
+        }
+        let now = now_secs();
+        let interval = conf.proxy.rotation.interval_secs.max(1);
+        let mut activation_changed = false;
+        if conf.proxy.rotation.enabled {
+            if conf.proxy.profiles.len() < 2 {
+                return Err("add at least two saved proxy profiles before enabling auto-rotation".into());
+            }
+            let active_idx = conf
+                .proxy
+                .profiles
+                .iter()
+                .position(|p| profile_matches_active(&conf.proxy, p));
+            match active_idx {
+                Some(idx) => {
+                    // Keep status accurate even before the first rotation.
+                    if conf.proxy.rotation.last_index != idx as i64
+                        || conf.proxy.rotation.last_profile != conf.proxy.profiles[idx].name
+                    {
+                        conf.proxy.rotation.last_index = idx as i64;
+                        conf.proxy.rotation.last_profile = conf.proxy.profiles[idx].name.clone();
+                    }
+                }
+                None => {
+                    let p = conf.proxy.profiles[0].clone();
+                    conf.proxy.kind = p.kind;
+                    conf.proxy.host = p.host;
+                    conf.proxy.port = p.port;
+                    conf.proxy.username = p.username;
+                    conf.proxy.password = p.password;
+                    conf.proxy.rotation.last_index = 0;
+                    conf.proxy.rotation.last_profile = p.name;
+                    activation_changed = true;
+                }
+            }
+            if !conf.proxy.enabled || !conf.protected {
+                activation_changed = true;
+            }
+            conf.proxy.enabled = true;
+            conf.protected = true;
+            // An explicit enable/interval update starts a fresh countdown;
+            // otherwise keep the existing schedule.
+            if interval_changed || payload.contains_key("enabled") || conf.proxy.rotation.next_at == 0 {
+                conf.proxy.rotation.next_at = now + interval as i64;
+            }
+            if interval_changed || payload.contains_key("enabled") {
+                conf.proxy.rotation.last_error.clear();
+            }
+        } else {
+            conf.proxy.rotation.next_at = 0;
+        }
+        self.cfg.update(|c| *c = conf.clone())?;
+        if activation_changed {
+            self.apply_proxy();
+        }
+        let enabled = conf.proxy.rotation.enabled;
+        let mut out = self.proxy_status();
+        if let Some(o) = out.as_object_mut() {
+            o.insert("ok".into(), json!(true));
+            o.insert(
+                "message".into(),
+                json!(if enabled {
+                    format!(
+                        "Auto-rotate every {} across {} saved proxies",
+                        fmt_interval(interval),
+                        conf.proxy.profiles.len()
+                    )
+                } else {
+                    "Auto-rotation disabled".to_string()
+                }),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Manually rotate to the next saved proxy profile, verifying the new exit
+    /// public IP through the tunnel. Returns the proxy status plus rotation
+    /// outcome fields (`ok`, `message`, `attempts`, previous/new IP).
+    pub fn rotate_proxy_now(&self) -> Value {
+        if self
+            .rotation_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            let mut out = self.proxy_status();
+            if let Some(o) = out.as_object_mut() {
+                o.insert("ok".into(), json!(false));
+                o.insert("message".into(), json!("A proxy rotation is already in progress"));
+                o.insert("error".into(), json!("rotation already in progress"));
+                o.insert("attempts".into(), json!([]));
+                o.insert("previous_ip".into(), Value::Null);
+                o.insert("new_ip".into(), Value::Null);
+                o.insert("changed".into(), json!(false));
+                o.insert("profile".into(), Value::Null);
+                o.insert("elapsed_ms".into(), json!(0));
+            }
+            return out;
+        }
+        let result = self.rotate_proxy_inner();
+        self.rotation_busy.store(false, Ordering::SeqCst);
+        result
+    }
+
+    fn rotate_proxy_inner(&self) -> Value {
+        let started = Instant::now();
+        let conf = self.cfg.snapshot();
+        let profiles = conf.proxy.profiles.clone();
+        let now = now_secs();
+        let interval = conf.proxy.rotation.interval_secs.max(1);
+        let schedule_next = |c: &mut rethink_core::config::ConfigData| {
+            c.proxy.rotation.last_at = now;
+            c.proxy.rotation.next_at = if c.proxy.rotation.enabled {
+                now + interval as i64
+            } else {
+                0
+            };
+        };
+        if profiles.len() < 2 {
+            let msg = "add at least two saved proxy profiles to rotate the public IP".to_string();
+            let _ = self.cfg.update(|c| {
+                schedule_next(c);
+                c.proxy.rotation.last_error = msg.clone();
+            });
+            let mut out = self.proxy_status();
+            if let Some(o) = out.as_object_mut() {
+                o.insert("ok".into(), json!(false));
+                o.insert("message".into(), json!(format!("Public IP rotation failed: {msg}")));
+                o.insert("error".into(), json!(msg));
+                o.insert("attempts".into(), json!([]));
+                o.insert("previous_ip".into(), Value::Null);
+                o.insert("new_ip".into(), Value::Null);
+                o.insert("changed".into(), json!(false));
+                o.insert("profile".into(), Value::Null);
+                o.insert("elapsed_ms".into(), json!(started.elapsed().as_millis() as u64));
+            }
+            return out;
+        }
+        let active_idx = profiles
+            .iter()
+            .position(|p| profile_matches_active(&conf.proxy, p));
+        let anchor = active_idx.unwrap_or_else(|| {
+            let last = conf.proxy.rotation.last_index;
+            if last >= 0 && (last as usize) < profiles.len() {
+                last as usize
+            } else {
+                profiles.len() - 1
+            }
+        });
+        // Determine the IP currently used before we switch exits.
+        let active_endpoint = format!("{}://{}:{}", conf.proxy.kind, conf.proxy.host, conf.proxy.port);
+        let mut previous_ip: Option<String> = None;
+        if let Some(cached) = self.public_ip.lock().unwrap().clone() {
+            let ip = cached.get("ip").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let at = cached.get("at").and_then(|v| v.as_i64()).unwrap_or(0);
+            let ep = cached.get("endpoint").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let via = cached.get("via_proxy").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !ip.is_empty() && at >= now - 600 {
+                if conf.proxy.enabled && via && ep == active_endpoint {
+                    previous_ip = Some(ip);
+                } else if !conf.proxy.enabled && !via {
+                    previous_ip = Some(ip);
+                }
+            }
+        }
+        if previous_ip.is_none() {
+            if conf.proxy.enabled && !conf.proxy.host.is_empty() && conf.proxy.port != 0 {
+                match fetch_public_ip_via_proxy(
+                    &conf.proxy.kind,
+                    &conf.proxy.host,
+                    conf.proxy.port,
+                    &conf.proxy.username,
+                    &conf.proxy.password,
+                    Duration::from_secs(4),
+                ) {
+                    Ok(ip) => {
+                        *self.public_ip.lock().unwrap() = Some(json!({
+                            "ip": ip,
+                            "via_proxy": true,
+                            "endpoint": active_endpoint,
+                            "at": now,
+                            "elapsed_ms": started.elapsed().as_millis() as u64,
+                            "error": Value::Null
+                        }));
+                        previous_ip = Some(ip);
+                    }
+                    Err(_) => {
+                        if !conf.proxy.rotation.last_ip.is_empty() {
+                            previous_ip = Some(conf.proxy.rotation.last_ip.clone());
+                        }
+                    }
+                }
+            } else {
+                match fetch_public_ip_direct(Duration::from_secs(6)) {
+                    Ok(ip) => {
+                        previous_ip = Some(ip);
+                    }
+                    Err(_) => {
+                        if !conf.proxy.rotation.last_ip.is_empty() {
+                            previous_ip = Some(conf.proxy.rotation.last_ip.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let max_attempts = profiles.len().min(8);
+        // Bound the whole rotation so the CLI/UI request and the daemon
+        // maintenance loop never stall for too long on dead proxies.
+        let rotation_deadline = started + Duration::from_secs(20);
+        let mut attempts: Vec<Value> = Vec::new();
+        let mut chosen: Option<(usize, ProxyProfile, String)> = None;
+        let mut last_err = String::new();
+        for step in 1..=max_attempts {
+            if self.is_stopping() {
+                last_err = "daemon is stopping".into();
+                break;
+            }
+            let remaining = rotation_deadline.saturating_duration_since(Instant::now());
+            if remaining < Duration::from_millis(500) {
+                last_err = "rotation time budget exceeded".into();
+                break;
+            }
+            let idx = (anchor + step) % profiles.len();
+            let p = &profiles[idx];
+            let endpoint = format!("{}://{}:{}", p.kind, p.host, p.port);
+            let probe_started = Instant::now();
+            let result = fetch_public_ip_via_proxy(
+                &p.kind,
+                &p.host,
+                p.port,
+                &p.username,
+                &p.password,
+                remaining.min(Duration::from_secs(4)),
+            );
+            let elapsed_ms = probe_started.elapsed().as_millis() as u64;
+            match result {
+                Ok(ip) => {
+                    let same = previous_ip.as_deref() == Some(ip.as_str());
+                    attempts.push(json!({
+                        "index": idx,
+                        "profile": p.name,
+                        "endpoint": endpoint,
+                        "ok": true,
+                        "ip": ip,
+                        "same_ip": same,
+                        "elapsed_ms": elapsed_ms,
+                        "error": Value::Null
+                    }));
+                    if same {
+                        last_err = format!("{endpoint} returned the same public IP {ip}");
+                        continue;
+                    }
+                    chosen = Some((idx, p.clone(), ip));
+                    break;
+                }
+                Err(err) => {
+                    attempts.push(json!({
+                        "index": idx,
+                        "profile": p.name,
+                        "endpoint": endpoint,
+                        "ok": false,
+                        "ip": Value::Null,
+                        "same_ip": false,
+                        "elapsed_ms": elapsed_ms,
+                        "error": err
+                    }));
+                    last_err = attempts
+                        .last()
+                        .and_then(|a| a["error"].as_str())
+                        .unwrap_or("proxy failed")
+                        .to_string();
+                }
+            }
+        }
+        if let Some((idx, p, ip)) = chosen {
+            let endpoint = format!("{}://{}:{}", p.kind, p.host, p.port);
+            let changed = previous_ip.as_ref().map(|prev| prev != &ip).unwrap_or(true);
+            let update = self.cfg.update(|c| {
+                c.proxy.kind = p.kind.clone();
+                c.proxy.host = p.host.clone();
+                c.proxy.port = p.port;
+                c.proxy.username = p.username.clone();
+                c.proxy.password = p.password.clone();
+                c.proxy.enabled = true;
+                c.protected = true;
+                schedule_next(c);
+                c.proxy.rotation.last_index = idx as i64;
+                c.proxy.rotation.last_profile = p.name.clone();
+                c.proxy.rotation.last_ip = ip.clone();
+                c.proxy.rotation.last_error.clear();
+            });
+            if let Err(err) = update {
+                let mut out = self.proxy_status();
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("ok".into(), json!(false));
+                    o.insert("message".into(), json!(format!("Public IP rotation failed to save: {err}")));
+                    o.insert("error".into(), json!(err));
+                    o.insert("attempts".into(), json!(attempts));
+                    o.insert("previous_ip".into(), json!(previous_ip));
+                    o.insert("new_ip".into(), json!(ip));
+                    o.insert("changed".into(), json!(false));
+                    o.insert("profile".into(), Value::Null);
+                    o.insert("elapsed_ms".into(), json!(started.elapsed().as_millis() as u64));
+                }
+                return out;
+            }
+            *self.public_ip.lock().unwrap() = Some(json!({
+                "ip": ip,
+                "via_proxy": true,
+                "endpoint": endpoint,
+                "at": now,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "error": Value::Null
+            }));
+            self.apply_proxy();
+            let mut out = self.proxy_status();
+            if let Some(o) = out.as_object_mut() {
+                o.insert("ok".into(), json!(true));
+                o.insert(
+                    "message".into(),
+                    json!(format!(
+                        "Rotated to {} · public IP {}{}",
+                        if p.name.is_empty() { endpoint.clone() } else { p.name.clone() },
+                        ip,
+                        if changed { "" } else { " (unchanged)" }
+                    )),
+                );
+                o.insert("attempts".into(), json!(attempts));
+                o.insert("previous_ip".into(), json!(previous_ip));
+                o.insert("new_ip".into(), json!(ip));
+                o.insert("changed".into(), json!(changed));
+                o.insert("error".into(), Value::Null);
+                o.insert(
+                    "profile".into(),
+                    json!({"index": idx, "name": p.name, "endpoint": endpoint}),
+                );
+                o.insert("elapsed_ms".into(), json!(started.elapsed().as_millis() as u64));
+            }
+            return out;
+        }
+        let all_same = !attempts.is_empty()
+            && attempts
+                .iter()
+                .all(|a| a["ok"].as_bool().unwrap_or(false) && a["same_ip"].as_bool().unwrap_or(false));
+        let msg = if all_same {
+            format!(
+                "all reachable proxies returned the same public IP {}",
+                previous_ip.clone().unwrap_or_default()
+            )
+        } else {
+            format!(
+                "no saved proxy profile provided a working exit ({} tried); last error: {}",
+                attempts.len(),
+                if last_err.is_empty() { "unknown error".into() } else { last_err }
+            )
+        };
+        let _ = self.cfg.update(|c| {
+            schedule_next(c);
+            c.proxy.rotation.last_error = msg.clone();
+        });
+        let mut out = self.proxy_status();
+        if let Some(o) = out.as_object_mut() {
+            o.insert("ok".into(), json!(false));
+            o.insert("message".into(), json!(format!("Public IP rotation failed: {msg}")));
+            o.insert("error".into(), json!(msg));
+            o.insert("attempts".into(), json!(attempts));
+            o.insert("previous_ip".into(), json!(previous_ip));
+            o.insert("new_ip".into(), Value::Null);
+            o.insert("changed".into(), json!(false));
+            o.insert("profile".into(), Value::Null);
+            o.insert("elapsed_ms".into(), json!(started.elapsed().as_millis() as u64));
+        }
+        out
+    }
+
+    /// Called once per second by the daemon scheduler thread. Fires a rotation
+    /// when auto-rotation is enabled and its deadline has elapsed.
+    pub fn rotation_tick(&self, now: i64) {
+        let rot = self.cfg.with(|c| c.proxy.rotation.clone());
+        if !rot.enabled || rot.next_at == 0 || now < rot.next_at {
+            return;
+        }
+        if self.rotation_busy.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.rotate_proxy_now();
     }
 
     /// Import proxy URIs/JSON from pasted text or a fetched URL into the saved
@@ -766,6 +1310,30 @@ impl Daemon {
                     .collect(),
                 _ => Vec::new(),
             };
+        }
+        if let Some(v) = payload.get("exempt_cidrs") {
+            let items: Vec<String> = match v {
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                Value::String(s) => s
+                    .split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect(),
+                _ => return Err("exempt_cidrs must be a list of CIDRs".into()),
+            };
+            let mut normalized = Vec::new();
+            for cidr in items {
+                let (_, net) = rethink_core::firewall::normalize_cidr(&cidr)
+                    .ok_or_else(|| format!("invalid CIDR in exempt_cidrs: {cidr}"))?;
+                if !normalized.contains(&net) {
+                    normalized.push(net);
+                }
+            }
+            proxy.exempt_cidrs = normalized;
         }
         if let Some(pw) = payload.get("password").and_then(|v| v.as_str()) {
             if !pw.is_empty() {
@@ -1145,6 +1713,44 @@ impl Daemon {
     }
 }
 
+fn profile_matches_active(
+    proxy: &rethink_core::config::ProxyConfig,
+    profile: &ProxyProfile,
+) -> bool {
+    proxy.kind.eq_ignore_ascii_case(&profile.kind)
+        && proxy.host.eq_ignore_ascii_case(&profile.host)
+        && proxy.port == profile.port
+        && proxy.username == profile.username
+}
+
+fn parse_u64_value(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(n) => n.as_u64().or_else(|| n.as_f64().map(|f| f.round() as u64)),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_f64_value(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn fmt_interval(secs: u64) -> String {
+    if secs % 3600 == 0 && secs >= 3600 {
+        let h = secs / 3600;
+        format!("{h}h")
+    } else if secs % 60 == 0 && secs >= 60 {
+        let m = secs / 60;
+        format!("{m} min")
+    } else {
+        format!("{secs}s")
+    }
+}
+
 fn parse_test_target(raw: Option<&str>) -> Result<(String, u16), String> {
     let raw = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("1.1.1.1:443");
     let raw = raw
@@ -1183,3 +1789,69 @@ fn value_to_u16(value: &Value) -> Option<u16> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod rotation_scheduler_tests {
+    use super::*;
+
+    fn temp_daemon(tag: &str) -> (Arc<Daemon>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "rethinkd-unit-{tag}-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let daemon = Daemon::new(dir.join("config.json"), true, false);
+        (daemon, dir)
+    }
+
+    #[test]
+    fn rotation_tick_respects_enabled_and_due_time() {
+        let (daemon, dir) = temp_daemon("tick");
+        // Disabled: even a past due time must not do anything.
+        daemon
+            .cfg
+            .update(|c| {
+                c.proxy.rotation.enabled = false;
+                c.proxy.rotation.last_at = 0;
+                c.proxy.rotation.next_at = 1000;
+            })
+            .unwrap();
+        daemon.rotation_tick(5000);
+        assert_eq!(daemon.cfg.snapshot().proxy.rotation.last_at, 0);
+
+        // Enabled but not due yet: still nothing.
+        daemon
+            .cfg
+            .update(|c| {
+                c.proxy.rotation.enabled = true;
+                c.proxy.rotation.next_at = 2000;
+            })
+            .unwrap();
+        daemon.rotation_tick(1999);
+        assert_eq!(daemon.cfg.snapshot().proxy.rotation.last_at, 0);
+
+        // Due: fires (fails fast because there are no profiles) and records
+        // last_at / next_at / last_error without touching the active proxy.
+        daemon.rotation_tick(2000);
+        let rot = daemon.cfg.snapshot().proxy.rotation;
+        assert!(rot.last_at > 0, "{rot:?}");
+        assert!(rot.next_at > rot.last_at, "{rot:?}");
+        assert!(rot.last_error.contains("at least two"), "{rot:?}");
+
+        // Disabling clears the schedule and stops further ticks.
+        daemon
+            .cfg
+            .update(|c| {
+                c.proxy.rotation.enabled = false;
+                c.proxy.rotation.next_at = 0;
+                c.proxy.rotation.last_at = 0;
+            })
+            .unwrap();
+        daemon.rotation_tick(i64::MAX / 2);
+        assert_eq!(daemon.cfg.snapshot().proxy.rotation.last_at, 0);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+

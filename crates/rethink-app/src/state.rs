@@ -1,6 +1,6 @@
 //! Background API polling + action worker for the native UI.
 
-use rethink_core::client::call;
+use rethink_core::client::{call, call_timeout};
 use serde_json::{json, Value};
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
@@ -106,6 +106,10 @@ pub enum UiCommand {
         method: &'static str,
         path: String,
         body: Option<Value>,
+        /// Optional label so the UI can clear the matching busy indicator.
+        tag: Option<&'static str>,
+        /// Per-action timeout override (seconds); rotation can be slow.
+        timeout_secs: Option<u64>,
     },
     Refresh,
     Countries,
@@ -113,8 +117,43 @@ pub enum UiCommand {
 
 pub enum WorkerMsg {
     Snapshot(Box<Snapshot>),
-    ActionResult { ok: bool, message: String },
+    ActionResult {
+        ok: bool,
+        message: String,
+        tag: Option<&'static str>,
+    },
     Countries(Value),
+}
+
+/// Run one API action, honouring an optional longer timeout for slow calls
+/// such as public-IP rotation across several proxies.
+fn run_action(
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    timeout_secs: Option<u64>,
+) -> Result<Value, String> {
+    match timeout_secs {
+        Some(secs) if secs > 0 => call_timeout(method, path, body, Duration::from_secs(secs)),
+        _ => call(method, path, body),
+    }
+}
+
+fn action_result(result: Result<Value, String>, tag: Option<&'static str>) -> WorkerMsg {
+    match result {
+        Ok(value) => {
+            let ok = value.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+            let message = value
+                .get("message")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    if ok { "Done".to_string() } else { "Action failed".to_string() }
+                });
+            WorkerMsg::ActionResult { ok, message, tag }
+        }
+        Err(err) => WorkerMsg::ActionResult { ok: false, message: err, tag },
+    }
 }
 
 /// Background worker thread. `ctx` is woken after every message it emits so the
@@ -150,24 +189,10 @@ pub fn spawn_worker(
                                 let _ = send(WorkerMsg::Countries(value));
                             }
                         }
-                        Ok(UiCommand::Action { method, path, body }) => {
+                        Ok(UiCommand::Action { method, path, body, tag, timeout_secs }) => {
                             did_action = true;
-                            match call(method, &path, body.as_ref()) {
-                                Ok(value) => {
-                                    let ok = value.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
-                                    let message = value
-                                        .get("message")
-                                        .and_then(|m| m.as_str())
-                                        .map(|s| s.to_string())
-                                        .unwrap_or_else(|| {
-                                            if ok { "Done".to_string() } else { "Action failed".to_string() }
-                                        });
-                                    let _ = send(WorkerMsg::ActionResult { ok, message });
-                                }
-                                Err(err) => {
-                                    let _ = send(WorkerMsg::ActionResult { ok: false, message: err });
-                                }
-                            }
+                            let result = run_action(method, &path, body.as_ref(), timeout_secs);
+                            let _ = send(action_result(result, tag));
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -176,18 +201,9 @@ pub fn spawn_worker(
                 if did_action {
                     // Drain any queued actions, applying each in order.
                     while let Ok(cmd) = cmd_rx.try_recv() {
-                        if let UiCommand::Action { method, path, body } = cmd {
-                            match call(method, &path, body.as_ref()) {
-                                Ok(_) => {
-                                    let _ = send(WorkerMsg::ActionResult {
-                                        ok: true,
-                                        message: "Done".to_string(),
-                                    });
-                                }
-                                Err(err) => {
-                                    let _ = send(WorkerMsg::ActionResult { ok: false, message: err });
-                                }
-                            }
+                        if let UiCommand::Action { method, path, body, tag, timeout_secs } = cmd {
+                            let result = run_action(method, &path, body.as_ref(), timeout_secs);
+                            let _ = send(action_result(result, tag));
                         }
                     }
                 }

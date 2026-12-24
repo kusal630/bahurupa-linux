@@ -1,10 +1,10 @@
 #!/bin/sh
 # rethink-app — launch the native Rust desktop app.
-# Prefers a built binary in this checkout, then an installed /usr/bin/rethink-app.
+# Prefers a built binary in this checkout, then an installed binary.
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 SELF="$HERE/$(basename -- "$0")"
-for bin in "$HERE/../target/release/rethink-app" "$HERE/../target/debug/rethink-app" /usr/bin/rethink-app; do
+for bin in "$HERE/../target/release/rethink-app" "$HERE/../target/debug/rethink-app" /usr/bin/rethink-app /usr/local/bin/rethink-app; do
   [ -x "$bin" ] || continue
   [ "$bin" = "$SELF" ] && continue
   exec "$bin" "$@"

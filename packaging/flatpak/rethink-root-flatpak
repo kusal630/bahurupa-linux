@@ -3,6 +3,7 @@
 # The sandbox cannot own the host firewall or bind port 53, so this starts an
 # unprivileged daemon on high ports and opens the native app against it.
 set -eu
+
 BASE="${XDG_CONFIG_HOME:-$HOME/.config}/rethinkd-flatpak"
 mkdir -p "$BASE"
 CONFIG="$BASE/config.json"
@@ -10,7 +11,7 @@ if [ ! -f "$CONFIG" ]; then
   cat > "$CONFIG" <<'EOF'
 {
   "protected": true,
-  "settings": {"theme": "dark", "start_protected": true, "log_level": "info", "listen": "127.0.0.1:8777"},
+  "settings": {"theme": "dark", "start_protected": true, "log_level": "info", "listen": "127.0.0.1:18777"},
   "dns": {"enabled": true, "listen": ["127.0.0.1:15300"], "hijack": false, "upstream": {"type": "system", "url": ""}, "block_mode": "sinkhole", "log_size": 500},
   "blocklists": {"categories": {}, "custom": []},
   "domains": {"block": [], "allow": []},
@@ -21,16 +22,46 @@ if [ ! -f "$CONFIG" ]; then
 EOF
 fi
 export RETHINK_CONFIG="$CONFIG"
-export RETHINK_ADDR="127.0.0.1:8777"
+export RETHINK_ADDR="127.0.0.1:18777"
+
+DAEMON_PID=""
+cleanup() {
+  if [ -n "$DAEMON_PID" ]; then
+    kill "$DAEMON_PID" 2>/dev/null || true
+    wait "$DAEMON_PID" 2>/dev/null || true
+  fi
+  rm -f "$BASE/daemon.pid"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 if ! /app/bin/rethinkctl status >/dev/null 2>&1; then
   /app/bin/rethinkd --dry-run --config "$CONFIG" >"$BASE/daemon.log" 2>&1 &
-  echo $! >"$BASE/daemon.pid"
-  trap 'kill "$(cat "$BASE/daemon.pid" 2>/dev/null)" 2>/dev/null || true' EXIT INT TERM
+  DAEMON_PID=$!
+  printf '%s\n' "$DAEMON_PID" >"$BASE/daemon.pid"
   i=0
-  while [ "$i" -lt 30 ]; do
-    /app/bin/rethinkctl status >/dev/null 2>&1 && break
+  ready=0
+  while [ "$i" -lt 50 ]; do
+    if /app/bin/rethinkctl status >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+      break
+    fi
     i=$((i + 1))
     sleep 0.1
   done
+  if [ "$ready" -ne 1 ]; then
+    echo "rethink-root-flatpak: the local standard-mode daemon failed to start" >&2
+    if [ -f "$BASE/daemon.log" ]; then
+      sed 's/^/  /' "$BASE/daemon.log" >&2 || true
+    fi
+    exit 1
+  fi
 fi
-exec /app/bin/rethink-app "$@"
+
+RC=0
+/app/bin/rethink-app "$@" || RC=$?
+exit "$RC"

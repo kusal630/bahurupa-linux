@@ -3,16 +3,17 @@
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-for ctl in /usr/bin/rethinkctl "$HERE/../target/release/rethinkctl" "$HERE/../target/debug/rethinkctl"; do
+for ctl in /usr/bin/rethinkctl /usr/local/bin/rethinkctl \
+  "$HERE/../target/release/rethinkctl" "$HERE/../target/debug/rethinkctl" "$HERE/rethinkctl"; do
   if [ -x "$ctl" ]; then
     URL=$("$ctl" ui)
     # Probe the daemon quickly without requiring python/curl: bash /dev/tcp.
     ADDR=$(printf '%s\n' "$URL" | sed -n 's#^http://\([^/?]*\).*#\1#p')
     HOST=${ADDR%:*}
     PORT=${ADDR##*:}
-    if command -v bash >/dev/null 2>&1; then
+    if [ -n "$ADDR" ] && command -v bash >/dev/null 2>&1; then
       if ! bash -c "exec 3<>/dev/tcp/$HOST/$PORT" 2>/dev/null; then
-        MSG="Rethink Root daemon is not running — systemctl status rethinkd"
+        MSG="Rethink Root daemon is not running — run: sudo systemctl start rethinkd"
         command -v notify-send >/dev/null 2>&1 && notify-send "Rethink Root" "$MSG" || true
         echo "$MSG" >&2
         exit 1

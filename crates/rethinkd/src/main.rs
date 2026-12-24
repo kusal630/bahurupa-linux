@@ -6,7 +6,7 @@ mod install;
 
 use api::ApiServer;
 use daemon::{Daemon, VERSION};
-use rethink_core::util::default_config_path;
+use rethink_core::util::{default_config_path, now_secs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -137,12 +137,18 @@ fn main() {
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) && !daemon_is_stopping(&daemon) {
         std::thread::sleep(Duration::from_millis(1000));
+        if STOP_REQUESTED.load(Ordering::SeqCst) || daemon_is_stopping(&daemon) {
+            break;
+        }
+        // Automatic public-IP rotation: evaluates the config schedule once per
+        // tick and is a no-op unless enabled with a due next_at.
+        daemon.rotation_tick(now_secs());
     }
     daemon.request_stop();
     api.shutdown();
     daemon.shutdown();
 }
 
-fn daemon_is_stopping(_daemon: &Arc<Daemon>) -> bool {
-    false
+fn daemon_is_stopping(daemon: &Arc<Daemon>) -> bool {
+    daemon.is_stopping()
 }

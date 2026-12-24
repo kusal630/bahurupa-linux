@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Build the Rust release binaries, the .deb, the source tarball and SHA256SUMS.
 set -euo pipefail
+umask 022
 cd "$(dirname "$0")/.."
 
 VERSION="$(tr -d '[:space:]' < VERSION)"
-ARCH=amd64
+ARCH="${ARCH:-$(dpkg --print-architecture 2>/dev/null || echo amd64)}"
 PKG=rethinkd
 OUT=dist
 STAGE="$OUT/stage"
@@ -15,8 +16,32 @@ command -v cargo >/dev/null || { echo "cargo is required to build the Rust binar
 CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
 [ "$CARGO_VERSION" = "$VERSION" ] || { echo "version mismatch: VERSION=$VERSION Cargo.toml=$CARGO_VERSION" >&2; exit 1; }
 
-cargo build --release -p rethinkd -p rethinkctl -p rethink-app
+# Validate shipped desktop/AppStream metadata when the tools are available.
+if command -v desktop-file-validate >/dev/null 2>&1; then
+  desktop-file-validate \
+    packaging/io.github.kusal630.RethinkRoot.desktop \
+    packaging/rethinkd-web.desktop \
+    packaging/rethinkd.desktop
+fi
+if command -v appstreamcli >/dev/null 2>&1; then
+  appstreamcli validate --no-net packaging/io.github.kusal630.RethinkRoot.metainfo.xml
+fi
 
+cargo build --release --locked -p rethinkd -p rethinkctl -p rethink-app
+
+# The binaries are built on the host toolchain; declare the highest glibc
+# symbol version they actually import instead of guessing a lower baseline.
+LIBC_DEP="libc6"
+if command -v objdump >/dev/null 2>&1; then
+  GLIBC_MIN="$(for bin in target/release/rethinkd target/release/rethinkctl target/release/rethink-app; do
+      objdump -T "$bin" 2>/dev/null || true
+    done | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -V | tail -n 1 || true)"
+  if [ -n "$GLIBC_MIN" ]; then
+    LIBC_DEP="libc6 (>= $GLIBC_MIN)"
+  fi
+fi
+
+mkdir -p "$OUT"
 rm -rf "$OUT/stage" "$OUT/rethinkd_${VERSION}_${ARCH}.deb"
 mkdir -p \
   "$STAGE/usr/bin" \
@@ -31,6 +56,7 @@ install -m 0755 target/release/rethinkd "$STAGE/usr/bin/rethinkd"
 install -m 0755 target/release/rethinkctl "$STAGE/usr/bin/rethinkctl"
 install -m 0755 target/release/rethink-app "$STAGE/usr/bin/rethink-app"
 install -m 0755 packaging/rethink-root-ui "$STAGE/usr/bin/rethink-root-ui"
+install -m 0755 packaging/rethink-warp-helper "$STAGE/usr/bin/rethink-warp-helper"
 
 install -m 0644 systemd/rethinkd.service "$STAGE/usr/lib/systemd/system/rethinkd.service"
 install -m 0644 packaging/io.github.kusal630.RethinkRoot.desktop "$STAGE/usr/share/applications/io.github.kusal630.RethinkRoot.desktop"
@@ -39,6 +65,7 @@ install -m 0644 packaging/io.github.kusal630.RethinkRoot.metainfo.xml "$STAGE/us
 install -m 0644 packaging/icons/io.github.kusal630.RethinkRoot.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/io.github.kusal630.RethinkRoot.svg"
 install -m 0644 docs/api.md "$STAGE/usr/share/doc/rethinkd/api.md"
 install -m 0644 docs/research-fortinet-bypass.md "$STAGE/usr/share/doc/rethinkd/research-fortinet-bypass.md"
+install -m 0644 docs/fortinet-bypass-v2.md "$STAGE/usr/share/doc/rethinkd/fortinet-bypass-v2.md"
 
 SIZE=$(du -sk "$STAGE" | cut -f1)
 cat > "$STAGE/DEBIAN/control" <<EOF
@@ -47,7 +74,7 @@ Version: $VERSION
 Section: net
 Priority: optional
 Architecture: $ARCH
-Depends: libc6 (>= 2.34), libgcc-s1, iptables
+Depends: $LIBC_DEP, libgcc-s1, iptables
 Recommends: xdg-utils
 Installed-Size: $SIZE
 Maintainer: Rethink Root <rethink-root@users.noreply.github.com>
@@ -65,40 +92,91 @@ EOF
 cat > "$STAGE/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+
+detect_install_user() {
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    printf '%s\n' "$SUDO_USER"
+    return 0
+  fi
+  if [ -n "${DOAS_USER:-}" ] && [ "$DOAS_USER" != "root" ]; then
+    printf '%s\n' "$DOAS_USER"
+    return 0
+  fi
+  if [ -n "${PKEXEC_UID:-}" ] && [ "$PKEXEC_UID" != "0" ]; then
+    getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1 || true
+  fi
+  return 0
+}
+
 case "$1" in
   configure)
-    if ! getent group rethinkd >/dev/null; then groupadd --system rethinkd; fi
+    if ! getent group rethinkd >/dev/null; then
+      groupadd --system rethinkd
+    fi
     if ! getent passwd rethinkd >/dev/null; then
       useradd --system --gid rethinkd --home-dir /var/lib/rethinkd \
-        --shell "$(command -v nologin || echo /usr/sbin/nologin)" rethinkd
+        --no-create-home --shell "$(command -v nologin || echo /usr/sbin/nologin)" rethinkd
     fi
-    mkdir -p /etc/rethinkd /var/lib/rethinkd
-    chown -R rethinkd:rethinkd /etc/rethinkd /var/lib/rethinkd
-    chmod 0750 /etc/rethinkd
-    # the installing user keeps read access to the API token via the group
-    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
-      usermod -aG rethinkd "$SUDO_USER" || true
+
+    install -d -m 0750 -o root -g rethinkd /etc/rethinkd /var/lib/rethinkd /var/lib/rethinkd/cache
+    chown -R root:rethinkd /etc/rethinkd /var/lib/rethinkd
+    chmod 0750 /etc/rethinkd /var/lib/rethinkd /var/lib/rethinkd/cache
+
+    if [ -f /etc/rethinkd/config.json ]; then
+      chmod 0640 /etc/rethinkd/config.json
     fi
+    if [ ! -s /etc/rethinkd/token ]; then
+      umask 027
+      TMPTOKEN=/etc/rethinkd/token.tmp
+      ( head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$TMPTOKEN" )
+      if [ ! -s "$TMPTOKEN" ]; then
+        echo "rethinkd postinst: failed to generate API token" >&2
+        rm -f "$TMPTOKEN"
+        exit 1
+      fi
+      chown root:rethinkd "$TMPTOKEN"
+      chmod 0640 "$TMPTOKEN"
+      mv -f "$TMPTOKEN" /etc/rethinkd/token
+    else
+      chown root:rethinkd /etc/rethinkd/token
+      chmod 0640 /etc/rethinkd/token
+    fi
+
+    INSTALL_USER="$(detect_install_user)"
+    if [ -n "$INSTALL_USER" ] && id "$INSTALL_USER" >/dev/null 2>&1; then
+      usermod -aG rethinkd "$INSTALL_USER" >/dev/null 2>&1 || true
+    fi
+
     if command -v systemctl >/dev/null 2>&1; then
       systemctl daemon-reload >/dev/null 2>&1 || true
       systemctl enable rethinkd.service >/dev/null 2>&1 || true
       systemctl restart rethinkd.service >/dev/null 2>&1 || true
     fi
-    # the installing user gets a private copy of the API token so that the
-    # desktop launcher and rethinkctl work before the next login (new group)
-    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && [ -f /etc/rethinkd/token ]; then
-      UHOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
-      if [ -n "$UHOME" ] && [ -d "$UHOME" ]; then
-        install -d -m 0700 -o "$SUDO_USER" -g "$SUDO_USER" "$UHOME/.config/rethinkd"
-        install -m 0600 -o "$SUDO_USER" -g "$SUDO_USER" /etc/rethinkd/token "$UHOME/.config/rethinkd/token"
+
+    # Give the installing desktop user a private copy of the token so the app
+    # and CLI work immediately, before the new rethinkd group applies at login.
+    if [ -n "$INSTALL_USER" ] && id "$INSTALL_USER" >/dev/null 2>&1; then
+      UHOME="$(getent passwd "$INSTALL_USER" | cut -d: -f6)"
+      UGRP="$(id -gn "$INSTALL_USER" 2>/dev/null || echo "$INSTALL_USER")"
+      if [ -n "$UHOME" ] && [ -d "$UHOME" ] && [ -f /etc/rethinkd/token ]; then
+        mkdir -p "$UHOME/.config"
+        install -d -m 0700 -o "$INSTALL_USER" -g "$UGRP" "$UHOME/.config/rethinkd"
+        install -m 0600 -o "$INSTALL_USER" -g "$UGRP" /etc/rethinkd/token "$UHOME/.config/rethinkd/token"
       fi
     fi
-    command -v update-desktop-database >/dev/null 2>&1 && \
+
+    if command -v update-desktop-database >/dev/null 2>&1; then
       update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
-    command -v update-mime-database >/dev/null 2>&1 && \
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+      gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+    fi
+    if command -v update-mime-database >/dev/null 2>&1; then
       update-mime-database /usr/share/mime >/dev/null 2>&1 || true
-    command -v appstreamcli >/dev/null 2>&1 && \
+    fi
+    if command -v appstreamcli >/dev/null 2>&1; then
       appstreamcli refresh --force >/dev/null 2>&1 || true
+    fi
     ;;
 esac
 exit 0
@@ -108,7 +186,12 @@ cat > "$STAGE/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
 case "$1" in
-  remove|upgrade|deconfigure)
+  upgrade)
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl stop rethinkd.service >/dev/null 2>&1 || true
+    fi
+    ;;
+  remove|deconfigure)
     if command -v systemctl >/dev/null 2>&1; then
       systemctl stop rethinkd.service >/dev/null 2>&1 || true
       systemctl disable rethinkd.service >/dev/null 2>&1 || true
@@ -121,11 +204,24 @@ EOF
 cat > "$STAGE/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
 set -e
+case "$1" in
+  remove|purge)
+    if command -v update-desktop-database >/dev/null 2>&1; then
+      update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+      gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+    fi
+    if command -v appstreamcli >/dev/null 2>&1; then
+      appstreamcli refresh --force >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
 if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 if [ "$1" = purge ]; then
-  rm -rf /var/lib/rethinkd/cache
+  rm -rf /var/lib/rethinkd /etc/rethinkd
 fi
 exit 0
 EOF
@@ -133,6 +229,12 @@ EOF
 chmod 0755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm" "$STAGE/DEBIAN/postrm"
 
 dpkg-deb --build --root-owner-group "$STAGE" "$OUT/rethinkd_${VERSION}_${ARCH}.deb" >/dev/null
+
+# Defense in depth: the shipping package is all-Rust, no Python payload.
+if dpkg-deb -c "$OUT/rethinkd_${VERSION}_${ARCH}.deb" | grep -Eq '\.py[cod]?$|/usr/lib/python'; then
+  echo "error: .deb unexpectedly contains Python files" >&2
+  exit 1
+fi
 
 # source tarball for people who prefer to build from git
 TARBALL="$OUT/rethinkd_${VERSION}_linux_${ARCH}.tar.gz"
@@ -152,7 +254,7 @@ tar -czf "$TARBALL" \
   "$(basename "$PWD")/systemd" \
   "$(basename "$PWD")/Makefile"
 
-dpkg-deb --info "$OUT/rethinkd_${VERSION}_${ARCH}.deb" | head -20
+dpkg-deb --info "$OUT/rethinkd_${VERSION}_${ARCH}.deb" || true
 (cd "$OUT" && sha256sum "rethinkd_${VERSION}_${ARCH}.deb" "rethinkd_${VERSION}_linux_${ARCH}.tar.gz" > SHA256SUMS.txt)
 echo
 echo "built:"

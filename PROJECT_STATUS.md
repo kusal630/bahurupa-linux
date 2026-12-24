@@ -1,0 +1,219 @@
+# Rethink Root (Linux) — Project Status & Handoff
+
+> **Single source of truth for what is done, what is in progress, what is broken, and what remains.**
+> Update this file at the end of every work session. Last updated: **2026-12-24 (v0.3.0)**.
+> Repo: `/home/kusal/Documents/Code_Projects/projects_opencode/rethink-root-linux`
+> Remote: `https://github.com/kusal630/rethink-root-linux` · branch `main`
+> Release: **`v0.3.0`** (existing `v0.1.0`–`v0.1.4`, `v0.2.0` preserved, never delete).
+
+---
+
+## 1. Mission / product goals
+
+Rethink Root is a production-grade **all-Rust** Linux security app for this laptop (modelled on the RethinkDNS Android app):
+
+- System-wide DNS firewall (UDP/TCP, blocklists, per-domain rules, block modes, query log).
+- Encrypted DNS: DoH + DoT with bootstrap IPs, plain/system fallback, automatic DoT fallback for Quad9-style HTTP/1.1 505.
+- Per-app firewall through dedicated `iptables`/`ip6tables` chains (`owner --uid-owner`).
+- Transparent outbound proxy: HTTP CONNECT / SOCKS5 + TLS-wrapped `https` / `socks5s`, with configurable redirect-exempt CIDRs so local tunnel helpers never loop.
+- **Fortinet/filtered-Wi-Fi bypass**: DoH/DoT/plain probing + activation, plus verified WARP MASQUE-over-HTTP/2 helper path for SNI/category-filtered SNUC-like Wi-Fi.
+- **Public-IP rotation**: manual + timed rotation through saved proxy profiles with verified exit IPs; live-verified with distinct WARP exits.
+- Modern, responsive native UI (teal/dark surface redesign, 9 pages, event-driven, 360×320 → 1180×800+).
+- Low resource use (~4 MB idle RSS daemon), admin privilege setup via `pkexec` + systemd service, honest limited per-user fallback, desktop launcher, `.deb`/release CI/cross-platform cfg support.
+- Android parity audited in `docs/android-parity.md`; remaining gaps are backlog.
+
+**Hard rules**
+
+- Shipping app is 100% Rust under `crates/`; legacy Python under `src/`, `tests/`, `bin/` is reference only and must not be deleted. Working tree has pre-existing user edits under `src/`/`tests/` — **never commit them**.
+- Never promise bypass of full TLS deep inspection / trusted-CA interception, default-deny egress, ECH blocking, or website WAF 403s.
+- Never promise a different public IP without usable exit proxies; report real observed IP and real errors.
+- No placeholder domains in UI hints/runtime data.
+- Existing GitHub releases are preserved; update assets with `--clobber`, never delete older releases.
+
+---
+
+## 2. Current live/runtime snapshot (2026-12-24, on SNUC)
+
+- Network: Wi-Fi **SNUC** campus (Fortinet-protected), `wlo1 10.59.93.238/16`, gateway `10.59.0.1`.
+- Installed package: **`dpkg -l` shows `rethinkd 0.3.0`** from `dist/rethinkd_0.3.0_amd64.deb`; binaries `/usr/bin/{rethinkd,rethinkctl,rethink-app}` + `/usr/bin/rethink-warp-helper`. Mirrored copies in `/usr/local/bin` and `~/.local/bin`. Prior `/etc/systemd/system/rethinkd.service` override removed (backup in `~/.local/share/rethink-lab/backup/`); active service uses package unit `/usr/lib/systemd/system/rethinkd.service`, `ExecStart=/usr/bin/rethinkd --config /etc/rethinkd/config.json` (`Group=rethinkd`). `/usr/bin/rethinkd --version` = `0.3.0`.
+- Root daemon: `rethinkd.service` **active** (root, package unit), `rethinkd 0.3.0`, uptime verified, protection ON, firewall active, DNS hijack active on port 53.
+- Live config: `protected=true`, `dns.upstream = doh https://cloudflare-dns.com/dns-query`, `dns.hijack=true`, `bypass.enabled=true`, `proxy.enabled=true`, profiles `WARP-A` (`socks5://127.0.0.1:18081`) and `WARP-B` (`socks5://127.0.0.1:18082`), rotation enabled `interval_secs=300` (5 min), `last_profile=WARP-B`, `last_error=""`, `exempt_cidrs = ["162.159.192.0/20","188.114.96.0/22","2606:4700:103::/48"]`.
+- Live public IP through proxy: `104.28.225.171` (WARP-B) / `104.28.225.172` (WARP-A) — verified distinct, alternating. Timed auto-rotation and manual `rethinkctl proxy-rotate` both verified changing the IP with Netflix still returning 302 via plain `curl`.
+- WARP helper: `rethink-warp-helper` installed from `.deb`; user data `~/.local/share/rethink-warp/{usque,config-a.json,config-b.json}` (bin 0700, configs 0600), user units `~/.config/systemd/user/rethink-warp-{a,b}.service` enabled+active on 18081/18082; `loginctl enable-linger kusal` enabled.
+- `rethinkctl proxy` reports `public_ip.ip=104.28.225.171 via_proxy=true` and rotation next_at set; after daemon restart, cached `rotation.last_ip` is surfaced (`cached: true`) until next live check.
+- Tests: `cargo test --workspace --offline` **35 passed** (core 16, upstream_resilience 5, daemon unit 1, daemon API 6, CLI 4, app selftest 3); 0 warnings.
+- Packaging: `make smoke` passed; `make deb` passed → `dist/rethinkd_0.3.0_amd64.deb` (3,878,308 B, SHA-256 `6ab66a43…`), `dist/rethinkd_0.3.0_linux_amd64.tar.gz` (263,285 B, SHA-256 `1c574d9e…`), `dist/SHA256SUMS.txt` updated. `appstreamcli validate` and `desktop-file-validate` passed; `yq` parsed release workflow.
+- UI: Xephyr captures verified at 1180×800, 1180×1400, 900×700, 360×320; live `/usr/bin/rethink-app --selftest 5` reports connected=true version=0.3.0 protected=true errors=0 trunc=0, 9 pages, 13 apps, 7 categories, 0 domains, 5 events, 60 series, proxy=true. Proxy page showed cached public IP + rotation controls + Redirect-exempt CIDRs field (last capture before final selftest was after helper/UI compile at 0.3.0).
+
+---
+
+## 3. Fortinet / filtered-Wi-Fi bypass — verified answer on SNUC (v0.3.0)
+
+| Mechanism | Result on SNUC |
+| --- | --- |
+| Direct traffic (root-exempt baseline) | Netflix, Instagram, Twitch, Pornhub time out; Wikipedia/Reddit/YouTube reachable → category/SNI-level filtering, not total outage. |
+| TCP/443 DoH (Cloudflare/Google/AdGuard/Quad9) | Probe earlier showed Cloudflare DoH working, Google/Quad9 blocked; Cloudflare DoH selected and installed; Quad9 DoH HTTP 505 handled via DoT fallback. |
+| TLS ClientHello fragmentation (split/half/chunk/record) | Timed out/reset; FortiGate reassembled or matched beyond first packet. |
+| Decoy SNI / Tor / obfs4 / public SOCKS5 scans / WARP WireGuard | Not reliable (cert mismatch, circuit resets, few usable exits, WireGuard handshake but no data). |
+| **Cloudflare WARP MASQUE over HTTP/2 (TCP/443)** | **Worked.** `usque 5.0.0` (MIT) on 18081/18082, endpoints `162.159.198.2` / `162.159.199.2`, distinct exits `104.28.225.172` / `104.28.225.171`. Plain user `curl` (no proxy flags) reached Netflix 302, Instagram 200, Twitch 200, Pornhub 302, Wikipedia 301, Reddit 200, YouTube 200, GitHub 200, X 200, Discord 200, etc.; site WAF 403s (bet365, claude.ai) are site decisions, not tunnel failure. |
+| Timed + manual public-IP rotation | Verified changing IP on demand and automatically (20 s test fired after ~18 s; production restored to 300 s); Netflix still 302 after rotation. |
+| Redirect-exempt CIDRs | Fixed a real loop: `RETHINK_PROXY` had intercepted helper TCP/443 to WARP endpoints. Defaults `162.159.192.0/20`, `188.114.96.0/22`, `2606:4700:103::/48` emitted as `RETURN` before `REDIRECT` per family; live `iptables -t nat -S RETHINK_PROXY` confirms the rules. |
+
+**Honest limits (documented in README/docs/UI):** cannot defeat full TLS deep inspection with a trusted CA, default-deny egress blocking Cloudflare/WARP, active WARP blocklisting, ECH stripping/blocking, or UDP-only traffic (transparent proxy relays TCP; browsers fall back when QUIC blocked). Some sites return their own 403/WAF/CAPTCHA. External `usque` helper is Linux x86_64 and downloaded on explicit install (`--accept-tos`), not embedded.
+
+---
+
+## 4. Completed and verified (v0.3.0)
+
+### Core daemon/data plane (`crates/rethink-core`, `crates/rethinkd`)
+- [x] Config (typed, atomic JSON 0640, token 0640, import validation), `ProxyConfig::exempt_cidrs` with `normalize_cidr`/validation, `ProxyRotationConfig`, activity ring/log/stats, GeoIP lazy range tables, client API helper.
+- [x] DNS wire/server: UDP+TCP, worker queue, hooks, all 4 block modes (`sinkhole|nxdomain|servfail|refused`).
+- [x] Upstreams: `system` (filters loopback, uses systemd-resolved uplinks), `plain`, `DoH` (bootstrap IPs, HTTP/1.1 over rustls), `DoT`, probes; **DoH HTTP 505 auto-fallback to DoT** for known providers (Quad9 etc.), cached per config; unknown hosts never auto-fallback.
+- [x] Blocklists: built-in categories + seeds, hosts/domains/dnsmasq/adblock parsing, custom URL lists, cache, walk-up matching, IPv6 hosts fix.
+- [x] Firewall: pure rule generators + iptables/ip6tables executor, dry-run, counters, `/proc` app discovery; `RETHINK_APPS`/`RETHINK_DNS`/`RETHINK_PROXY`, `proxy.exempt_cidrs` RETURN rules before REDIRECT by family, own-UID exempt, idempotent jumps, `protected=false` removes jumps only.
+- [x] Transparent proxy: dedicated listener port default **18080** (never collides with upstream port/Tor), `SO_ORIGINAL_DST`, SNI peek, HTTP CONNECT / SOCKS5 / TLS-wrapped `https`/`socks5s`, LAN/domain bypass, two-way relay, profiles import/use/remove/test, bulk import, no password leak.
+- [x] Public-IP rotation: `parse_public_ip`/`is_public_ip`, direct + via-proxy IP fetch (http/socks5/https/socks5s), `check_public_ip`, `configure_rotation`, `rotate_proxy_now` (round-robin, verifies exit IP before applying, skips dead/same-IP profiles, keeps old proxy on all-fail, 20 s budget), `rotation_tick` scheduler from maintenance loop; API `GET/POST /api/proxy/public-ip`, `POST /api/proxy/rotate`, `POST /api/proxy/rotation`, `POST /api/proxy` exempt_cidrs validation; cached `rotation.last_ip` surfaced after restart.
+- [x] Fortinet bypass: endpoint candidates, probe report, selection, activate/disable/update; API + CLI + native UI + web UI.
+- [x] HTTP API v0.3 (all routes in `docs/api.md`, token/cookie auth, 400/404/500 JSON) + embedded web UI assets (no CDN).
+- [x] Privilege model: `rethinkd --install-system --enable`, per-user autostart fallback, honest standard/limited status fields; root config `/etc/rethinkd` group-readable for desktop app; package unit runs `/usr/bin/rethinkd`.
+- [x] Low-resource tuning: small DNS worker pool, 250 ms UDP timeout, blocking listeners with wake-on-shutdown, 1000 ms maintenance tick, event-driven GUI polling, lazy GeoIP.
+
+### Native UI (`crates/rethink-app`, eframe/egui 0.31)
+- [x] 9 pages: Home, Firewall, DNS & Blocklists, Fortinet Bypass, Proxy, Logs & Activity, Statistics, Configure, About.
+- [x] Modern teal/dark redesign (`theme.rs`, `app.rs`, `state.rs`, `icons.rs`): new color/typography/elevation system, real hand-drawn vector icons, custom-painted pills/cards/metrics/charts, responsive grids reflow 4/2/1, sidebar collapse to compact tabs under 900×640, inline header at ≥820 content width.
+- [x] Proxy page: public IP, manual Rotate, timed rotation controls, profiles/import/toggle, Redirect-exempt CIDRs field; worker `ctx.request_repaint()` on every action/result; no idle repaint loop.
+- [x] Headless `--selftest [secs]` (no foreground window) and `--ui`; `--size` support; verified with Xephyr screenshots at 360×320, 900×700, 1180×800 (and 1180×1400) — no clipping/overlap.
+
+### CLI (`crates/rethinkctl`)
+- [x] Full parity + `bypass status|on|off|probe|activate|set`, `proxy` set/on/off/import/use/remove/test, `proxy-ip [--direct]`, `proxy-rotate`, `proxy-auto on|off|status [--every-min N|--every-sec N]`, `setup`, `autostart`, token rotation.
+- [x] Fixed `setup --help`/`autostart --help` (no side effects).
+
+### Packaging / release / CI
+- [x] `packaging/rethink-warp-helper`: pinned `usque 5.0.0` download with SHA-256 check, `--accept-tos`, two WARP enrollments, distinct endpoints, two user systemd services, port file, `status`/`uninstall`, prints rethinkctl setup; installed by `.deb` (`/usr/bin/rethink-warp-helper`). `bash -n` passes and status/rewrite/restart flow tested.
+- [x] Makefile, `packaging/smoke.sh` (no Python), systemd unit with capabilities, `.deb` builder installs desktop/metainfo/icons/helper and refreshed caches; AppStream + desktop-file validation passed.
+- [x] `v0.3.0` version bump across VERSION, Cargo workspace/lock, tests, docs, README, AGENTS, metainfo release notes.
+- [x] GitHub Actions workflow for Linux/Windows x86_64/macOS on tags or manual dispatch (YAML validated; only Linux built locally).
+- [x] Laptop package state aligned to `rethinkd 0.3.0` via `.deb`; official package unit active; root config preserved (protected=true, WARP profiles, rotation 300 s, exempt_cidrs).
+- [ ] Windows/macOS actual compilation not verified locally.
+- [ ] Flathub / COSMIC Store submission requires external accounts; manifest exists only.
+- [ ] Interactive GUI on real display not exercised by agent (Xephyr/headless only).
+
+---
+
+## 5. In progress / remaining work
+
+- [ ] Commit v0.3.0 Rust/CI/packaging/docs/status changes (exclude legacy `src/`/`tests/`), push `main`, publish GitHub release `v0.3.0` with `.deb`, `.tar.gz`, `SHA256SUMS.txt` (preserve older releases).
+- [ ] Optional: run GitHub Actions manual/release build to verify Windows/macOS jobs on CI runners.
+- [ ] Real-display GUI interactive check by user; polish any visual issues found.
+- [ ] Continue Android parity backlog (docs/android-parity.md): DNSCrypt/ODoH, wildcard/regex/rewrite domain rules, per-app network monitor, automation/SSID profiles, tray icon/live notifications, localization, in-app update check.
+- [ ] Optional hardening: HTTPS public-IP echo through proxy, rotation event logging in activity, backoff on all-fail, async rotation to avoid blocking 20 s worst-case on shutdown.
+
+---
+
+## 6. Known bugs / issues
+
+1. ~~Quad9 DoH HTTP/1.1 505~~ — fixed with DoT fallback (tests in `upstream_resilience.rs`). Full HTTP/2 DoH still not implemented.
+2. ~~`rethinkctl setup --help` executed setup~~ — fixed.
+3. ~~Rotation WIP dead code / warnings~~ — fixed; zero warnings.
+4. ~~Local tunnel helper redirect loop on `RETHINK_PROXY`~~ — fixed with `proxy.exempt_cidrs` defaults + validation/tests.
+5. ~~Proxy listener/upstream port collision~~ — fixed dedicated default 18080 unless configured.
+6. Live root state drift (previously unprotected/broken upstream): currently verified protected with Cloudflare DoH; keep an eye on DNS upstream failure surfacing.
+7. `/api/bypass/disable` flips only `bypass.enabled` (documented); verify semantics match expectations.
+8. Legacy Python edits under `src/`/`tests/` remain uncommitted user work — never include in Rust commits.
+9. Public-IP echo via proxy prefers direct HTTPS (`api.ipify.org`) through configured proxy type; rotation verification uses proxy tunnels. Documented limits.
+10. Rotation is synchronous inside maintenance loop (bounded ~20 s worst case); SIGTERM during in-flight rotation can be delayed.
+
+---
+
+## 7. Backlog / hardening
+
+- Rotation: HTTPS echo via tunnel where possible, user-selected/health-checked pool, backoff on all-fail, log events in activity feed, expose cached/error details more prominently in web UI too.
+- UI: light/true-black/auto theme polish, accessible focus/keyboard, subtler transitions, vector icon completeness review.
+- IPv6 firewall/hijack live verification (rule generation exists; live ip6tables test pending).
+- Windows/macOS CI verification; Flathub/COSMIC Store submission; real-display GUI check.
+- Expand e2e script to include rotation + new UI fields; publish release notes.
+- Optional: WARP helper integration beyond Linux x86_64 or Rust-native MASQUE/tunnel manager.
+
+---
+
+## 8. Reproduce / verify commands
+
+```bash
+# tests / smoke / package
+cargo test --workspace --offline          # 35 passed
+make smoke                                # dry-run daemon + API + CLI + selftest
+make deb                                  # dist/rethinkd_0.3.0_amd64.deb + tar.gz + SHA256SUMS
+bash -n packaging/rethink-warp-helper packaging/smoke.sh packaging/build-deb.sh
+appstreamcli validate packaging/io.github.kusal630.RethinkRoot.metainfo.xml
+appstreamcli validate --pedantic packaging/io.github.kusal630.RethinkRoot.metainfo.xml
+
+# live laptop service
+systemctl status rethinkd
+rethinkctl status
+rethinkctl proxy | jq '{enabled,public_ip,rotation,exempt_cidrs}'
+rethinkctl proxy-rotate
+rethinkctl proxy-auto status
+rethink-warp-helper status
+curl -sS https://api.ipify.org; echo
+curl -sS -o /dev/null -w 'netflix %{http_code}\n' https://www.netflix.com
+
+# WARP helper fresh install (user)
+rethink-warp-helper install --accept-tos
+sudo loginctl enable-linger "$USER"
+rethink-warp-helper status
+
+# UI screenshots via Xephyr (host DISPLAY=:1)
+DISPLAY=:1 Xephyr :96 -screen 900x700 -ac -noreset &
+env -u WAYLAND_DISPLAY DISPLAY=:96 LIBGL_ALWAYS_SOFTWARE=1 RETHINK_CONFIG=/etc/rethinkd/config.json \
+  /usr/bin/rethink-app --size 900x700 --page proxy &
+DISPLAY=:96 import -window root shot.png
+
+# release
+gh release view v0.3.0
+maintain old releases untouched
+```
+
+Runtime paths: root config `/etc/rethinkd/config.json` (0640 root:kusal), token `/etc/rethinkd/token` (0640), API `127.0.0.1:8777`; default non-root config `~/.config/rethinkd/config.json`; WARP helper data `~/.local/share/rethink-warp` + `~/.config/systemd/user/rethink-warp-{a,b}.service`.
+
+---
+
+## 9. Architecture / key file map
+
+```
+crates/rethink-core/src/
+  config.rs        ConfigData, ProxyConfig (+ exempt_cidrs, listen_port 18080), ProxyProfile, ProxyRotationConfig, persistence/import
+  proxy.rs         handshake/relay/dial_via_proxy/verify_tunnel, parse_proxies, public-IP helpers
+  http_client.rs   blocking HTTP/1.1 over TCP/rustls, bootstrap IPs, parse_response
+  firewall.rs      pure rules incl. exempt_cidrs RETURN, normalize_cidr, iptables/ip6tables apply
+  dns/{wire,upstream,server}.rs   upstream DoH/DoT/plain/system + 505 fallback
+  blocklists.rs, bypass.rs, geo.rs, activity.rs, client.rs, util.rs
+crates/rethinkd/src/
+  main.rs          args, install flags, maintenance loop (rotation_tick)
+  daemon.rs        state, DNS/firewall/proxy/bypass/rotation logic, status JSON (cached IP fallback)
+  api.rs           HTTP routes/auth/embedded web UI (rotation, proxy exempt_cidrs)
+  install.rs       system/user service/autostart installers
+crates/rethinkctl/src/main.rs   CLI parity + proxy-ip/rotate/auto
+crates/rethink-app/src/
+  app.rs           egui app + 9 pages (Proxy page rotation + exempt CIDRs field)
+  state.rs         background poller/worker, snapshot, selftest helpers, request_repaint
+  theme.rs, icons.rs, main.rs
+crates/*/tests/*   core.rs (16), upstream_resilience.rs (5), daemon api.rs (6), daemon unit (1), cli.rs (4), selftest.rs (3)
+docs/api.md, docs/research-fortinet-bypass.md, docs/fortinet-bypass-v2.md, docs/android-parity.md
+packaging/rethink-warp-helper, build-deb.sh, smoke.sh, flatpak/, icons/, desktop, metainfo
+systemd/rethinkd.service, .github/workflows/release.yml, Makefile
+README.md, AGENTS.md, PROJECT_STATUS.md (this file)
+```
+
+---
+
+## 10. Change log (append-only)
+
+- **2026-12-22 14:55 IST** — Created this status/handoff file. Verified live bypass on network `001` after fixing broken Quad9 DoH upstream; recorded SNUC encrypted-DNS probe results. Rotation WIP, UI redesign pending, tests 21 pass.
+- **2026-12-24** — **v0.3.0 shipped state**:
+  - Completed and live-verified rotation (API routes, scheduler, CLI `proxy-ip|proxy-rotate|proxy-auto`, Proxy UI, tests); verified on network `001` with Tor exits and on SNUC with distinct exits. Dedicated proxy listener port fixed at 18080.
+  - Solved SNUC Fortinet bypass for TCP web traffic with Cloudflare WARP MASQUE over HTTP/2 (`usque 5.0.0` user services 18081/18082, endpoints `162.159.198.2`/`162.159.199.2`, exits `.172`/`.171`). Plain `curl` reached every tested site; direct root baseline blocked Netflix/Instagram/Twitch/Pornhub; timed 20 s test and manual rotation changed IP with Netflix still 302 (restored 300 s).
+  - Added `proxy.exempt_cidrs` (defaults WARP ranges) RETURN rules before REDIRECT to fix helper loop; validation + API + pure-rule tests + live iptables verification.
+  - Added `packaging/rethink-warp-helper` (SHA-256 pinned `usque`, `--accept-tos`, two user services, status/uninstall), installed by `.deb`.
+  - Modern UI redesign verified via Xephyr (360×320, 900×700, 1180×800, 1180×1400); added cached public-IP fallback after daemon restart; Proxy page shows rotation + Redirect-exempt CIDRs.
+  - Version bumped to 0.3.0 everywhere; docs (`README`, `AGENTS`, `docs/api.md`, `docs/fortinet-bypass-v2.md`, `docs/android-parity.md`) updated; `make smoke`/`make deb` passed (35 tests, 0 warnings); `.deb` 0.3.0 installed over old 0.1.3 package state; official `/usr/lib/systemd/system/rethinkd.service` active running `/usr/bin/rethinkd` 0.3.0 with protected=true, WARP-A/B profiles, rotation 300 s.
+  - Remaining: commit/push non-legacy files and publish `v0.3.0` GitHub release preserving older releases; optional CI cross-platform run and real-display GUI check; parity backlog.

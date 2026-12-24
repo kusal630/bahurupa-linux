@@ -23,6 +23,8 @@ pub enum Icon {
     Refresh,
     Close,
     Check,
+    Rotate,
+    Globe,
 }
 
 fn arc(cx: f32, cy: f32, rx: f32, ry: f32, a0: f32, a1: f32, n: usize) -> Vec<(f32, f32)> {
@@ -177,6 +179,28 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Check => {
             line(vec![(5.2, 12.4), (10.0, 17.2), (18.8, 7.0)]);
+        }
+        Icon::Rotate => {
+            let pts = arc(12.0, 12.0, 7.4, 7.4, -0.42 * std::f32::consts::PI, 1.28 * std::f32::consts::PI, 34);
+            line(pts);
+            let a = 1.28 * std::f32::consts::PI;
+            let ex = 12.0 + 7.4 * a.cos();
+            let ey = 12.0 + 7.4 * a.sin();
+            line(vec![(ex, ey), (ex, ey + 4.6)]);
+            line(vec![(ex, ey), (ex + 4.6, ey)]);
+        }
+        Icon::Globe => {
+            painter.circle_stroke(p(12.0, 12.0), 8.2 * s, stroke);
+            line(vec![(3.8, 12.0), (20.2, 12.0)]);
+            let meridian: Vec<(f32, f32)> = (0..=32)
+                .map(|i| {
+                    let a = TAU * i as f32 / 32.0;
+                    (12.0 + 3.7 * a.sin(), 12.0 - 8.2 * a.cos())
+                })
+                .collect();
+            closed(meridian);
+            let upper = arc(12.0, 12.0, 7.2, 2.5, std::f32::consts::PI, TAU, 20);
+            line(upper);
         }
     }
     let _ = thin;

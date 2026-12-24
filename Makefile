@@ -16,4 +16,7 @@ deb:
 
 clean:
 	cargo clean
-	rm -rf dist src/*/__pycache__ src/*/*/__pycache__ tests/__pycache__
+	# Keep release assets in dist/ (older versions must never be removed);
+	# only drop the unpacked packaging staging directory.
+	rm -rf dist/stage
+	rm -rf src/*/__pycache__ src/*/*/__pycache__ tests/__pycache__

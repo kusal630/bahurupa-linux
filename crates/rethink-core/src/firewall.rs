@@ -88,7 +88,33 @@ pub fn dns_rules(port: u16, exempt_uid: u32, family: u8) -> Vec<Vec<String>> {
     ]
 }
 
-pub fn proxy_rules(port: u16, exempt_uid: u32, bypass_lan: bool, family: u8) -> Vec<Vec<String>> {
+/// Validate an IPv4/IPv6 CIDR (or bare IP, treated as /32 or /128).
+pub fn normalize_cidr(raw: &str) -> Option<(u8, String)> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (addr_part, prefix_part) = match raw.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (raw, None),
+    };
+    let addr = addr_part.parse::<std::net::IpAddr>().ok()?;
+    let family = if addr.is_ipv6() { 6 } else { 4 };
+    let max = if family == 6 { 128 } else { 32 };
+    let prefix = match prefix_part {
+        Some(p) => p.parse::<u8>().ok().filter(|n| *n <= max)?,
+        None => max,
+    };
+    Some((family, format!("{addr}/{prefix}")))
+}
+
+pub fn proxy_rules(
+    port: u16,
+    exempt_uid: u32,
+    bypass_lan: bool,
+    exempt_cidrs: &[String],
+    family: u8,
+) -> Vec<Vec<String>> {
     let mut rules: Vec<Vec<String>> = vec![
         vec![
             "-m".into(), "owner".into(), "--uid-owner".into(), exempt_uid.to_string(),
@@ -99,6 +125,13 @@ pub fn proxy_rules(port: u16, exempt_uid: u32, bypass_lan: bool, family: u8) -> 
     if bypass_lan {
         for net in if family == 6 { PRIVATE_V6 } else { PRIVATE_V4 } {
             rules.push(vec!["-d".into(), (*net).into(), "-j".into(), "RETURN".into()]);
+        }
+    }
+    for cidr in exempt_cidrs {
+        if let Some((f, normalized)) = normalize_cidr(cidr) {
+            if f == family {
+                rules.push(vec!["-d".into(), normalized, "-j".into(), "RETURN".into()]);
+            }
         }
     }
     rules.push(vec![
@@ -430,7 +463,13 @@ impl Firewall {
             }
 
             if conf.proxy.enabled && conf.proxy.listen_port() != 0 {
-                for rule in proxy_rules(conf.proxy.listen_port(), own_uid, conf.proxy.bypass_lan, family) {
+                for rule in proxy_rules(
+                    conf.proxy.listen_port(),
+                    own_uid,
+                    conf.proxy.bypass_lan,
+                    &conf.proxy.exempt_cidrs,
+                    family,
+                ) {
                     let mut argv: Vec<String> = vec![
                         binary.clone(), "-w".into(), "-t".into(), "nat".into(),
                         "-A".into(), CHAIN_PROXY.into(),

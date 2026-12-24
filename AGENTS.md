@@ -2,6 +2,11 @@
 
 > Single-file project context for coding agents. Read this first. Keep it updated when
 > architecture, commands, files or behavior change.
+>
+> **For live completion status, pending work, known bugs and next steps, read
+> [`PROJECT_STATUS.md`](PROJECT_STATUS.md) first.** It is the canonical living tracker
+> (what is done/verified, in-progress rotation WIP, pending modern UI redesign, Android
+> parity audit, bugs, backlog, commands). Keep it updated every session.
 
 ## 1. What this project is
 
@@ -94,7 +99,7 @@ Request flows:
 ## 4. Repository layout
 
 ```
-Cargo.toml                     Rust workspace (version 0.2.0)
+Cargo.toml                     Rust workspace (version 0.3.0)
 VERSION                        version file
 crates/rethink-core/           library: config, activity, dns (wire/upstream/server),
                                blocklists, http_client (rustls), firewall, proxy,
@@ -152,7 +157,7 @@ AGENTS.md                      this handoff file
   poller + `app.rs` pages): Home, Firewall, DNS & Blocklists, Fortinet Bypass, Proxy,
   Logs & Activity, Statistics, Configure, About. `--selftest [secs]` runs headless
   against the daemon and prints
-  `rethink-selftest: connected=true version=0.2.0 protected=true pages=about,bypass,configure,dns,firewall,home,logs,proxy,stats ... trunc=0 keys=true/false errors=0`
+  `rethink-selftest: connected=true version=0.3.0 protected=true pages=about,bypass,configure,dns,firewall,home,logs,proxy,stats ... trunc=0 keys=true/false errors=0`
   and exits by itself (exit 0 connected, 1 offline). `--ui` prints/opens the web UI
   URL and exits (only launches xdg-open when DISPLAY/WAYLAND_DISPLAY is set). No
   foreground window in selftest.
@@ -227,7 +232,7 @@ Findings:
 ```bash
 # Rust workspace
 cargo build --workspace
-cargo test --workspace                        # 17 tests: core 10, daemon API 2, CLI 2, app selftest 3
+cargo test --workspace                        # 35 tests: core 16, upstream 5, daemon API 6, daemon unit 1, CLI 4, app selftest 3
 cargo build --release -p rethinkd -p rethinkctl -p rethink-app
 ./target/release/rethinkd --dry-run --config /tmp/rethink-dev/config.json
 ./target/release/rethinkctl status
@@ -414,3 +419,63 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
   bypass of full TLS deep inspection or SNI/URL filtering.
 - Final checks after fixes: `cargo test --workspace --offline` = 21 passed;
   `make smoke` ok; `make deb` rebuilt new assets; release workflow YAML valid.
+
+## 14. Living status tracker + rotation WIP + bypass re-check (2026-12-22)
+
+- Created `PROJECT_STATUS.md` as the single authoritative status/handoff file (completed,
+  in-progress, bugs, backlog, commands, live runtime state). Update it every session.
+- Proxy public-IP rotation is **partially implemented (uncommitted WIP)** in
+  `crates/rethink-core/src/config.rs` (`ProxyRotationConfig` + `proxy.rotation`),
+  `crates/rethink-core/src/proxy.rs` (`parse_public_ip`, `fetch_public_ip_direct`,
+  `fetch_public_ip_via_proxy`), `crates/rethink-core/src/http_client.rs`
+  (`parse_response` visibility), and `crates/rethinkd/src/daemon.rs` (`proxy_status`
+  extension, `check_public_ip`, `configure_rotation`, `rotate_proxy_now`/`_inner`,
+  `rotation_tick`, helpers). Still missing: API routes, main-loop scheduler call, Proxy
+  UI, `rethinkctl` commands, tests, docs, live verification; 4 dead-code warnings.
+- Full modern/materialistic UI redesign requested by user is **not started**.
+- Android-app feature parity not formally audited.
+- Live bypass re-verified 2026-12-22: root config was unprotected with broken Quad9 DoH
+  (HTTP 505 over HTTP/1.1 -> SERVFAIL); re-activated Cloudflare DoH via
+  `/api/bypass/activate`; `protected=true`, hijack jump installed, DNS + HTTPS 200 work.
+  Current network SSID `001` (`10.153.203.156/24`, public `223.239.58.77`) allows
+  Cloudflare/Google/AdGuard DoH and all tested DoT; earlier SNUC campus test blocked
+  Google/Quad9 DoH and Google/Quad9/AdGuard DoT but Cloudflare DoH succeeded.
+- Known bug: `rethinkctl setup --help` executes setup instead of printing help. Quad9
+  DoH HTTP/1.1 incompatibility needs graceful handling. Legacy Python edits under
+  `src/`/`tests/` remain uncommitted user work — never include in Rust commits.
+
+## 15. v0.3.0: verified SNUC bypass, live rotation, modern UI, packaging (2026-12-24)
+
+- **Rotation completed and verified live**: API routes + scheduler + CLI + Proxy UI +
+  tests landed (previous WIP finished). Root daemon verified with distinct exits on
+  network `001` (Tor) and later on SNUC with distinct WARP exits. Fixed
+  `ProxyConfig::listen_port()` collision (dedicated default 18080, never upstream port).
+  `proxy_status` falls back to last verified `rotation.last_ip` (`cached: true`) after
+  daemon restart; UI shows it until refreshed.
+- **SNUC Fortinet bypass solved for TCP web traffic**: TLS ClientHello fragmentation,
+  decoy SNI, Tor/obfs4 and public proxies failed; Cloudflare WARP via MASQUE over HTTP/2
+  (TCP/443, `usque 5.0.0` MIT) worked. Two user services on 18081/18082 with endpoints
+  162.159.198.2 / 162.159.199.2 gave distinct exits 104.28.225.172 / .171. Plain user
+  `curl` (no proxy flags) reached all tested sites (Netflix 302, Instagram 200, Twitch
+  200, Pornhub 302, Wikipedia 301, Reddit 200, YouTube 200, GitHub 200, X 200, Discord
+  200, etc.) while root-exempt direct traffic to Netflix/Instagram/Twitch/Pornhub timed
+  out. Manual and timed (20 s test) rotation changed the public IP and left Netflix 302;
+  production schedule restored to 5 min.
+- **Firewall loop fix**: `RETHINK_PROXY` caught local helper traffic to public WARP
+  endpoints and looped it into our own proxy. Added `proxy.exempt_cidrs` (config field,
+  CIDR validation/normalization in `POST /api/proxy`, status exposure, Proxy UI field,
+  pure rules + API tests) with default WARP ranges `162.159.192.0/20`,
+  `188.114.96.0/22`, `2606:4700:103::/48` emitted as RETURN before REDIRECT per family.
+- **Packaging**: `packaging/rethink-warp-helper` (bash) installs pinned `usque` with
+  SHA-256 check, registers two devices if needed, writes/restarts two `systemd --user`
+  services, prints rethinkctl steps; installed by `.deb`. User lingering enabled.
+  Version bumped to **0.3.0** (VERSION, Cargo workspace/lock, metainfo release notes,
+  tests/docs). `make smoke`, `make deb`, `bash -n`, desktop-file-validate,
+  appstreamcli validate and workflow YAML validated.
+- **UI**: modern teal/dark redesign confirmed via Xephyr captures at 1180x800,
+  900x700, 360x320 (Proxy page shows rotation controls; new Redirect-exempt CIDRs
+  field). Live `--selftest` passed connected/version 0.3.0/errors=0/trunc=0.
+- **Remaining**: commit/push non-legacy files, publish v0.3.0 GitHub release preserving
+  all older releases, align dpkg-installed package (old 0.1.3 package still listed) by
+  installing rebuilt 0.3.0 `.deb`; Windows/macOS CI not locally built; real-display GUI
+  interaction beyond Xephyr; optional future Rust-native tunnel manager.

@@ -13,7 +13,22 @@ fn usage() {
          COMMANDS:\n  status                          daemon status (default)
   setup [--standard] [--dry-run]  install + enable at boot with admin prompt (falls back to limited standard mode)
   autostart on|off|status         per-user login autostart for standard mode
-  on | off                        enable/disable protection\n  block <domain>                  block a domain\n  allow <domain>                  allow a domain (overrides lists)\n  unblock <domain>                remove a per-domain rule\n  app list                        list apps\n  app block|allow|reset <uid>     per-app firewall rule\n  set-policy allow|block          default app policy\n  list                            show blocklists\n  refresh                         re-download enabled lists\n  test <domain>                   check a domain against the rules\n  dns                             show DNS settings\n  upstream <type> [url]           set upstream (system|doh|dot|plain)\n  blockmode [mode]                show/set blocked reply (sinkhole|nxdomain|servfail|refused)\n  mode [both|dns|firewall]        show/set filtering modules\n  proxy                           show proxy settings + imported profiles\n  proxy-set <type> <host> <port> [user]\n  proxy-on | proxy-off\n  proxy-import <file|-> [--activate] [--replace]\n  proxy-import --url <url> [--activate] [--replace]\n  proxy-use <index>               activate an imported profile\n  proxy-remove <index>            delete an imported profile\n  proxy-test [host:port] [--index N]  test CONNECT/SOCKS5 tunnel\n  log [-n N]                      tail the DNS query log\n  bypass                          show Fortinet bypass status\n  bypass on|off                   enable/disable bypass profile\n  bypass probe [--full] [--apply] probe DoH/DoT endpoints\n  bypass activate                 probe (if needed) and apply bypass\n  bypass set <key> <value>        update a bypass setting\n  ui [--open]                     print (and optionally open) the web UI URL\n  token [--rotate]                show or rotate the API token\n"
+  on | off                        enable/disable protection\n  block <domain>                  block a domain\n  allow <domain>                  allow a domain (overrides lists)\n  unblock <domain>                remove a per-domain rule\n  app list                        list apps\n  app block|allow|reset <uid>     per-app firewall rule\n  set-policy allow|block          default app policy\n  list                            show blocklists\n  refresh                         re-download enabled lists\n  test <domain>                   check a domain against the rules\n  dns                             show DNS settings\n  upstream <type> [url]           set upstream (system|doh|dot|plain)\n  blockmode [mode]                show/set blocked reply (sinkhole|nxdomain|servfail|refused)\n  mode [both|dns|firewall]        show/set filtering modules\n  proxy                           show proxy settings + imported profiles\n  proxy-set <type> <host> <port> [user]\n  proxy-on | proxy-off\n  proxy-import <file|-> [--activate] [--replace]\n  proxy-import --url <url> [--activate] [--replace]\n  proxy-use <index>               activate an imported profile\n  proxy-remove <index>            delete an imported profile\n  proxy-test [host:port] [--index N]  test CONNECT/SOCKS5 tunnel\n  proxy-ip [--direct]             show the current public IP (through the proxy unless --direct)\n  proxy-rotate                    rotate to the next saved proxy and verify its public IP\n  proxy-auto on|off|status [--every-min N | --every-sec N]  automatic public-IP rotation\n  log [-n N]                      tail the DNS query log\n  bypass                          show Fortinet bypass status\n  bypass on|off                   enable/disable bypass profile\n  bypass probe [--full] [--apply] probe DoH/DoT endpoints\n  bypass activate                 probe (if needed) and apply bypass\n  bypass set <key> <value>        update a bypass setting\n  ui [--open]                     print (and optionally open) the web UI URL\n  token [--rotate]                show or rotate the API token\n"
+    );
+}
+
+fn setup_usage() {
+    println!(
+        "rethinkctl setup — install Rethink Root and start it at boot\n\n\
+         USAGE:\n  rethinkctl setup [--standard] [--dry-run] [--help]\n\n\
+         OPTIONS:\n  --standard    skip the admin prompt and install standard (limited) per-user mode\n  --dry-run     print the install plan without changing the system\n  --help, -h    show this help\n"
+    );
+}
+
+fn autostart_usage() {
+    println!(
+        "rethinkctl autostart — manage per-user login autostart\n\n\
+         USAGE:\n  rethinkctl autostart on|off|status\n"
     );
 }
 
@@ -25,9 +40,23 @@ fn get<'a>(args: &'a [String], index: usize) -> Result<&'a str, String> {
 
 fn run(args: &[String]) -> Result<i32, String> {
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("status");
+    // `--help`/`-h` after a subcommand must print help, never execute the
+    // command (e.g. `rethinkctl setup --help` used to run setup).
+    if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        match cmd {
+            "setup" => setup_usage(),
+            "autostart" => autostart_usage(),
+            _ => usage(),
+        }
+        return Ok(0);
+    }
     match cmd {
         "help" | "-h" | "--help" => {
             usage();
+            Ok(0)
+        }
+        "version" | "--version" | "-V" => {
+            println!("rethinkctl {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
         "status" => {
@@ -517,6 +546,190 @@ fn run(args: &[String]) -> Result<i32, String> {
                 Ok(0)
             } else {
                 Err(data["error"].as_str().unwrap_or("proxy tunnel failed").to_string())
+            }
+        }
+        "proxy-ip" => {
+            let direct = args.iter().skip(1).any(|a| a == "--direct");
+            let payload = if direct {
+                json!({"direct": true})
+            } else {
+                json!({})
+            };
+            let data = call_timeout("POST", "/api/proxy/public-ip", Some(&payload), Duration::from_secs(15))?;
+            let ip = data["public_ip"]["ip"].as_str().unwrap_or("").trim().to_string();
+            if data["ok"].as_bool().unwrap_or(false) && !ip.is_empty() {
+                let via = data["public_ip"]["via_proxy"].as_bool().unwrap_or(false);
+                println!("public IP : {ip}");
+                println!("via       : {}", if via { "proxy" } else { "direct" });
+                let endpoint = data["public_ip"]["endpoint"].as_str().unwrap_or("");
+                if !endpoint.is_empty() {
+                    println!("endpoint  : {endpoint}");
+                }
+                println!(
+                    "elapsed   : {} ms",
+                    data["public_ip"]["elapsed_ms"].as_u64().unwrap_or(0)
+                );
+                Ok(0)
+            } else {
+                let err = data["error"]
+                    .as_str()
+                    .or_else(|| data["public_ip"]["error"].as_str())
+                    .unwrap_or("could not determine public IP");
+                Err(format!("public IP check failed: {err}"))
+            }
+        }
+        "proxy-rotate" => {
+            let data = call_timeout(
+                "POST",
+                "/api/proxy/rotate",
+                Some(&json!({})),
+                Duration::from_secs(60),
+            )?;
+            let attempts = data["attempts"].as_array().cloned().unwrap_or_default();
+            if data["ok"].as_bool().unwrap_or(false) {
+                println!("{}", data["message"].as_str().unwrap_or("public IP rotated"));
+                if let Some(profile) = data["profile"].as_object() {
+                    println!(
+                        "profile  : [{}] {} {}",
+                        profile.get("index").and_then(|v| v.as_u64()).unwrap_or(0),
+                        profile.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                        profile.get("endpoint").and_then(|v| v.as_str()).unwrap_or("?")
+                    );
+                }
+                println!("attempts : {}", attempts.len());
+                for a in &attempts {
+                    let mark = if a["ok"].as_bool().unwrap_or(false) { "OK " } else { "ERR" };
+                    let detail = if a["ok"].as_bool().unwrap_or(false) {
+                        format!(
+                            "{} ({} ms){}",
+                            a["ip"].as_str().unwrap_or("?"),
+                            a["elapsed_ms"].as_u64().unwrap_or(0),
+                            if a["same_ip"].as_bool().unwrap_or(false) { " same IP" } else { "" }
+                        )
+                    } else {
+                        a["error"].as_str().unwrap_or("failed").to_string()
+                    };
+                    println!(
+                        "  [{mark}] [{}] {} {}  {}",
+                        a["index"].as_u64().unwrap_or(0),
+                        a["profile"].as_str().unwrap_or(""),
+                        a["endpoint"].as_str().unwrap_or("?"),
+                        detail,
+                    );
+                }
+                Ok(0)
+            } else {
+                let msg = data["error"]
+                    .as_str()
+                    .or_else(|| data["message"].as_str())
+                    .unwrap_or("public IP rotation failed");
+                Err(msg.to_string())
+            }
+        }
+        "proxy-auto" => {
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+            match sub {
+                "status" => {
+                    let data = call("GET", "/api/proxy", None)?;
+                    let rot = &data["rotation"];
+                    let enabled = rot["enabled"].as_bool().unwrap_or(false);
+                    let secs = rot["interval_secs"].as_u64().unwrap_or(0);
+                    let interval = if secs % 60 == 0 && secs >= 60 {
+                        format!("{} min", secs / 60)
+                    } else {
+                        format!("{secs}s")
+                    };
+                    println!(
+                        "auto-rotation : {}",
+                        if enabled { "ON" } else { "OFF" }
+                    );
+                    println!("interval      : {interval}");
+                    println!(
+                        "busy          : {}",
+                        if rot["busy"].as_bool().unwrap_or(false) { "yes" } else { "no" }
+                    );
+                    let next_at = rot["next_at"].as_i64().unwrap_or(0);
+                    if enabled && next_at > 0 {
+                        let in_secs = (next_at - rethink_core::util::now_secs()).max(0);
+                        println!("next rotation : in {in_secs}s");
+                    } else {
+                        println!("next rotation : not scheduled");
+                    }
+                    let last_at = rot["last_at"].as_i64().unwrap_or(0);
+                    if last_at > 0 {
+                        println!("last attempt  : {last_at}");
+                    }
+                    if let Some(p) = rot["last_profile"].as_str().filter(|s| !s.is_empty()) {
+                        println!("last profile  : {p}");
+                    }
+                    if let Some(ip) = rot["last_ip"].as_str().filter(|s| !s.is_empty()) {
+                        println!("last IP       : {ip}");
+                    }
+                    if let Some(err) = rot["last_error"].as_str().filter(|s| !s.is_empty()) {
+                        println!("last error    : {err}");
+                    }
+                    println!(
+                        "profiles      : {}",
+                        data["profile_count"].as_u64().unwrap_or(0)
+                    );
+                    Ok(0)
+                }
+                "on" | "off" => {
+                    const MAX_SECS: u64 = 30 * 24 * 3600;
+                    let mut payload = serde_json::Map::new();
+                    payload.insert("enabled".into(), json!(sub == "on"));
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--every-min" => {
+                                i += 1;
+                                let raw = get(args, i)?;
+                                let mins: u64 = raw
+                                    .parse()
+                                    .map_err(|_| "every-min must be a whole number of minutes".to_string())?;
+                                if mins == 0 || mins * 60 > MAX_SECS {
+                                    return Err("every-min must be between 1 and 43200".into());
+                                }
+                                payload.insert("interval_minutes".into(), json!(mins));
+                            }
+                            "--every-sec" => {
+                                i += 1;
+                                let raw = get(args, i)?;
+                                let secs: u64 = raw
+                                    .parse()
+                                    .map_err(|_| "every-sec must be a whole number of seconds".to_string())?;
+                                if secs == 0 || secs > MAX_SECS {
+                                    return Err(format!("every-sec must be between 1 and {MAX_SECS}"));
+                                }
+                                payload.insert("interval_secs".into(), json!(secs));
+                            }
+                            other => return Err(format!("unexpected argument: {other}")),
+                        }
+                        i += 1;
+                    }
+                    let data = call(
+                        "POST",
+                        "/api/proxy/rotation",
+                        Some(&Value::Object(payload)),
+                    )?;
+                    if data["ok"].as_bool().unwrap_or(false) {
+                        println!(
+                            "{}",
+                            data["message"]
+                                .as_str()
+                                .unwrap_or("auto-rotation updated")
+                        );
+                        Ok(0)
+                    } else {
+                        Err(data["error"]
+                            .as_str()
+                            .unwrap_or("auto-rotation update failed")
+                            .to_string())
+                    }
+                }
+                other => Err(format!(
+                    "unknown proxy-auto command: {other} (use on|off|status)"
+                )),
             }
         }
         "log" => {

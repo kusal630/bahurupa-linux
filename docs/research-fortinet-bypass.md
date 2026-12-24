@@ -2,7 +2,10 @@
 
 Status: researched and implemented in the Rust edition (v0.2.0). This document records
 what FortiGate-style networks actually enforce, which standard mechanisms help, what is
-built into `rethinkd`, and what this tool cannot defeat.
+built into `rethinkd`, and what this tool cannot defeat. See
+[`fortinet-bypass-v2.md`](fortinet-bypass-v2.md) for the deeper 2026 research update
+(FortiOS 7.6/8.x DoH/DoQ/ECH controls, DPI-resistant tunnel comparison, and the roadmap
+for external Xray/VLESS+REALITY, Hysteria2, WireGuard and diagnostics integration).
 
 > Scope and ethics: Rethink Root implements **standards-based circumvention** — encrypted
 > DNS (DoH/DoT) with bootstrap IPs, endpoint probing/auto-fallback, and TLS-wrapped
