@@ -547,6 +547,10 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
 - Version bumped to **0.3.2** across VERSION/Cargo/metainfo/README/tests/docs.
   `cargo test --workspace --offline` 44 tests pass; `make smoke` ok; `make deb` built
   `rethinkd_0.3.2_amd64.deb` (bundled wireproxy), source tarball + SHA256SUMS.
-  `.deb` reinstalled over 0.3.2 test build; daemon/proxy still protected/Cloudflare DoH.
+  An earlier 0.3.2 build was installed live (daemon/proxy protected, Cloudflare DoH,
+  39 profiles, wireproxy ready); the final rebuild adding cooldown release was built and
+  published, but installing it on this laptop still needs admin approval because no
+  polkit authentication agent is running (`pkexec`/`sudo` wait for auth).
 - Legacy Python edits under `src/`, `tests/`, `bin/` remain uncommitted user work.
-  GitHub release v0.3.2 + push to main and preserving all older releases: in progress.
+  Committed non-legacy files on `main` (`703e25c`), pushed and tagged `v0.3.2`;
+  GitHub release v0.3.2 published with deb/tar/SHA256, older releases preserved.
