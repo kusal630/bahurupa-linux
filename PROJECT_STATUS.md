@@ -4,7 +4,7 @@
 > Update this file at the end of every work session. Last updated: **2026-12-25 (v0.7.2)**.
 > Repo (local): `/home/kusal/Documents/Code_Projects/projects_opencode/spectra-linux`
 > Remote: `https://github.com/kusal630/bahurupa-linux` · branch `main`
-> Package: **`v0.7.2`** built locally (`dist/bahurupa_0.7.2_amd64.deb`, Debian package name kept as `rethinkd` for seamless upgrades); GitHub releases `v0.1.0`–`v0.1.4`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.3.2`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.6.1`, `v0.6.2`, `v0.7.1` preserved, never delete. Installed on the laptop before v0.7.2 reinstall: `rethinkd 0.7.1` active and enabled as a root systemd service with public-IP rotation ON (50 profiles = 30 WARP + 20 Tor credential-isolated, 24 distinct public IPs observed on SNUC, 30 min interval, duplicates honestly reported).
+> Package: **`v0.7.2`** built locally (`dist/bahurupa_0.7.2_amd64.deb`, Debian package name kept as `rethinkd` for seamless upgrades) and published on GitHub with Linux `.deb`/tarball/SHA256SUMS, Windows x86_64 zip (+sha256), and macOS arm64/x86_64 tarballs (+sha256) from a successful Release workflow run; older releases `v0.1.0`–`v0.1.4`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.3.2`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.6.1`, `v0.6.2`, `v0.7.1` preserved, never delete. Installed on the laptop: `rethinkd 0.7.2` active and enabled as a root systemd service with protection ON, bypass active/effective (`active=true`, `configured=true`, `dns_listening=true`, `hijack_active=true`), public-IP rotation ON (50 profiles = 30 WARP + 20 Tor credential-isolated, 24 distinct public IPs observed on SNUC, 30 min interval, duplicates honestly reported).
 
 ---
 
@@ -16,7 +16,8 @@
 - **Flaky CI test root cause fixed**: `proxy_status()` could snapshot partial per-profile probe results while reading `profile_probe.busy = false` afterward (the v0.7.1 release workflow failed on this). Results and idle state are now published under the same lock; probe worker panics are recorded as failed probes instead of silently dropped. CI v0.7.1 Windows/macOS jobs had passed; the workflow failure was only this Linux test.
 - **Tests**: `cargo test --workspace --offline` **49 passed**, 0 warnings (new `daemon_bypass_armed_only_when_actually_active` covers stale/mismatched active state, protection-off disarm, manual upstream change, firewall-only disarm, and invalid `enabled` type). `make smoke` ok, `make deb` built 0.7.2 artifacts, desktop-file and AppStream validation pass.
 - **Legacy Python**: pre-existing uncommitted edits under `src/`, `tests/`, `bin/` remain untouched and excluded from commits.
-- **Next**: commit/push, tag `v0.7.2`, confirm GitHub release assets include Linux `.deb`/tarball/SHA256SUMS + Windows x86_64 zip + macOS tarballs; install `dist/bahurupa_0.7.2_amd64.deb` on laptop when admin approval available; verify `rethinkctl status`, bypass status honesty, and headless selftest.
+- **Released/installed/verified**: commit `70a5288` pushed, tag `v0.7.2` pushed; Release workflow run **success** for all four jobs (Linux x86_64 `.deb`+tarball, Windows x86_64 zip, macOS arm64, macOS x86_64) and `Publish GitHub Release` success; GitHub release `v0.7.2` contains all 9 assets preserving older releases. Locally `dist/bahurupa_0.7.2_amd64.deb` installed on the laptop via graphical sudo prompt; `rethinkd --version` = 0.7.2, service active/enabled, `rethinkctl status` protection ON/admin mode/Cloudflare DoH/proxy on, `/api/bypass` active/configured/hijack_active all true, `rethink-app --selftest 5` connected=true version=0.7.2 errors=0 trunc=0.
+- README naming explanation line removed on request; legacy Python edits untouched.
 
 ---
 

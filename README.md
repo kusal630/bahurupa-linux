@@ -1,7 +1,5 @@
 # Bahurupa — Linux edition (Rust)
 
-> **Bahurupa** (Sanskrit *bahu-rūpa* — “many forms”) reflects both the app's many forms of network protection and its many exit forms: DNS filtering, firewall policy, encrypted DNS, transparent proxy and a pool of rotating public-IP exit profiles.
-
 **System-wide DNS firewall, per-app blocker, transparent proxy and Fortinet/filtered-network bypass toolkit for Linux desktops — a native Rust workspace inspired by modern Android DNS firewall apps.**
 
 Bahurupa runs one small daemon that can own DNS for the whole system, installs dedicated `iptables`/`ip6tables` chains for per-app policy, and transparently routes outbound TCP through your own HTTP/SOCKS5 or TLS-wrapped proxy. Everything is controlled from the native desktop app, the local web UI on `127.0.0.1:8777`, or the `rethinkctl` CLI.
