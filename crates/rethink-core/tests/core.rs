@@ -975,9 +975,11 @@ fn proxy_rotation_config_defaults_and_import_normalisation() {
     assert_eq!(rot.last_index, 1);
     assert_eq!(rot.last_profile, "P1");
     assert_eq!(rot.last_ip, "1.2.3.4");
-    // Reuse cooldown is one full pass through the exit pool: 20 exits every
-    // 30 minutes = 10 hours, not a 24h lockout.
-    assert_eq!(rotation_cooldown_secs(20, 1800), 10 * 3600);
+    // Reuse cooldown is one pool pass but capped at 2.5 hours so large pools
+    // do not lock exits for a full day.
+    assert_eq!(rotation_cooldown_secs(20, 1800), 150 * 60);
+    assert_eq!(rotation_cooldown_secs(50, 1800), 150 * 60);
+    assert_eq!(rotation_cooldown_secs(3, 1800), 3 * 1800);
     assert_eq!(rotation_cooldown_secs(2, 60), 120);
     std::fs::remove_dir_all(dir).ok();
 }

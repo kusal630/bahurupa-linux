@@ -1045,7 +1045,7 @@ impl Daemon {
         let rot = &proxy.rotation;
         let interval = rot.interval_secs.max(1);
         let cooldown = rotation_cooldown_secs(proxy.profiles.len(), interval);
-        let cycle_secs = interval.saturating_mul(proxy.profiles.len().max(1) as u64);
+        let cycle_secs = cooldown.max(1) as u64;
         let now = now_secs();
         let mut history_out: Vec<Value> = recent_rotation_history(&rot.history, now, cooldown)
             .into_iter()
@@ -1143,7 +1143,7 @@ impl Daemon {
                 conf.proxy.port,
                 &conf.proxy.username,
                 &conf.proxy.password,
-                Duration::from_secs(6),
+                Duration::from_secs(12),
             )
         } else {
             fetch_public_ip_direct(Duration::from_secs(8))
@@ -1277,7 +1277,7 @@ impl Daemon {
                                                 p.port,
                                                 &p.username,
                                                 &p.password,
-                                                Duration::from_secs(4),
+                                                Duration::from_secs(8),
                                             )
                                         })();
                                         (p, result, started.elapsed().as_millis() as u64)
@@ -1758,7 +1758,7 @@ impl Daemon {
                         conf.proxy.port,
                         &conf.proxy.username,
                         &conf.proxy.password,
-                        Duration::from_secs(4),
+                        Duration::from_secs(10),
                     ) {
                         Ok(ip) => {
                             *self.public_ip.lock().unwrap() = Some(json!({
@@ -1796,7 +1796,7 @@ impl Daemon {
         let candidate_count = profiles.len().saturating_sub(1).min(32);
         // Bound the whole rotation so the CLI/UI request and the daemon
         // maintenance loop never stall for too long on dead proxies.
-        let rotation_deadline = started + Duration::from_secs(20);
+        let rotation_deadline = started + Duration::from_secs(40);
         let mut attempts: Vec<Value> = Vec::new();
         let mut chosen: Option<(usize, ProxyProfile, String)> = None;
         let mut last_err = String::new();
@@ -1868,13 +1868,22 @@ impl Daemon {
                 continue;
             }
             let probe_started = Instant::now();
+            // Local loopback exits (e.g. Tor on 127.0.0.1:9050 via a WARP
+            // outbound Socks5Proxy) may need several seconds to build a fresh
+            // circuit/handshake; give them a longer per-candidate budget than
+            // direct WARP exits so transient slow handshakes are not errors.
+            let per_candidate = if is_loopback_proxy_host(&p.host) {
+                Duration::from_secs(8)
+            } else {
+                Duration::from_secs(4)
+            };
             let result = fetch_public_ip_via_proxy(
                 &p.kind,
                 &p.host,
                 p.port,
                 &p.username,
                 &p.password,
-                remaining.min(Duration::from_secs(4)),
+                remaining.min(per_candidate),
             );
             let elapsed_ms = probe_started.elapsed().as_millis() as u64;
             self.record_profile_ip(p, &result, elapsed_ms, now);
@@ -3275,6 +3284,14 @@ fn endpoint_key_for(kind: &str, host: &str, port: u16) -> String {
         host.to_ascii_lowercase(),
         port
     )
+}
+
+/// True when a proxy endpoint is on the local loopback interface (for example
+/// the system Tor SOCKS listener). Such profiles need a longer handshake
+/// timeout because Tor circuits can be slower to establish than WARP slots.
+fn is_loopback_proxy_host(host: &str) -> bool {
+    let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    h == "localhost" || h == "::1" || h.starts_with("127.")
 }
 
 fn profile_endpoint_key(profile: &ProxyProfile) -> String {

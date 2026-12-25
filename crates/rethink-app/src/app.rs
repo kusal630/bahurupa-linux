@@ -234,7 +234,7 @@ impl RethinkApp {
             applied_resolved: "dark".into(),
             ctx: cc.egui_ctx.clone(),
             brand_tex: cc.egui_ctx.load_texture(
-                "netfence-logo",
+                "bahurupa-logo",
                 icons::brand_image(),
                 egui::TextureOptions::LINEAR,
             ),
@@ -2241,7 +2241,7 @@ impl eframe::App for RethinkApp {
                         ui.add_space(2.0);
                         ui.vertical(|ui| {
                             ui.add_space(3.0);
-                            ui.label(RichText::new("NetFence").size(16.0).strong().color(p.text));
+                            ui.label(RichText::new("Bahurupa").size(16.0).strong().color(p.text));
                             ui.label(
                                 RichText::new(format!("Version {} · Rust", self.snapshot.version()))
                                     .size(10.5)
@@ -2379,7 +2379,7 @@ impl eframe::App for RethinkApp {
                             icons::draw_brand_logo(&ui.painter_at(logo_rect), logo_rect, &self.brand_tex);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("NetFence").size(13.5).strong().color(p.text),
+                                    RichText::new("Bahurupa").size(13.5).strong().color(p.text),
                                 )
                                 .truncate(),
                             );
@@ -4518,7 +4518,7 @@ impl RethinkApp {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Each exit is used for one interval and held out for one full pass through the pool. Rotation is strict: it only switches to an exit whose public IP is different from the current IP and not in cooldown. If no fresh public IP is available it fails honestly instead of reusing a previous IP. Release a cooldown below only if you explicitly accept reusing that public IP.",
+                                    "Each exit is used for one interval and held out for the pool cooldown (capped at 2.5 hours). Rotation is strict: it only switches to an exit whose public IP is different from the current IP and not in cooldown. If no fresh public IP is available it fails honestly instead of reusing a previous IP. Release a cooldown below only if you explicitly accept reusing that public IP.",
                                 )
                                 .size(11.0)
                                 .color(p.mute),
@@ -5262,7 +5262,7 @@ impl RethinkApp {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Duplicate public IPs detected — NetFence does not hide shared exits; rotation treats each IP only once until its cooldown expires.",
+                                    "Duplicate public IPs detected — Bahurupa does not hide shared exits; rotation treats each IP only once until its cooldown expires.",
                                 )
                                 .size(11.0)
                                 .color(p.warn),
@@ -6067,7 +6067,7 @@ impl RethinkApp {
             let (w, h, rgba) = worldmap::render(&counts, p, worldmap::MapStyle::Modern);
             let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
             self.map_tex = Some(ctx.load_texture(
-                "netfence-world-heat",
+                "bahurupa-world-heat",
                 image,
                 egui::TextureOptions::LINEAR,
             ));
@@ -6675,7 +6675,7 @@ impl RethinkApp {
                     icons::draw_brand_logo(&ui.painter_at(logo), logo, &self.brand_tex);
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("NetFence — Rust edition").size(18.0).strong().color(p.text));
+                        ui.label(RichText::new("Bahurupa — Rust edition").size(18.0).strong().color(p.text));
                         ui.label(
                             RichText::new("System-wide DNS firewall, per-app blocker, transparent proxy and encrypted-DNS bypass toolkit — inspired by modern Android DNS firewall apps.")
                                 .color(p.dim)

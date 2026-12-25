@@ -234,7 +234,7 @@ fn cli_commands_against_live_daemon() {
     let out = fx.ctl(&[]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("protection : ON"));
-    assert!(fx.ctl_ok(&["status"]).contains("rethinkd 0.6.2"));
+    assert!(fx.ctl_ok(&["status"]).contains("rethinkd 0.7.1"));
 
     // on/off
     assert!(fx.ctl_ok(&["off"]).contains("protection disabled"));

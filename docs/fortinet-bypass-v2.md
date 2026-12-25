@@ -11,7 +11,7 @@ and what to build in the Rust workspace.
 
 > **Scope/ethics:** user-authorized traffic on the user's own machine only. No FortiGate
 > vulnerability exploitation (e.g. CVE-2022-40684, FG-IR-24-053, CVE-2025-25255), no
-> scanning or attacking the network, no bypassing authentication or payment. NetFence
+> scanning or attacking the network, no bypassing authentication or payment. Bahurupa
 > is Apache-2.0; GPL/AGPL/proprietary external tools are **not bundled** — only detected
 > if already installed, imported as config, or attached through a user-controlled local
 > endpoint. See [§7](#7-implementation-roadmap-rust-workspace) for the integration rule.
@@ -92,7 +92,7 @@ leaving toward that endpoint.
 | **Tor + obfs4 / Snowflake / meek / WebTunnel** | Crowd anonymity and pluggable transports; Snowflake uses WebRTC volunteers, WebTunnel looks like HTTPS to a bridge; Tor SOCKS5 gives an exit. | Bridges are blocked in waves (China 2025 obfs4/meek/Snowflake, CDN77 fronts blocked Oct 2025 [30][31]); slow high latency; Tor bootstrap/control can be filtered; deep inspection sees bridge SNI/IP; Tor Browser/Tor external. | **External-only P2.** Import user bridge config/attach local Tor SOCKS (typically `127.0.0.1:9050`); do not bundle or claim it defeats DPI. |
 | **cloudflared / WARP / MASQUE** | cloudflared is an **origin/reverse** tunnel connector, not general client egress by itself (Apache-2.0, but Cloudflare ToS applies). WARP uses MASQUE/HTTP3 (RFC 9298/9484 CONNECT-UDP/IP) for device egress; local proxy mode requires MASQUE over HTTP/3 UDP, so UDP must work. | WARP client is proprietary (attach/detect only if user installed); Cloudflare ingress IPs/UDP 443/domain can be blocked or throttled; local proxy mode unsupported if MASQUE falls back to HTTP/2; traffic exits via Cloudflare, not arbitrary egress; ToS/branding; not a censorship guarantee. | **P2 attach external local proxy only** if user installs WARP; no redistribution. MASQUE is not a standalone bypass when UDP is blocked. [35][36][37][38] |
 | **DNS tunnels: dnstt, Slipstream** | Works through a recursive resolver even with no direct TCP/UDP egress; dnstt supports DoH/DoT resolvers; Slipstream uses QUIC-style reliability/multipath over DNS. | Very low throughput/high latency; resolver must allow the record types/volume; DNS operators and firewalls detect anomalous tunnelling; requires a domain/authoritative server; dnstt original is public domain, forks may be AGPL; Slipstream Apache-2.0. | **P2 last-resort external profile** (e.g. emergency SSH over DNS). Never default. [32][46][47] |
-| **Tailscale DERP / peer relay / exit node** | WireGuard packets over HTTPS/TCP 443 DERP relays survive UDP blocking; peer relays and exit nodes provide egress; used on SNUC in earlier tests. | Fortinet DPI can block Tailscale control plane [33]; DERP/control domains/IPs are known and can be blocked; relay adds latency; requires tailnet + exit node; local Tailscale app privileges/routing may conflict with NetFence; not a DPI stealth protocol. | Optional P2 detect/status only; document as user-installed exit path, not core bypass. [33][34] |
+| **Tailscale DERP / peer relay / exit node** | WireGuard packets over HTTPS/TCP 443 DERP relays survive UDP blocking; peer relays and exit nodes provide egress; used on SNUC in earlier tests. | Fortinet DPI can block Tailscale control plane [33]; DERP/control domains/IPs are known and can be blocked; relay adds latency; requires tailnet + exit node; local Tailscale app privileges/routing may conflict with Bahurupa; not a DPI stealth protocol. | Optional P2 detect/status only; document as user-installed exit path, not core bypass. [33][34] |
 | **TCP fragmentation / desync (zapret, GoodbyeDPI, SpoofDPI, ByeDPI)** | Splits/reorders/drops packets so simple stateless DPI cannot find SNI in one segment; useful on some ISP/college transparent filters. | Fails against stateful DPI that reassembles streams or deep inspection; can break TLS/HTTP2/middleboxes unpredictably; requires NFQUEUE/root or raw sockets; not a full tunnel and not usable for UDP/QUIC; licensing varies. | **P2 optional diagnostic external helper** only; off by default, never a promise. [39][40][41] |
 | **Port hopping / uTLS / MTU handling (cross-cutting)** | Port hopping dodges a rate-limited single UDP port [21]; uTLS hides Go TLS fingerprint; lower MTU avoids fragmentation. | All-UDP blocking/throttling defeats port hopping; Mimic+hopping conflict [22]; uTLS is not a substitute for server-side stealth; QUIC 1200-byte Initials/fragmentation/PMTU blackholes and captive portals break UDP tunnels. | Implement only via external Xray/Hysteria2 configs (P1/P2); tests must probe large UDP/QUIC and TCP fallback. |
 
@@ -177,7 +177,7 @@ ordering solely from past runs.
 
 ## 7. Implementation roadmap (Rust workspace)
 
-Rule: **NetFence owns policy, DNS, firewall, profiles, health/failover, diagnostics and UX; external binaries own protocols.** Keep GPL/AGPL code out of the Apache-2.0 workspace. Never auto-download or auto-execute binaries as root; prefer user-installed binaries/configs and per-user launch, or require an already-running local inbound. Never log secrets/tokens/private keys; redact API responses.
+Rule: **Bahurupa owns policy, DNS, firewall, profiles, health/failover, diagnostics and UX; external binaries own protocols.** Keep GPL/AGPL code out of the Apache-2.0 workspace. Never auto-download or auto-execute binaries as root; prefer user-installed binaries/configs and per-user launch, or require an already-running local inbound. Never log secrets/tokens/private keys; redact API responses.
 
 ### P0 — foundation that makes external tunnels usable and safe
 
@@ -232,7 +232,7 @@ scope.** Tested on SNUC (`10.59.93.238/16`, gateway `10.59.0.1`) with installed
 ### What worked
 
 - **Cloudflare WARP via MASQUE over HTTP/2 (TCP/443)** using `usque 5.0.0` (MIT).
-  Two user services were registered and attached as NetFence SOCKS5 profiles
+  Two user services were registered and attached as Bahurupa SOCKS5 profiles
   (`127.0.0.1:18081`, `127.0.0.1:18082`). Endpoints `162.159.198.2` and
   `162.159.199.2` yielded distinct public exits `104.28.225.172` and
   `104.28.225.171` (`api.ipify.org`).

@@ -1,4 +1,4 @@
-//! Core building blocks of NetFence (Rust edition).
+//! Core building blocks of Bahurupa (Rust edition).
 //!
 //! Everything in this crate is synchronous, std-thread based and dependency-light
 //! so the daemon stays small in memory while still offering encrypted DNS,

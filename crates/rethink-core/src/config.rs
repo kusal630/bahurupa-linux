@@ -201,27 +201,25 @@ impl Default for RotationRecord {
 pub const ROTATION_DEFAULT_INTERVAL_SECS: u64 = 30 * 60;
 
 /// How long an exit stays out of rotation before it may be reused: one full
-/// pass through the saved pool at the configured interval (for example 20
-/// exits every 30 minutes = a 10-hour cycle). Rotation therefore never lands
-/// on the same exit two steps in a row, while a sufficiently large pool keeps
-/// changing the public IP all day instead of locking every exit out for 24h.
+/// pass through the saved pool at the configured interval, capped at 2.5
+/// hours (150 minutes) so large pools do not lock exits for a whole day.
+/// Rotation still never reuses the current IP/profile within the cooldown.
 pub fn rotation_cooldown_secs(profile_count: usize, interval_secs: u64) -> i64 {
-    const MAX_COOLDOWN_SECS: i64 = 30 * 24 * 60 * 60;
+    const MAX_COOLDOWN_SECS: i64 = 150 * 60;
     let interval = interval_secs.max(1) as i64;
     let count = profile_count.max(2) as i64;
-    interval
-        .saturating_mul(count)
-        .clamp(interval, MAX_COOLDOWN_SECS)
+    let cap = MAX_COOLDOWN_SECS.max(interval);
+    interval.saturating_mul(count).clamp(interval, cap)
 }
 
 /// Automatic public-IP rotation through the saved proxy profiles.
 ///
 /// Rotation switches to saved profiles in order, verifies each candidate's
 /// exit public IP through the proxy tunnel, and records every used IP/profile.
-/// An exit or profile stays in cooldown for one full pass through the pool
-/// (`rotation_cooldown_secs`), so each rotation changes the visible IP and a
-/// pool of 20 exits at 30-minute intervals covers a 10-hour day. If every
-/// fresh exit is exhausted rotation waits clearly instead of repeating an IP.
+/// An exit or profile stays in cooldown per `rotation_cooldown_secs` (one
+/// pool pass, capped at 2.5 hours), so each rotation changes the visible IP.
+/// If every fresh exit is exhausted rotation waits clearly instead of
+/// repeating an IP.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxyRotationConfig {

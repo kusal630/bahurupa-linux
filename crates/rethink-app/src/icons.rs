@@ -50,7 +50,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let p = |x: f32, y: f32| egui::pos2(ox + x * s, oy + y * s);
     let sw = (1.7 * s).clamp(1.15, 2.6);
     let stroke = Stroke::new(sw, color);
-    let thin = Stroke::new((1.25 * s).clamp(1.0, 2.0), color);
     let line = |pts: Vec<(f32, f32)>| {
         painter.add(Shape::line(pts.into_iter().map(|(x, y)| p(x, y)).collect(), stroke));
     };
@@ -60,176 +59,111 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let dot = |x: f32, y: f32, r: f32| {
         painter.circle_filled(p(x, y), r * s, color);
     };
-    let soft = Color32::from_rgba_unmultiplied(
-        color.r(),
-        color.g(),
-        color.b(),
-        ((color.a() as u16) * 46 / 255) as u8,
-    );
-    let tint = Color32::from_rgba_unmultiplied(
-        color.r(),
-        color.g(),
-        color.b(),
-        ((color.a() as u16) * 112 / 255) as u8,
-    );
-    let poly_fill = |pts: Vec<(f32, f32)>, fill: Color32| {
-        painter.add(Shape::convex_polygon(
-            pts.into_iter().map(|(x, y)| p(x, y)).collect(),
-            fill,
-            Stroke::NONE,
-        ));
+    let circle = |cx: f32, cy: f32, r: f32| {
+        painter.circle_stroke(p(cx, cy), r * s, stroke);
     };
-    let fill_rect = |x0: f32, y0: f32, x1: f32, y1: f32, radius: u8, fill: Color32| {
-        painter.rect_filled(
-            Rect::from_min_max(p(x0, y0), p(x1, y1)),
-            CornerRadius::same(radius),
-            fill,
-        );
-    };
-    let rrect = |x0: f32, y0: f32, x1: f32, y1: f32, radius: u8, fill: bool| {
-        let r = Rect::from_min_max(p(x0, y0), p(x1, y1));
-        let cr = CornerRadius::same(radius);
-        if fill {
-            painter.rect_filled(r, cr, color);
-        } else {
-            painter.rect_stroke(r, cr, stroke, StrokeKind::Inside);
-        }
+    let cubic = |p0: (f32, f32), c1: (f32, f32), c2: (f32, f32), p3: (f32, f32)| -> Vec<(f32, f32)> {
+        let n = 20;
+        (0..=n)
+            .map(|i| {
+                let t = i as f32 / n as f32;
+                let u = 1.0 - t;
+                let x = u * u * u * p0.0 + 3.0 * u * u * t * c1.0 + 3.0 * u * t * t * c2.0 + t * t * t * p3.0;
+                let y = u * u * u * p0.1 + 3.0 * u * u * t * c1.1 + 3.0 * u * t * t * c2.1 + t * t * t * p3.1;
+                (x, y)
+            })
+            .collect()
     };
 
     match icon {
         Icon::Home => {
-            // Home dashboard: friendly rounded roof, warm body, window and door.
-            poly_fill(vec![(2.2, 11.6), (12.0, 2.8), (21.8, 11.6)], soft);
-            closed(vec![(2.2, 11.6), (12.0, 2.8), (21.8, 11.6)]);
-            fill_rect(4.8, 10.6, 19.2, 21.0, 3, soft);
-            rrect(4.8, 10.6, 19.2, 21.0, 3, false);
-            // window pane
-            fill_rect(7.4, 13.4, 10.6, 16.4, 1, tint);
-            rrect(7.4, 13.4, 10.6, 16.4, 1, false);
-            // door
-            rrect(12.8, 13.8, 16.4, 21.0, 1, true);
-            line(vec![(2.0, 21.2), (22.0, 21.2)]);
+            // Supplied Bahurupa home/overview line icon.
+            line(vec![(3.0, 11.0), (12.0, 4.0), (21.0, 11.0)]);
+            line(vec![(5.0, 10.0), (5.0, 20.0), (19.0, 20.0), (19.0, 10.0)]);
+            line(vec![(10.0, 20.0), (10.0, 14.0), (14.0, 14.0), (14.0, 20.0)]);
         }
         Icon::Firewall => {
-            // Rounded brick wall with staggered joints and tinted bricks.
-            fill_rect(2.8, 4.8, 21.2, 19.2, 3, soft);
-            fill_rect(3.2, 5.2, 9.2, 9.2, 1, tint);
-            fill_rect(12.4, 14.8, 17.8, 18.6, 1, tint);
-            rrect(2.8, 4.8, 21.2, 19.2, 3, false);
-            line(vec![(2.8, 9.6), (21.2, 9.6)]);
-            line(vec![(2.8, 14.4), (21.2, 14.4)]);
-            line(vec![(9.2, 4.8), (9.2, 9.6)]);
-            line(vec![(15.2, 4.8), (15.2, 9.6)]);
-            line(vec![(6.2, 9.6), (6.2, 14.4)]);
-            line(vec![(12.0, 9.6), (12.0, 14.4)]);
-            line(vec![(17.8, 9.6), (17.8, 14.4)]);
-            line(vec![(9.2, 14.4), (9.2, 19.2)]);
-            line(vec![(15.2, 14.4), (15.2, 19.2)]);
+            // Supplied brick firewall tile.
+            painter.rect_stroke(
+                Rect::from_min_max(p(3.0, 5.0), p(21.0, 19.0)),
+                CornerRadius::same((2.0 * s).round() as u8),
+                stroke,
+                StrokeKind::Inside,
+            );
+            line(vec![(3.0, 9.7), (21.0, 9.7)]);
+            line(vec![(3.0, 14.3), (21.0, 14.3)]);
+            line(vec![(9.0, 5.0), (9.0, 9.7)]);
+            line(vec![(15.0, 9.7), (15.0, 14.3)]);
+            line(vec![(9.0, 14.3), (9.0, 19.0)]);
         }
         Icon::Dns => {
-            // DNS globe: soft-filled sphere, latitude chords and meridian.
-            painter.circle_filled(p(12.0, 12.0), 8.6 * s, soft);
-            painter.circle_stroke(p(12.0, 12.0), 8.6 * s, stroke);
-            line(vec![(3.4, 12.0), (20.6, 12.0)]);
-            line(vec![(5.6, 8.1), (18.4, 8.1)]);
-            line(vec![(5.6, 15.9), (18.4, 15.9)]);
-            let meridian: Vec<(f32, f32)> = (0..=40)
-                .map(|i| {
-                    let a = TAU * i as f32 / 40.0;
-                    (12.0 + 4.0 * a.sin(), 12.0 - 8.6 * a.cos())
-                })
-                .collect();
-            closed(meridian);
-            dot(17.0, 7.0, 1.45);
+            // Supplied DNS globe + blocked badge.
+            circle(10.0, 10.0, 7.0);
+            line(vec![(3.0, 10.0), (12.0, 10.0)]);
+            line(cubic((10.0, 3.0), (6.0, 7.0), (6.0, 13.0), (10.0, 17.0)));
+            line(cubic((10.0, 3.0), (12.0, 5.0), (13.3, 7.0), (13.5, 9.0)));
+            circle(17.0, 17.0, 4.0);
+            line(vec![(14.2, 19.8), (19.8, 14.2)]);
         }
         Icon::Bypass => {
-            // Duotone lightning bolt for bypass / circumvention.
-            poly_fill(vec![(13.8, 2.6), (4.8, 13.4), (11.0, 12.9)], soft);
-            poly_fill(vec![(10.2, 21.4), (19.2, 10.6), (13.0, 11.1)], soft);
+            // Supplied shield + lightning bolt.
+            let mut shield = vec![(12.0, 3.0), (20.0, 6.0), (20.0, 12.0)];
+            shield.extend(cubic((20.0, 12.0), (20.0, 17.0), (16.5, 19.8), (12.0, 21.0)).into_iter().skip(1));
+            shield.extend(cubic((12.0, 21.0), (7.5, 19.8), (4.0, 17.0), (4.0, 12.0)).into_iter().skip(1));
+            shield.push((4.0, 6.0));
+            shield.push((12.0, 3.0));
+            line(shield);
             closed(vec![
-                (13.8, 2.6),
-                (4.8, 13.4),
-                (11.0, 13.0),
-                (10.2, 21.4),
-                (19.2, 10.6),
-                (13.0, 11.0),
+                (13.0, 7.0),
+                (9.0, 13.0),
+                (12.0, 13.0),
+                (11.0, 17.0),
+                (15.0, 11.0),
+                (12.0, 11.0),
             ]);
-            dot(12.1, 12.1, 1.25);
         }
         Icon::Proxy => {
-            // Rounded relay tile with two opposing transit arrows.
-            fill_rect(2.6, 4.2, 21.4, 19.8, 4, soft);
-            rrect(2.6, 4.2, 21.4, 19.8, 4, false);
-            line(vec![(7.0, 8.8), (16.8, 8.8)]);
-            line(vec![(13.5, 6.0), (16.9, 8.8), (13.5, 11.6)]);
-            line(vec![(17.0, 15.2), (7.2, 15.2)]);
-            line(vec![(10.5, 12.4), (7.1, 15.2), (10.5, 18.0)]);
+            // Supplied opposing relay arrows.
+            line(vec![(4.0, 8.0), (19.0, 8.0)]);
+            line(vec![(16.0, 5.0), (19.0, 8.0), (16.0, 11.0)]);
+            line(vec![(20.0, 16.0), (5.0, 16.0)]);
+            line(vec![(8.0, 13.0), (5.0, 16.0), (8.0, 19.0)]);
         }
         Icon::Logs => {
-            // Document with folded corner and list rows.
-            poly_fill(
-                vec![
-                    (5.0, 2.8),
-                    (13.8, 2.8),
-                    (19.0, 8.0),
-                    (19.0, 21.2),
-                    (5.0, 21.2),
-                ],
-                soft,
-            );
-            closed(vec![
-                (5.0, 2.8),
-                (13.8, 2.8),
-                (19.0, 8.0),
-                (19.0, 21.2),
-                (5.0, 21.2),
+            // Supplied folded document + list rows.
+            line(vec![
+                (6.0, 3.0),
+                (14.0, 3.0),
+                (18.0, 7.0),
+                (18.0, 21.0),
+                (6.0, 21.0),
+                (6.0, 3.0),
             ]);
-            line(vec![(13.8, 2.8), (13.8, 8.0), (19.0, 8.0)]);
-            for y in [11.8f32, 15.0, 18.2] {
-                dot(8.2, y, 1.15);
-                line(vec![(10.8, y), (16.2, y)]);
-            }
+            line(vec![(14.0, 3.0), (14.0, 7.0), (18.0, 7.0)]);
+            line(vec![(9.0, 12.0), (15.0, 12.0)]);
+            line(vec![(9.0, 16.0), (15.0, 16.0)]);
         }
         Icon::Stats => {
-            // Rising rounded bars with a soft plinth and baseline.
-            fill_rect(3.2, 3.4, 20.8, 20.8, 3, soft);
-            rrect(3.2, 3.4, 20.8, 20.8, 3, false);
-            line(vec![(6.0, 17.8), (18.0, 17.8)]);
-            let cr = CornerRadius::same((1.3 * s).round().clamp(1.0, 3.0) as u8);
-            for (x0, x1, top) in [
-                (8.0f32, 10.0f32, 12.8f32),
-                (11.0, 13.0, 9.8),
-                (14.0, 16.0, 6.8),
-            ] {
-                painter.rect_filled(
-                    Rect::from_min_max(p(x0, top), p(x1, 17.8)),
-                    cr,
-                    color,
-                );
-            }
+            // Supplied bar chart icon.
+            line(vec![(4.0, 20.0), (20.0, 20.0)]);
+            line(vec![(7.0, 17.0), (7.0, 12.0)]);
+            line(vec![(12.0, 17.0), (12.0, 6.0)]);
+            line(vec![(17.0, 17.0), (17.0, 9.0)]);
         }
         Icon::Configure => {
-            // Modern toggle sliders: soft tracks with solid knobs and filled fill.
-            for (y, knob) in [(6.2f32, 15.2f32), (12.0, 8.8), (17.8, 13.4)] {
-                let track = Rect::from_min_max(p(3.4, y - 1.05), p(20.6, y + 1.05));
-                painter.rect_filled(track, CornerRadius::same(3), soft);
-                let filled = if knob >= 12.0 {
-                    Rect::from_min_max(p(3.4, y - 1.05), p(knob, y + 1.05))
-                } else {
-                    Rect::from_min_max(p(knob, y - 1.05), p(20.6, y + 1.05))
-                };
-                painter.rect_filled(filled, CornerRadius::same(3), tint);
-                painter.circle_filled(p(knob, y), 2.45 * s, color);
-                painter.circle_stroke(p(knob, y), 2.45 * s, Stroke::new(sw * 0.55, soft));
-                dot(knob, y, 0.85);
-            }
+            // Supplied dual sliders.
+            line(vec![(4.0, 7.0), (13.0, 7.0)]);
+            line(vec![(19.0, 7.0), (20.0, 7.0)]);
+            line(vec![(4.0, 17.0), (7.0, 17.0)]);
+            line(vec![(13.0, 17.0), (20.0, 17.0)]);
+            circle(16.0, 7.0, 2.5);
+            circle(10.0, 17.0, 2.5);
         }
         Icon::About => {
-            // Soft-filled information badge.
-            painter.circle_filled(p(12.0, 12.0), 8.7 * s, soft);
-            painter.circle_stroke(p(12.0, 12.0), 8.7 * s, stroke);
-            dot(12.0, 7.4, 1.35);
-            line(vec![(12.0, 10.9), (12.0, 17.2)]);
+            // Supplied information badge.
+            circle(12.0, 12.0, 9.0);
+            line(vec![(12.0, 11.0), (12.0, 17.0)]);
+            dot(12.0, 7.6, 0.9);
         }
         Icon::ShieldCheck => {
             closed(vec![
@@ -297,7 +231,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(upper);
         }
     }
-    let _ = thin;
 }
 
 /// Draw a clockwise circular arrow arc with a crisp triangular arrowhead.
@@ -347,7 +280,7 @@ pub fn brand_image() -> ColorImage {
     ColorImage::from_rgba_unmultiplied([BRAND_SIZE, BRAND_SIZE], BRAND_RGBA)
 }
 
-/// Paint the colorful NetFence brand mark: a glossy blue-cyan shield with a
+/// Paint the colorful Bahurupa brand mark: a glossy blue-cyan shield with a
 /// luminous fence-and-network glyph inside a deep navy rounded tile.
 pub fn draw_brand_logo(painter: &Painter, rect: Rect, texture: &TextureHandle) {
     let side = rect.width().min(rect.height());

@@ -206,8 +206,8 @@ fn service_diagnosis() -> String {
 fn write_system_unit(bin: &Path, config: &Path) -> Result<PathBuf, String> {
     let unit = format!(
         "[Unit]\n\
-         Description=NetFence system-wide DNS firewall and per-app blocker\n\
-         Documentation=https://github.com/kusal630/netfence-linux\n\
+         Description=Bahurupa system-wide DNS firewall and per-app blocker\n\
+         Documentation=https://github.com/kusal630/bahurupa-linux\n\
          Wants=network-online.target\n\
          After=network-online.target\n\n\
          [Service]\n\
@@ -250,7 +250,7 @@ fn write_user_unit(bin: &Path, config: &Path) -> Result<PathBuf, String> {
     let path = dir.join(UNIT_NAME);
     let unit = format!(
         "[Unit]\n\
-         Description=NetFence daemon (standard mode)\n\n\
+         Description=Bahurupa daemon (standard mode)\n\n\
          [Service]\n\
          Type=simple\n\
          Environment=RETHINK_CONFIG={config}\n\
@@ -280,8 +280,8 @@ fn write_user_autostart_desktop(bin: &Path, config: &Path) -> Result<PathBuf, St
     let body = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
-         Name=NetFence Daemon (standard mode)\n\
-         Comment=Start the NetFence daemon as your user at login\n\
+         Name=Bahurupa Daemon (standard mode)\n\
+         Comment=Start the Bahurupa daemon as your user at login\n\
          Exec={bin} --config {config}\n\
          Terminal=false\n\
          NoDisplay=true\n\

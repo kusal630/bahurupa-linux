@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 fn usage() {
     println!(
-        "rethinkctl — Control NetFence (Linux)\n\n\
+        "rethinkctl — Control Bahurupa (Linux)\n\n\
          USAGE:\n  rethinkctl [COMMAND] [OPTIONS]\n\n\
          COMMANDS:\n  status                          daemon status (default)
   setup [--standard] [--dry-run]  install + enable at boot with admin prompt (falls back to limited standard mode)
@@ -20,7 +20,7 @@ fn usage() {
 
 fn setup_usage() {
     println!(
-        "rethinkctl setup — install NetFence and start it at boot\n\n\
+        "rethinkctl setup — install Bahurupa and start it at boot\n\n\
          USAGE:\n  rethinkctl setup [--standard] [--dry-run] [--help]\n\n\
          OPTIONS:\n  --standard    skip the admin prompt and install standard (limited) per-user mode\n  --dry-run     print the install plan without changing the system\n  --help, -h    show this help\n"
     );
@@ -179,7 +179,7 @@ fn run(args: &[String]) -> Result<i32, String> {
             if !status.success() {
                 return Err("standard-mode autostart failed".into());
             }
-            println!("NetFence will start at login in standard mode. Firewall rules and port-53 hijack need administrator mode (run `rethinkctl setup` again to approve it).");
+            println!("Bahurupa will start at login in standard mode. Firewall rules and port-53 hijack need administrator mode (run `rethinkctl setup` again to approve it).");
             Ok(0)
         }
         "autostart" => {

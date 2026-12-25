@@ -1,14 +1,14 @@
 [Desktop Entry]
 Type=Application
-Name=NetFence
+Name=Bahurupa
 GenericName=DNS Firewall
 Comment=System-wide DNS firewall, per-app blocking and proxy
 Exec=rethink-app
 TryExec=rethink-app
-Icon=io.github.kusal630.NetFence
+Icon=io.github.kusal630.Bahurupa
 Terminal=false
 StartupNotify=true
-StartupWMClass=io.github.kusal630.NetFence
+StartupWMClass=io.github.kusal630.Bahurupa
 Categories=Network;Security;Settings;
 Keywords=firewall;dns;adblock;tracker;privacy;proxy;root;fortinet;doh;dot;
 X-GNOME-UsesNotifications=true

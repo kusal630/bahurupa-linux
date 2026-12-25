@@ -1,4 +1,4 @@
-//! rethinkd — NetFence daemon (Rust edition).
+//! rethinkd — Bahurupa daemon (Rust edition).
 
 mod api;
 mod daemon;
@@ -36,7 +36,7 @@ fn install_signals() {
 
 fn usage() {
     eprintln!(
-        "rethinkd {VERSION} — NetFence daemon\n\n\
+        "rethinkd {VERSION} — Bahurupa daemon\n\n\
          USAGE:\n    rethinkd [--config PATH] [--dry-run] [--verbose] [--version] [--help]\n    rethinkd --cleanup [--config PATH] [--dry-run]\n    rethinkd --install-system [--enable] [--dry-run] [--prefix PATH]\n    rethinkd --install-user-autostart [--enable] [--config PATH] [--dry-run]\n    rethinkd --service-autostart on|off|status [--dry-run]\n\n\
          OPTIONS:\n    --config PATH              Configuration file (default: $RETHINK_CONFIG, /etc/rethinkd/config.json for root, ~/.config/rethinkd/config.json)\n    --dry-run                  Never invoke iptables; with install flags only print the plan\n    --verbose                  Log API requests to stderr\n    --cleanup                  Remove rethink-root iptables/ip6tables jumps and chains (refuses while a daemon owns the config)\n    --install-system           Install binaries + system service (requires root / pkexec)\n    --install-user-autostart   Configure per-user login autostart (standard mode)\n    --service-autostart MODE   Enable/disable root system service boot autostart (needs root)\n    --enable                   Enable and start the service/autostart\n    --prefix PATH              Install prefix for --install-system (default /usr/local)\n    --version                  Print version and exit"
     );

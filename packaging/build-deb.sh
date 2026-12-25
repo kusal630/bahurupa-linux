@@ -19,12 +19,12 @@ CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
 # Validate shipped desktop/AppStream metadata when the tools are available.
 if command -v desktop-file-validate >/dev/null 2>&1; then
   desktop-file-validate \
-    packaging/io.github.kusal630.NetFence.desktop \
+    packaging/io.github.kusal630.Bahurupa.desktop \
     packaging/rethinkd-web.desktop \
     packaging/rethinkd.desktop
 fi
 if command -v appstreamcli >/dev/null 2>&1; then
-  appstreamcli validate --no-net packaging/io.github.kusal630.NetFence.metainfo.xml
+  appstreamcli validate --no-net packaging/io.github.kusal630.Bahurupa.metainfo.xml
 fi
 
 cargo build --release --locked -p rethinkd -p rethinkctl -p rethink-app
@@ -72,7 +72,7 @@ if [ "${SKIP_WIREPROXY:-0}" != "1" ] && [ "$ARCH" = "amd64" ]; then
 fi
 
 mkdir -p "$OUT"
-rm -rf "$OUT/stage" "$OUT/netfence_${VERSION}_${ARCH}.deb"
+rm -rf "$OUT/stage" "$OUT/bahurupa_${VERSION}_${ARCH}.deb"
 mkdir -p \
   "$STAGE/usr/bin" \
   "$STAGE/usr/lib/systemd/system" \
@@ -94,10 +94,10 @@ if [ -x "$WIREPROXY_CACHE" ]; then
 fi
 
 install -m 0644 systemd/rethinkd.service "$STAGE/usr/lib/systemd/system/rethinkd.service"
-install -m 0644 packaging/io.github.kusal630.NetFence.desktop "$STAGE/usr/share/applications/io.github.kusal630.NetFence.desktop"
+install -m 0644 packaging/io.github.kusal630.Bahurupa.desktop "$STAGE/usr/share/applications/io.github.kusal630.Bahurupa.desktop"
 install -m 0644 packaging/rethinkd-web.desktop "$STAGE/usr/share/applications/rethinkd-web.desktop"
-install -m 0644 packaging/io.github.kusal630.NetFence.metainfo.xml "$STAGE/usr/share/metainfo/io.github.kusal630.NetFence.metainfo.xml"
-install -m 0644 packaging/icons/io.github.kusal630.NetFence.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/io.github.kusal630.NetFence.svg"
+install -m 0644 packaging/io.github.kusal630.Bahurupa.metainfo.xml "$STAGE/usr/share/metainfo/io.github.kusal630.Bahurupa.metainfo.xml"
+install -m 0644 packaging/icons/io.github.kusal630.Bahurupa.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/io.github.kusal630.Bahurupa.svg"
 install -m 0644 docs/api.md "$STAGE/usr/share/doc/rethinkd/api.md"
 install -m 0644 docs/research-fortinet-bypass.md "$STAGE/usr/share/doc/rethinkd/research-fortinet-bypass.md"
 install -m 0644 docs/fortinet-bypass-v2.md "$STAGE/usr/share/doc/rethinkd/fortinet-bypass-v2.md"
@@ -112,13 +112,13 @@ Architecture: $ARCH
 Depends: $LIBC_DEP, libgcc-s1, iptables
 Recommends: xdg-utils
 Installed-Size: $SIZE
-Maintainer: NetFence <netfence@users.noreply.github.com>
-Homepage: https://github.com/kusal630/netfence-linux
+Maintainer: Bahurupa <bahurupa@users.noreply.github.com>
+Homepage: https://github.com/kusal630/bahurupa-linux
 Description: system-wide DNS firewall, per-app blocker and proxy for Linux
- NetFence runs at the root level of your machine: it filters DNS for the
+ Bahurupa runs at the root level of your machine: it filters DNS for the
  whole system, blocks selected apps from talking to the network, and can send
  outbound traffic through your own HTTP/SOCKS5 or TLS-wrapped proxy. A native
- Rust app ("NetFence" in your app grid), a local web UI and the rethinkctl
+ Rust app ("Bahurupa" in your app grid), a local web UI and the rethinkctl
  command drive every feature, including encrypted-DNS bypass for restrictive
  Fortinet-style networks. The daemon is a small Rust binary with no Python
  runtime dependency.
@@ -326,16 +326,16 @@ EOF
 
 chmod 0755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm" "$STAGE/DEBIAN/postrm"
 
-dpkg-deb --build --root-owner-group "$STAGE" "$OUT/netfence_${VERSION}_${ARCH}.deb" >/dev/null
+dpkg-deb --build --root-owner-group "$STAGE" "$OUT/bahurupa_${VERSION}_${ARCH}.deb" >/dev/null
 
 # Defense in depth: the shipping package is all-Rust, no Python payload.
-if dpkg-deb -c "$OUT/netfence_${VERSION}_${ARCH}.deb" | grep -Eq '\.py[cod]?$|/usr/lib/python'; then
+if dpkg-deb -c "$OUT/bahurupa_${VERSION}_${ARCH}.deb" | grep -Eq '\.py[cod]?$|/usr/lib/python'; then
   echo "error: .deb unexpectedly contains Python files" >&2
   exit 1
 fi
 
 # source tarball for people who prefer to build from git
-TARBALL="$OUT/netfence_${VERSION}_linux_${ARCH}.tar.gz"
+TARBALL="$OUT/bahurupa_${VERSION}_linux_${ARCH}.tar.gz"
 tar -czf "$TARBALL" \
   --exclude='__pycache__' --exclude='*.pyc' --exclude='dist' --exclude='.git' \
   --exclude='.firecrawl' --exclude='target' \
@@ -352,8 +352,8 @@ tar -czf "$TARBALL" \
   "$(basename "$PWD")/systemd" \
   "$(basename "$PWD")/Makefile"
 
-dpkg-deb --info "$OUT/netfence_${VERSION}_${ARCH}.deb" || true
-(cd "$OUT" && sha256sum "netfence_${VERSION}_${ARCH}.deb" "netfence_${VERSION}_linux_${ARCH}.tar.gz" > SHA256SUMS.txt)
+dpkg-deb --info "$OUT/bahurupa_${VERSION}_${ARCH}.deb" || true
+(cd "$OUT" && sha256sum "bahurupa_${VERSION}_${ARCH}.deb" "bahurupa_${VERSION}_linux_${ARCH}.tar.gz" > SHA256SUMS.txt)
 echo
 echo "built:"
 cat "$OUT/SHA256SUMS.txt"

@@ -1,8 +1,10 @@
-# NetFence — Linux edition (Rust)
+# Bahurupa — Linux edition (Rust)
+
+> **Bahurupa** (Sanskrit *bahu-rūpa* — “many forms”) reflects both the app's many forms of network protection and its many exit forms: DNS filtering, firewall policy, encrypted DNS, transparent proxy and a pool of rotating public-IP exit profiles.
 
 **System-wide DNS firewall, per-app blocker, transparent proxy and Fortinet/filtered-network bypass toolkit for Linux desktops — a native Rust workspace inspired by modern Android DNS firewall apps.**
 
-NetFence runs one small daemon that can own DNS for the whole system, installs dedicated `iptables`/`ip6tables` chains for per-app policy, and transparently routes outbound TCP through your own HTTP/SOCKS5 or TLS-wrapped proxy. Everything is controlled from the native desktop app, the local web UI on `127.0.0.1:8777`, or the `rethinkctl` CLI.
+Bahurupa runs one small daemon that can own DNS for the whole system, installs dedicated `iptables`/`ip6tables` chains for per-app policy, and transparently routes outbound TCP through your own HTTP/SOCKS5 or TLS-wrapped proxy. Everything is controlled from the native desktop app, the local web UI on `127.0.0.1:8777`, or the `rethinkctl` CLI.
 
 * **Daemon**: `rethinkd` — Rust binary (std threads + blocking I/O, no async runtime), ~2.7 MB stripped, about 4 MB idle RSS in standard mode; the GeoIP range table loads lazily only while the Statistics page is open.
 * **Desktop app**: `rethink-app` — native `eframe`/`egui` window (no browser, no Python/GTK bindings needed) with bundled Inter and JetBrains Mono typography: Home, Firewall, DNS & Blocklists, Fortinet Bypass, Proxy, Logs & Activity, Statistics, Configure, About. Layouts adapt from a 360×320 tile through half/quarter/stacked COSMIC/Pop!_OS tilings to full screen.
@@ -31,7 +33,7 @@ Everything is undoable: `rethinkctl off` or the UI switch removes our chains/jum
 
 ### Startup, failure and cleanup safety
 
-Stopping, crashing, failing to start, restarting or uninstalling NetFence never leaves
+Stopping, crashing, failing to start, restarting or uninstalling Bahurupa never leaves
 the laptop without internet:
 
 * DNS, transparent proxy and API listeners are bound **before** any `iptables`/`ip6tables`
@@ -56,7 +58,7 @@ Requires Rust (1.85+; built with 1.95) and Cargo. X11 and Wayland clients are lo
 cargo build --release -p rethinkd -p rethinkctl -p rethink-app
 cargo test --workspace        # core unit tests + live dry-run API/CLI/headless UI tests
 make smoke                    # boots dry-run daemon, checks API/UI/CLI/selftest, no display needed
-make deb                      # builds dist/netfence_<ver>_amd64.deb + source tarball + SHA256SUMS
+make deb                      # builds dist/bahurupa_<ver>_amd64.deb + source tarball + SHA256SUMS
 ```
 
 Unprivileged development:
@@ -76,13 +78,13 @@ RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --ui          # p
 
 ```bash
 make deb
-sudo dpkg -i dist/netfence_0.6.2_amd64.deb
+sudo dpkg -i dist/bahurupa_0.7.1_amd64.deb
 sudo apt-get install -f        # pulls in iptables / xdg-utils if needed
 ```
 
 The postinst creates a `rethinkd` system user, enables `rethinkd.service`, adds the installing user to the `rethinkd` group and copies the API token to `~/.config/rethinkd/token` so the app/CLI work before your next login.
 
-Then launch **NetFence** from your app grid or terminal:
+Then launch **Bahurupa** from your app grid or terminal:
 
 ```bash
 rethink-app                   # native Rust eframe/egui app
@@ -131,9 +133,9 @@ directly, and the package ships the privileged unit (`CAP_NET_ADMIN`,
 Pushing a `v*` tag (or manually running the **Release** GitHub Actions workflow
 with a tag) builds and publishes:
 
-- Linux x86_64: `netfence_<version>_amd64.deb`, `netfence_<version>_linux_amd64.tar.gz`, `SHA256SUMS.txt`
-- Windows x86_64: `netfence_<version>_windows_x86_64.zip` (+ `.sha256`)
-- macOS: `netfence_<version>_macos_arm64.tar.gz` and `netfence_<version>_macos_x86_64.tar.gz` (+ `.sha256`)
+- Linux x86_64: `bahurupa_<version>_amd64.deb`, `bahurupa_<version>_linux_amd64.tar.gz`, `SHA256SUMS.txt`
+- Windows x86_64: `bahurupa_<version>_windows_x86_64.zip` (+ `.sha256`)
+- macOS: `bahurupa_<version>_macos_arm64.tar.gz` and `bahurupa_<version>_macos_x86_64.tar.gz` (+ `.sha256`)
 
 Existing releases are updated in place (assets re-uploaded), never deleted. The source
 tarball builds the Rust workspace with `cargo build --release -p rethinkd -p rethinkctl -p rethink-app`.
@@ -315,7 +317,7 @@ The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.5). All 
 ## Repository layout
 
 ```text
-Cargo.toml                  Rust workspace (version 0.6.2)
+Cargo.toml                  Rust workspace (version 0.7.1)
 crates/rethink-core/        library: config, activity, dns (wire/upstream/server),
                             blocklists, http_client (rustls), firewall, proxy, geo,
                             bypass, client, util
@@ -339,11 +341,21 @@ PROJECT_STATUS.md           living status tracker: done / in-progress / bugs / b
 * `rethink-app --selftest [N]` runs headless against a running daemon, prints `rethink-selftest: connected=... pages=... trunc=0 keys=... errors=0`, and exits without opening a window — used by `make smoke` and CI.
 
 
-## Privacy model — what NetFence does and does not hide
+### Tor profiles on filtered Wi-Fi (avoiding a Tor loop)
+
+When a saved profile points at the local Tor SOCKS listener (`127.0.0.1:9050`), route Tor's own upstream connections through a local Cloudflare WARP MASQUE exit installed by `rethink-warp-helper`, e.g. add to `/etc/tor/torrc` and restart `tor`:
+
+```
+Socks5Proxy 127.0.0.1:18081
+```
+
+Without this, Tor's relay traffic follows the transparent proxy; while a WARP profile is active that works, but activating a Tor profile as the transparent upstream would loop Tor back into itself and cause intermittent `socks5 connect reply: timed out` errors. With `Socks5Proxy` set, Tor egress goes directly to the local WARP SOCKS port (loopback is exempt from the transparent redirect), so Tor profiles remain reliable even as the active transparent proxy. Rotation cooldown is capped at **2.5 hours** (one pool pass at the configured interval, capped at 150 minutes) and public-IP checks allow longer handshakes for loopback/Tor profile.
+
+## Privacy model — what Bahurupa does and does not hide
 
 When protection and the transparent proxy are ON with Cloudflare DoH upstream:
 
 - **DNS content is encrypted** between the daemon and Cloudflare (`https://cloudflare-dns.com/dns-query`). Your local Wi-Fi/Fortinet network cannot read DNS names or inject plain DNS answers; it sees TLS to Cloudflare's DoH endpoint (or WARP endpoints when the tunnel carries traffic).
 - **Most TCP web traffic is transparently proxied** through the selected WARP/Tor profile, so websites see the exit public IP (not your Wi-Fi public IP) and the local network sees encrypted tunnel traffic to the proxy/WARP endpoint. QUIC/UDP 443 is blocked while the proxy is active so browsers fall back to proxied TCP/TLS.
 - **DNS blocklists and adult category** drop matching lookups and the proxy also rejects matching TLS SNI/HTTP Host names (including browser DoH endpoints when the requested site itself is blocklisted).
-- **Not a complete anonymity guarantee.** Your Wi-Fi/ISP still sees that you connect to Cloudflare/WARP endpoints, traffic volumes/timing, and any non-proxied UDP or root-owned traffic. Cloudflare (DoH/WARP) and Tor exit nodes are trusted parties with their own logging/abuse policies; Tor exits see unencrypted HTTP and destination metadata. Root-owned daemon DNS lookups may go directly to Cloudflare DoH and reveal your real IP to Cloudflare DNS. WebRTC, non-443 UDP, IPv6 edge cases, browser fingerprints and logged-in accounts can still identify you. NetFence cannot defeat full TLS interception with a trusted CA or default-deny egress. Toggle protection ON and verify the active proxy/exit IP before relying on it; use Tor for stronger anonymity where it is reachable.
+- **Not a complete anonymity guarantee.** Your Wi-Fi/ISP still sees that you connect to Cloudflare/WARP endpoints, traffic volumes/timing, and any non-proxied UDP or root-owned traffic. Cloudflare (DoH/WARP) and Tor exit nodes are trusted parties with their own logging/abuse policies; Tor exits see unencrypted HTTP and destination metadata. Root-owned daemon DNS lookups may go directly to Cloudflare DoH and reveal your real IP to Cloudflare DNS. WebRTC, non-443 UDP, IPv6 edge cases, browser fingerprints and logged-in accounts can still identify you. Bahurupa cannot defeat full TLS interception with a trusted CA or default-deny egress. Toggle protection ON and verify the active proxy/exit IP before relying on it; use Tor for stronger anonymity where it is reachable.

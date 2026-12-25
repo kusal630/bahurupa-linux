@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=NetFence (Web UI)
+Name=Bahurupa (Web UI)
 GenericName=DNS Firewall
-Comment=Open the NetFence web interface
+Comment=Open the Bahurupa web interface
 Exec=rethink-root-ui
 TryExec=rethink-root-ui
-Icon=io.github.kusal630.NetFence
+Icon=io.github.kusal630.Bahurupa
 Terminal=false
 StartupNotify=false
 Categories=Network;Security;Settings;

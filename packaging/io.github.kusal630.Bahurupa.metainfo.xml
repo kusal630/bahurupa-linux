@@ -1,16 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.kusal630.NetFence</id>
-  <name>NetFence</name>
+  <id>io.github.kusal630.Bahurupa</id>
+  <name>Bahurupa</name>
   <summary>System-wide DNS firewall, per-app blocker and encrypted-DNS bypass</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>Apache-2.0</project_license>
   <developer id="io.github.kusal630">
-    <name>NetFence contributors</name>
+    <name>Bahurupa contributors</name>
   </developer>
   <description>
     <p>
-      NetFence is a native Linux DNS firewall and per-app network blocker.
+      Bahurupa (Sanskrit for “many forms”) is a native Linux DNS firewall and per-app network blocker with many forms of protection and rotating exit IPs.
       With administrator privileges, one small daemon filters DNS for the whole
       system, applies per-application firewall policy with dedicated iptables
       chains, and can route outbound TCP through an HTTP, SOCKS5 or TLS-wrapped
@@ -42,10 +42,10 @@
       standard limited mode on high ports.
     </p>
   </description>
-  <launchable type="desktop-id">io.github.kusal630.NetFence.desktop</launchable>
-  <url type="homepage">https://github.com/kusal630/netfence-linux</url>
-  <url type="bugtracker">https://github.com/kusal630/netfence-linux/issues</url>
-  <url type="vcs-browser">https://github.com/kusal630/netfence-linux</url>
+  <launchable type="desktop-id">io.github.kusal630.Bahurupa.desktop</launchable>
+  <url type="homepage">https://github.com/kusal630/bahurupa-linux</url>
+  <url type="bugtracker">https://github.com/kusal630/bahurupa-linux/issues</url>
+  <url type="vcs-browser">https://github.com/kusal630/bahurupa-linux</url>
   <categories>
     <category>Network</category>
     <category>Security</category>
@@ -68,6 +68,17 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.7.1" date="2026-12-25">
+      <description>
+        <p>Bahurupa — many forms. Renamed and rebranded from NetFence with a new logo and refreshed navigation icons.</p>
+        <ul>
+          <li>New Bahurupa name and app identity (io.github.kusal630.Bahurupa): “many forms” for many forms of network protection and many rotating public-IP exit forms.</li>
+          <li>New Bahurupa app logo and newly illustrated Home, Firewall, DNS &amp; Blocklists, Fortinet Bypass, Proxy, Logs &amp; Activity, Statistics, Configure and About icons.</li>
+          <li>Kept single contacted-country heat map with explicit legend, compact multi-row Logs feeds, adult blocking, 50-profile WARP+Tor exit pool, strict fresh-IP rotation, DoH/QUIC bypass and root lifecycle safety.</li>
+          <li>Fixed embedded app/window logo rendering, made Tor-profile rotation reliable on filtered Wi-Fi (Tor upstream via local WARP SOCKS proxy, longer loopback handshake timeout), and capped rotation cooldown at 2.5 hours.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.6.2" date="2026-12-25">
       <description>
         <p>UI readability and privacy clarity update.</p>
@@ -95,9 +106,9 @@
     </release>
     <release version="0.6.0" date="2026-12-25">
       <description>
-        <p>NetFence identity focused on the app's network-fencing purpose, a new glossy shield-and-fence app icon, clearer refresh and rotation symbols, and public-IP rotation ready for imported exit pools.</p>
+        <p>Bahurupa identity focused on the app's network-fencing purpose, a new glossy shield-and-fence app icon, clearer refresh and rotation symbols, and public-IP rotation ready for imported exit pools.</p>
         <ul>
-          <li>Renamed to NetFence with a new shield-and-fence logo, app ID, desktop metadata and refreshed native/web UI branding; executable names stay compatible.</li>
+          <li>Rebranded (from Rethink Root to NetFence) with a new shield-and-fence logo, app ID, desktop metadata and refreshed native/web UI branding; executable names stay compatible.</li>
           <li>Redesigned native refresh icon as two clean circular arrows and the public-IP rotation icon as three chasing arrows.</li>
           <li>Restored exit-pool profiles and enabled scheduled public-IP rotation; rotation verifies each new exit IP and skips dead or duplicate endpoints.</li>
         </ul>

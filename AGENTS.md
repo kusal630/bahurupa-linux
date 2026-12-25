@@ -1,4 +1,4 @@
-# AGENTS.md — NetFence (Linux) handoff
+# AGENTS.md — Bahurupa (Linux) handoff
 
 > Single-file project context for coding agents. Read this first. Keep it updated when
 > architecture, commands, files or behavior change.
@@ -10,7 +10,7 @@
 
 ## 1. What this project is
 
-**NetFence — Linux edition** is a system-wide DNS firewall, per-app blocker,
+**Bahurupa — Linux edition** is a system-wide DNS firewall, per-app blocker,
 transparent outbound proxy and anti-censorship/Fortinet-bypass toolkit for Linux
 desktops, inspired by modern Android DNS firewall apps. It was originally a Python daemon
 (`src/rethinkd/`) + Python GTK4 app (`src/rethinkapp/`) + vanilla web UI
@@ -343,7 +343,7 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
   sidebar scroll with pinned status card; work at 360x320 through 1180px+.
 - Real vector icons hand-drawn via egui painter (`icons.rs`) and clean teal shield
   SVG app icon; demo placeholder domains removed from UI hints and runtime data.
-- Packaging metadata: `packaging/icons/io.github.kusal630.NetFence.svg`,
+- Packaging metadata: `packaging/icons/io.github.kusal630.Bahurupa.svg`,
   `.desktop`, `.metainfo.xml` (AppStream validation passes), Flatpak manifest
   (`packaging/flatpak/...`, standard/limited mode only) and launcher; `build-deb.sh`
   installs desktop/metainfo/icon and refreshes caches.
@@ -606,7 +606,7 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
   preserving older releases. Legacy Python edits under `src/`, `tests/`, `bin/` remain
   untouched/uncommitted.
 
-## 19. v0.5.0 networking lifecycle safety + NetFence rebrand (2026-12-25)
+## 19. v0.5.0 networking lifecycle safety + Bahurupa rebrand (2026-12-25)
 
 - **Never blackhole the laptop**:
   - `rethink-core/src/firewall.rs`: listener-readiness flags (`set_listener_ready`,
@@ -635,39 +635,39 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
     `daemon_single_instance_lock_and_cleanup_semantics` and
     `daemon_startup_fails_cleanly_on_port_conflicts` (DNS/proxy/API conflicts and
     listener release). `cargo test --workspace --offline` = **47 passed**, 0 warnings.
-- **NetFence rebrand**: visible name **NetFence**, app ID `io.github.kusal630.NetFence`,
-  repo `kusal630/netfence-linux`; internal binary/crate/service/package/chain/config
+- **Bahurupa rebrand**: visible name **Bahurupa**, app ID `io.github.kusal630.Bahurupa`,
+  repo `kusal630/bahurupa-linux`; internal binary/crate/service/package/chain/config
   names remain `rethinkd`, `rethinkctl`, `rethink-app`, `RETHINK_*`, `/etc/rethinkd`
   for compatibility. Renamed packaging desktop/metainfo/flatpak/icon files; new glossy
-  prism+spectrum SVG in `packaging/icons/io.github.kusal630.NetFence.svg` and
+  prism+spectrum SVG in `packaging/icons/io.github.kusal630.Bahurupa.svg` and
   `crates/rethinkd/assets/logo.svg`; native procedural prism `window_icon()` and
   `draw_brand_logo()` in `crates/rethink-app/src/icons.rs` used by sidebar/compact/About;
   embedded legacy web UI strings (`Rethink Root`, `rethink-root-linux`) replaced at
   serve time in `api.rs` so legacy `src/` files stay untouched. About/README/docs say
   "inspired by modern Android DNS firewall apps" instead of naming the old app.
   Version **0.5.0** in VERSION/Cargo workspace+lock/tests/docs/metainfo (metainfo keeps
-  0.4.0 and earlier entries); release artifacts renamed `netfence_*` (Debian control
+  0.4.0 and earlier entries); release artifacts renamed `bahurupa_*` (Debian control
   `Package:` stays `rethinkd` for seamless upgrade). README gained a startup/cleanup
   safety section. `make smoke`, `make deb`, desktop-file-validate, appstreamcli validate
   pass. Legacy Python edits under `src/`/`tests/`/`bin/` remain uncommitted.
-- **Laptop install verified**: `rethinkd 0.5.0` installed from `dist/netfence_0.5.0_amd64.deb`;
+- **Laptop install verified**: `rethinkd 0.5.0` installed from `dist/bahurupa_0.5.0_amd64.deb`;
   root `rethinkd.service` active + enabled, protection ON, firewall active and port-53
   hijack bound on `127.0.0.42:53`/`127.0.0.1:5300`, API `127.0.0.1:8777`.
   `rethink-app --selftest 5` connected=true version=0.5.0 protected=true errors=0;
   DNS resolution through `127.0.0.42` works and HTTPS (example.com, Cloudflare DoH)
-  works. New `io.github.kusal630.NetFence` desktop/metainfo/icon installed, no old
+  works. New `io.github.kusal630.Bahurupa` desktop/metainfo/icon installed, no old
   `RethinkRoot` files remain. Old `rethink-warp-01..19.service` user units keep their
   old description and auto-restart/failed state (untouched).
-- **Repo/release**: GitHub repo renamed `kusal630/netfence-linux`, local folder renamed
-  `netfence-linux`, commit `370948d` pushed, tag `v0.5.0` and GitHub release published
-  with `netfence_0.5.0_amd64.deb`, `netfence_0.5.0_linux_amd64.tar.gz`, `SHA256SUMS.txt`
+- **Repo/release**: GitHub repo renamed `kusal630/bahurupa-linux`, local folder renamed
+  `bahurupa-linux`, commit `370948d` pushed, tag `v0.5.0` and GitHub release published
+  with `bahurupa_0.5.0_amd64.deb`, `bahurupa_0.5.0_linux_amd64.tar.gz`, `SHA256SUMS.txt`
   preserving v0.4.0 and older releases.
 
 
 ## 20. v0.6.0 logo/refresh redesign + live public-IP rotation (2026-12-25)
 
 - Superseded the prism logo with a handcrafted glossy blue/cyan **shield-and-fence**
-  SVG at `packaging/icons/io.github.kusal630.NetFence.svg` (also copied to
+  SVG at `packaging/icons/io.github.kusal630.Bahurupa.svg` (also copied to
   `crates/rethinkd/assets/logo.svg`); rendered/embedded 256×256 RGBA at
   `crates/rethink-app/assets/logo-256.{png,rgba}` is used by
   `icons::brand_image`/`draw_brand_logo` and `window_icon()`. Image generation tool
@@ -687,14 +687,14 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
 - Version **0.6.0** across VERSION/Cargo/tests/docs/metainfo; CLI test fixture now
   reserves a free `proxy.local_port` to avoid collision with a live daemon on 18080.
   `cargo test --workspace --offline` 47 pass, 0 warnings; `make smoke`, `make deb`,
-  desktop-file/AppStream validation pass. Laptop package `netfence_0.6.0_amd64.deb`
+  desktop-file/AppStream validation pass. Laptop package `bahurupa_0.6.0_amd64.deb`
   installed via graphical sudo prompt; root service active/enabled, protection ON,
   selftest connected=true version=0.6.0 protected=true errors=0.
-- GitHub repo renamed `kusal630/netfence-linux`; origin URL updated. Commit/tag
-  `v0.6.0` pushed and release `v0.6.0` published with netfence_0.6.0 assets and
+- GitHub repo renamed `kusal630/bahurupa-linux`; origin URL updated. Commit/tag
+  `v0.6.0` pushed and release `v0.6.0` published with bahurupa_0.6.0 assets and
   SHA256SUMS, preserving all older releases. Legacy Python edits under `src/`,
   `tests/`, `bin/` remain untouched/uncommitted. Local folder path still
-  `spectra-linux` (historical name; GitHub remote is `netfence-linux`).
+  `spectra-linux` (historical name; GitHub remote is `bahurupa-linux`).
 
 
 ## 21. v0.6.1 Logs/DNS consistency, strict rotation, per-profile IPs, maps/icons, 50 WARP slots (2026-12-25)
@@ -719,3 +719,18 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
 - Root live config had `adult` false after earlier restore; enabled it and verified real UDP DNS blocking (pornhub/xvideos/doubleclick/googleadservices -> 0.0.0.0, logged; example.com normal). Daemon restart resets counters (explains previous 43 count disappearing); counters are since-start, retained buffers retain recent events.
 - Statistics now renders only the Modern heat world map with explicit legend (No contacts / Fewer → More contacts / 1 → max addresses); removed Classic map texture/rendering. Logs rows compacted with min scroll heights (220–300px activity, 240–360px DNS) showing multiple rows at once.
 - Home icon redesigned; privacy/leak model documented in README (DoH hides DNS content from local network, proxy hides website destination IP behind WARP/Tor exit, but Cloudflare/WARP/Tor endpoints, volumes/timing, UDP/root daemon traffic, browser fingerprints remain; not full anonymity). Version 0.6.2 released/installed; legacy edits untouched.
+
+
+## 23. v0.7.1 Bahurupa rebrand + supplied logo/nav icons (2026-12-25)
+
+- Visible product renamed to **Bahurupa** ("many forms"): app ID `io.github.kusal630.Bahurupa`, desktop/metainfo/flatpak/icon names, window title/sidebar/About, web-UI brand string, README/docs/repo URLs and release artifact names `bahurupa_*`. Internal binaries/crates/service/Debian package/iptables chains remain `rethink*`/`RETHINK_*` for upgrade compatibility.
+- New app logo from `/home/kusal/Pictures/bahurupa-icon.svg` rendered to 256x256 RGBA (`crates/rethink-app/assets/logo-256.{png,rgba}`), packaged SVG at `packaging/icons/io.github.kusal630.Bahurupa.svg` and `crates/rethinkd/assets/logo.svg`.
+- Supplied 9 navigation SVGs translated into exact egui vector strokes in `crates/rethink-app/src/icons.rs` (Home, Firewall, Dns, Bypass, Proxy, Logs, Stats, Configure, About); other icons unchanged.
+- Version bumped to 0.7.1; tests updated; `.deb` built/installed; repo renamed `kusal630/bahurupa-linux`; v0.7.1 committed/pushed/tagged/released preserving older releases; legacy Python files untouched.
+
+### v0.7.1 addendum (2026-12-25): correct logo render, Tor-via-WARP rotation reliability, 2.5 h cooldown
+
+- App/window logo re-rendered with `rsvg-convert` from `packaging/icons/io.github.kusal630.Bahurupa.svg` because ImageMagick's built-in SVG renderer lost the radial gradient and produced a mostly-black image. `logo-256.png/rgba` now correct.
+- Live Tor loop fixed by `/etc/tor/torrc` `Socks5Proxy 127.0.0.1:18081`: Tor's OR traffic goes to loopback WARP helper directly (loopback exempt from RETHINK_PROXY), so selecting Tor as transparent active no longer loops Tor through itself. Verified active Tor profile HTTPS 200 + rotation Tor->Tor changes IP.
+- Timeouts: check_public_ip 12s, loopback/Tor rotation candidate 8s (WARP 4s), rotation deadline 40s, background profile probe 8s. Cooldown cap 2.5h (`MAX_COOLDOWN_SECS=9000`), `cycle_secs` mirrors cap.
+- Version 0.7.1 built/installed/pushed/tagged/released; legacy Python edits untouched.
