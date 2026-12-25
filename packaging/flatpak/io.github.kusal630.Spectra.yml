@@ -1,4 +1,4 @@
-app-id: io.github.kusal630.RethinkRoot
+app-id: io.github.kusal630.Spectra
 runtime: org.freedesktop.Platform
 runtime-version: '24.08'
 sdk: org.freedesktop.Sdk
@@ -30,9 +30,9 @@ modules:
       - install -Dm755 target/release/rethinkctl /app/bin/rethinkctl
       - install -Dm755 target/release/rethink-app /app/bin/rethink-app
       - install -Dm755 packaging/flatpak/rethink-root-flatpak /app/bin/rethink-root-flatpak
-      - install -Dm644 packaging/flatpak/io.github.kusal630.RethinkRoot.desktop /app/share/applications/io.github.kusal630.RethinkRoot.desktop
-      - install -Dm644 packaging/io.github.kusal630.RethinkRoot.metainfo.xml /app/share/metainfo/io.github.kusal630.RethinkRoot.metainfo.xml
-      - install -Dm644 packaging/icons/io.github.kusal630.RethinkRoot.svg /app/share/icons/hicolor/scalable/apps/io.github.kusal630.RethinkRoot.svg
+      - install -Dm644 packaging/flatpak/io.github.kusal630.Spectra.desktop /app/share/applications/io.github.kusal630.Spectra.desktop
+      - install -Dm644 packaging/io.github.kusal630.Spectra.metainfo.xml /app/share/metainfo/io.github.kusal630.Spectra.metainfo.xml
+      - install -Dm644 packaging/icons/io.github.kusal630.Spectra.svg /app/share/icons/hicolor/scalable/apps/io.github.kusal630.Spectra.svg
     sources:
       - type: dir
         path: ../..

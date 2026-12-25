@@ -1,16 +1,16 @@
-# Rethink Root (Linux) — Project Status & Handoff
+# Spectra (Linux) — Project Status & Handoff
 
 > **Single source of truth for what is done, what is in progress, what is broken, and what remains.**
-> Update this file at the end of every work session. Last updated: **2026-12-24 (v0.4.0)**.
-> Repo: `/home/kusal/Documents/Code_Projects/projects_opencode/rethink-root-linux`
-> Remote: `https://github.com/kusal630/rethink-root-linux` · branch `main`
-> Package: **`v0.4.0`** built locally (`dist/rethinkd_0.4.0_amd64.deb`); GitHub releases `v0.1.0`–`v0.1.4`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.3.2` preserved, never delete. Installed system binaries may still be the previous package until admin approval (`sudo dpkg -i dist/rethinkd_0.4.0_amd64.deb`).
+> Update this file at the end of every work session. Last updated: **2026-12-25 (v0.5.0)**.
+> Repo: `/home/kusal/Documents/Code_Projects/projects_opencode/spectra-linux`
+> Remote: `https://github.com/kusal630/spectra-linux` · branch `main`
+> Package: **`v0.5.0`** built locally (`dist/spectra_0.5.0_amd64.deb`, Debian package name kept as `rethinkd` for seamless upgrades); GitHub releases `v0.1.0`–`v0.1.4`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.3.2`, `v0.4.0` preserved, never delete. Laptop install of v0.5.0 awaits administrator approval (no polkit agent running in this session).
 
 ---
 
 ## 1. Mission / product goals
 
-Rethink Root is a production-grade **all-Rust** Linux security app for this laptop (modelled on the RethinkDNS Android app):
+Spectra is a production-grade **all-Rust** Linux security app for this laptop (inspired by modern Android DNS firewall apps):
 
 - System-wide DNS firewall (UDP/TCP, blocklists, per-domain rules, block modes, query log).
 - Encrypted DNS: DoH + DoT with bootstrap IPs, plain/system fallback, automatic DoT fallback for Quad9-style HTTP/1.1 505.
@@ -32,16 +32,12 @@ Rethink Root is a production-grade **all-Rust** Linux security app for this lapt
 
 ---
 
-## 2. Current live/runtime snapshot (2026-12-24, v0.3.1)
+## 2. Current live/runtime snapshot (2026-12-25, v0.5.0)
 
-- Network during final verification: Wi-Fi `001` (`wlo1 10.87.3.156/24`). SNUC is saved in NetworkManager; do not switch Wi-Fi from an agent session because the model/tool connection may drop before the new network is recovered.
-- Installed package: `dpkg -l` shows `rethinkd 0.3.1` from `dist/rethinkd_0.3.1_amd64.deb` (SHA-256 `de1a2378…`), `dist/rethinkd_0.3.1_linux_amd64.tar.gz` (SHA-256 `dd836a80…`); `/usr/bin/{rethinkd,rethinkctl,rethink-app,rethink-warp-helper,rethink-wg-helper}` updated. Root daemon `rethinkd.service` active, 0.3.1, protected=true, firewall active, DNS hijack active, upstream **Cloudflare DoH** (`https://cloudflare-dns.com/dns-query`).
-- Proxy pool: **29 profiles = 9 WARP (`127.0.0.1:18081..18089`) + 20 Tor (`rethink-NN` on `127.0.0.1:9050`)**; rotation enabled, interval 1200 s, active `WARP-07` (`127.0.0.1:18087`, public IP `104.28.225.171`), exempt CIDRs `162.159.192.0/20`, `188.114.96.0/22`, `2606:4700:103::/48`, exempt UID 124 (Tor).
-- WARP helper: 9 `rethink-warp-01..09.service` active on 18081..18089; `rethink-warp-network.timer` active every 5 s (route/interface fingerprint change restarts all WARP tunnels; round-robin per-slot health probe restarts a hung/stale slot). `rethink-warp-helper install --backend both --accept-tos --tor-count 20 --warp-count 9` mounted the pool; all 9 WARP exits verified answering.
-- Rotation verification: manual rotation changed public IP (`104.28.225.172` → `104.28.225.171`) in 1.86 s with WARP exits; simulated Fortinet test (silent shared Tor endpoint + working WARP) skipped all sibling Tor profiles instantly after first timeout and rotated to WARP within budget. Plain `curl` public IP via transparent redirect matches active profile; Netflix returns 302; `rethink-app --selftest 5` reports connected=true version=0.3.1 protected=true errors=0 trunc=0.
-- DNS/resolution and TLS traffic verified via local resolver (`127.0.0.42:53`) and transparent proxy; `rethinkctl bypass` enabled, last selected `doh:https://cloudflare-dns.com/dns-query`.
-- Tests: `cargo test --workspace --offline` **40 passed** (core 17, upstream 5, selftest 3, CLI 4, daemon unit 1, daemon API 10), 0 warnings; `bash -n packaging/rethink-warp-helper packaging/rethink-wg-helper packaging/build-deb.sh packaging/smoke.sh` passed; `make deb` passed. `crates/rethinkd/assets/` (logo), `wireguard.rs`, `rethink-wg-helper` remain untracked WIP part of the 0.3.1 build; legacy `src/`/`tests/` edits remain untouched/uncommitted.
-- Live SNUC/Fortinet check after the final helper fix is still to be done by user/next session (network switch intentionally avoided here). Expected path: SNUC DNS uses Cloudflare DoH; watchdog restarts WARP sockets after Wi-Fi switch; rotation skips blocked Tor endpoint and rotates across WARP exits.
+- **Release**: Spectra **v0.5.0** — lifecycle hardening (never leave DNS/proxy redirects behind on stop, crash, failed startup, restart or uninstall) + complete visible rebrand from "Rethink Root" to **Spectra** with a glossy prism/spectrum icon. Internal binary/crate/package/service/chain/config names stay `rethinkd`, `rethinkctl`, `rethink-app`, `RETHINK_*`, `/etc/rethinkd` for compatibility; visible app ID is `io.github.kusal630.Spectra`, repo is `kusal630/spectra-linux`.
+- **Tests/artifacts**: `cargo test --workspace --offline` **47 passed** (core 21 incl. firewall readiness/cleanup, upstream 5, selftest 3, CLI 4, daemon unit 1, daemon API 13 incl. single-instance lock, cleanup and port-conflict startup rollback), 0 warnings; `make smoke` ok; `make deb` produces `dist/spectra_0.5.0_amd64.deb`, `dist/spectra_0.5.0_linux_amd64.tar.gz`, `SHA256SUMS.txt`; desktop-file and AppStream validation pass.
+- **Laptop state**: the old `rethinkd` package was purged in the previous session, so `/etc/rethinkd`, `/var/lib/rethinkd` and `/usr/bin/rethink*` are currently absent and `rethinkd.service` is not installed. Internet works directly on Wi-Fi `10.59.93.238/24` (example.com HTTP/2 200). The user-level `rethink-warp-01..19.service` units from the old helper remain present in `activating (auto-restart)` and `rethink-warp-network.service` is failed; Tor is running. No firewall rules are installed by Spectra. Installing v0.5.0 `.deb` needs admin auth (`sudo -n` fails; no polkit agent in the session), then restore config/upstream/profiles as desired.
+- **Legacy Python edits** under `src/`, `tests/`, `bin/` remain untouched and uncommitted.
 
 ---
 
@@ -142,8 +138,8 @@ cargo test --workspace --offline          # 35 passed
 make smoke                                # dry-run daemon + API + CLI + selftest
 make deb                                  # dist/rethinkd_0.3.0_amd64.deb + tar.gz + SHA256SUMS
 bash -n packaging/rethink-warp-helper packaging/smoke.sh packaging/build-deb.sh
-appstreamcli validate packaging/io.github.kusal630.RethinkRoot.metainfo.xml
-appstreamcli validate --pedantic packaging/io.github.kusal630.RethinkRoot.metainfo.xml
+appstreamcli validate packaging/io.github.kusal630.Spectra.metainfo.xml
+appstreamcli validate --pedantic packaging/io.github.kusal630.Spectra.metainfo.xml
 
 # live laptop service
 systemctl status rethinkd
@@ -237,3 +233,10 @@ README.md, AGENTS.md, PROJECT_STATUS.md (this file)
   - **UI modernization**: bundled Inter Regular/Medium/SemiBold + JetBrains Mono (licenses included) under `crates/rethink-app/assets/fonts`, registered via `theme::install_fonts`, refined palette/spacing/radii; verified via Xephyr screenshots at 1180x800 (Home, Configure, Firewall, DNS pages). Fonts embedded, no external assets.
   - **Android parity**: wildcard (`*.domain`) and regex (`re:<pattern>`, regex-lite) per-domain block/allow rules; local DNS A/AAAA rewrites for exact/wildcard domains (DNS hot path before blocks/upstream, API `/api/dns/rewrite`, CLI `rewrite`/`unrewrite`, DNS page UI); firewall QUIC/UDP-443 block and IPv4/IPv6 destination denylist (`POST /api/firewall`, CLI `quic`/`ipblock`, Firewall UI); per-app connection/process usage monitor sampled every 5 s into a 120-sample ring (`GET /api/apps/usage`, CLI `app usage`, Firewall UI sparkline + rows; honest about iptables packet/byte counters vs sampled sockets).
   - Version bumped to **0.4.0** (VERSION, Cargo workspace/lock, tests, README, docs/api.md v0.4, docs/android-parity.md, AGENTS.md, metainfo 0.4.0 release preserving 0.3.2 and earlier). `cargo test --workspace --offline` 45 pass, 0 warnings; `make smoke`, `make deb`, metadata validation and release packaging verified; GitHub release `v0.4.0` published preserving all older releases. Legacy Python edits under `src/`/`tests/`/`bin/` remain untouched and uncommitted.
+
+- **2026-12-25 (v0.5.0)** — **Networking lifecycle safety + Spectra rebrand**:
+  - **Firewall/listener ordering**: `crates/rethink-core/src/firewall.rs` tracks DNS/proxy listener readiness and omits redirects for listeners that are not bound; `apply()` is transactional with rollback via `clear_unlocked()`; `clear()` removes jumps, flushes and deletes own chains, and tolerates missing chains. `crates/rethinkd/src/daemon.rs` binds DNS and transparent proxy strictly before applying firewall, sets listener readiness, rolls back firewall on apply failure, makes `shutdown()` idempotent and firewall-first, and propagates runtime apply errors. `crates/rethinkd/src/main.rs` binds the API before installing firewall, prints actionable bind-conflict errors (DNS/proxy/API), acquires a per-config instance lock (`crates/rethinkd/src/lock.rs`, Unix `flock` with PID message) before clearing stale rules, and adds `rethinkd --cleanup [--dry-run]` (exits 0 with "firewall left untouched" when another instance owns the lock).
+  - **Service/package cleanup**: generated and packaged systemd units add `ExecStopPost=/usr/bin/rethinkd --cleanup --config ...` and `TimeoutStopSec=15`; `.deb` postinst/prerm/postrm clear rethinkd jumps/chains on install, upgrade, remove and purge with an iptables/ip6tables fallback; `install.rs` verifies service start/restart stays active and diagnoses failures.
+  - **GUI lifecycle**: `crates/rethink-app/src/app.rs` root start/repair verifies the service remains active, falls back to standard mode with recorded decision, logs standard daemon stderr to `~/.config/rethinkd/daemon.log`, detects immediate exits and surfaces the real error tail in the offline banner.
+  - **Rebrand**: visible app name **Spectra**, app ID `io.github.kusal630.Spectra`, repo `spectra-linux`; renamed desktop/metainfo/flatpak/icon files; new glossy prism-and-spectrum SVG in `packaging/icons/` and embedded `crates/rethinkd/assets/logo.svg`; native procedural prism icon/window icon in `crates/rethink-app/src/icons.rs` and `draw_brand_logo` in sidebar/compact/About; embedded legacy web UI strings rebranded at serve time in `api.rs` without touching `src/`; docs/README/metainfo updated, metainfo keeps 0.4.0 and older release entries.
+  - Version **0.5.0** in VERSION/Cargo workspace+lock/tests/docs/metainfo; release artifacts renamed `spectra_*` while Debian control `Package:` stays `rethinkd` so existing installs upgrade cleanly. Legacy Python edits untouched/uncommitted.

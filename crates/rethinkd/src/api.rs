@@ -16,6 +16,14 @@ const APP_JS: &str = include_str!("../../../src/rethinkd/ui/app.js");
 const STYLE_CSS: &str = include_str!("../../../src/rethinkd/ui/style.css");
 const ICON_SVG: &str = include_str!("../assets/logo.svg");
 
+/// Apply the Spectra brand to the embedded legacy web UI assets at serve time.
+/// The source files stay untouched (they are shared with the reference Python
+/// layout), while every visible brand string and repository link is updated.
+fn branded_asset(body: &str) -> String {
+    body.replace("Rethink Root", "Spectra")
+        .replace("rethink-root-linux", "spectra-linux")
+}
+
 pub struct ApiServer {
     stop: Arc<AtomicBool>,
     addr: std::net::SocketAddr,
@@ -274,8 +282,12 @@ fn dispatch(
     // Static assets (no auth).
     if method == "GET" {
         match path {
-            "/" | "/index.html" => return Response::static_asset("text/html; charset=utf-8", INDEX_HTML),
-            "/app.js" => return Response::static_asset("text/javascript; charset=utf-8", APP_JS),
+            "/" | "/index.html" => {
+                return Response::static_asset("text/html; charset=utf-8", &branded_asset(INDEX_HTML))
+            }
+            "/app.js" => {
+                return Response::static_asset("text/javascript; charset=utf-8", &branded_asset(APP_JS))
+            }
             "/style.css" => return Response::static_asset("text/css; charset=utf-8", STYLE_CSS),
             "/icon.svg" => return Response::static_asset("image/svg+xml", ICON_SVG),
             _ => {}

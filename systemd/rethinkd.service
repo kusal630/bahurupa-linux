@@ -1,6 +1,6 @@
 [Unit]
-Description=Rethink Root — system-wide DNS firewall and per-app blocker
-Documentation=https://github.com/kusal630/rethink-root-linux
+Description=Spectra — system-wide DNS firewall and per-app blocker
+Documentation=https://github.com/kusal630/spectra-linux
 Wants=network-online.target
 After=network-online.target
 
@@ -17,8 +17,12 @@ WorkingDirectory=/var/lib/rethinkd
 Environment=RETHINK_CONFIG=/etc/rethinkd/config.json
 Environment=XDG_CACHE_HOME=/var/lib/rethinkd/cache
 ExecStart=/usr/bin/rethinkd --config /etc/rethinkd/config.json
+# Always remove our iptables/ip6tables redirects when the service stops,
+# crashes, or fails to start — the internet must keep working without rethinkd.
+ExecStopPost=/usr/bin/rethinkd --cleanup --config /etc/rethinkd/config.json
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=15
 LimitNOFILE=4096
 
 # enough privilege to own the firewall and bind :53, nothing more

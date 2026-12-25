@@ -1,13 +1,16 @@
-//! rethinkd — Rethink Root daemon (Rust edition).
+//! rethinkd — Spectra daemon (Rust edition).
 
 mod api;
 mod daemon;
 mod install;
+mod lock;
 
 use api::ApiServer;
 use daemon::{Daemon, VERSION};
+use rethink_core::config::ConfigStore;
+use rethink_core::firewall::Firewall;
 use rethink_core::util::{default_config_path, now_secs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,10 +36,70 @@ fn install_signals() {
 
 fn usage() {
     eprintln!(
-        "rethinkd {VERSION} — Rethink Root daemon\n\n\
-         USAGE:\n    rethinkd [--config PATH] [--dry-run] [--verbose] [--version] [--help]\n    rethinkd --install-system [--enable] [--dry-run] [--prefix PATH]\n    rethinkd --install-user-autostart [--enable] [--config PATH] [--dry-run]\n    rethinkd --service-autostart on|off|status [--dry-run]\n\n\
-         OPTIONS:\n    --config PATH              Configuration file (default: $RETHINK_CONFIG, /etc/rethinkd/config.json for root, ~/.config/rethinkd/config.json)\n    --dry-run                  Never invoke iptables; with install flags only print the plan\n    --verbose                  Log API requests to stderr\n    --install-system           Install binaries + system service (requires root / pkexec)\n    --install-user-autostart   Configure per-user login autostart (standard mode)\n    --service-autostart MODE   Enable/disable root system service boot autostart (needs root)\n    --enable                   Enable and start the service/autostart\n    --prefix PATH              Install prefix for --install-system (default /usr/local)\n    --version                  Print version and exit"
+        "rethinkd {VERSION} — Spectra daemon\n\n\
+         USAGE:\n    rethinkd [--config PATH] [--dry-run] [--verbose] [--version] [--help]\n    rethinkd --cleanup [--config PATH] [--dry-run]\n    rethinkd --install-system [--enable] [--dry-run] [--prefix PATH]\n    rethinkd --install-user-autostart [--enable] [--config PATH] [--dry-run]\n    rethinkd --service-autostart on|off|status [--dry-run]\n\n\
+         OPTIONS:\n    --config PATH              Configuration file (default: $RETHINK_CONFIG, /etc/rethinkd/config.json for root, ~/.config/rethinkd/config.json)\n    --dry-run                  Never invoke iptables; with install flags only print the plan\n    --verbose                  Log API requests to stderr\n    --cleanup                  Remove rethink-root iptables/ip6tables jumps and chains (refuses while a daemon owns the config)\n    --install-system           Install binaries + system service (requires root / pkexec)\n    --install-user-autostart   Configure per-user login autostart (standard mode)\n    --service-autostart MODE   Enable/disable root system service boot autostart (needs root)\n    --enable                   Enable and start the service/autostart\n    --prefix PATH              Install prefix for --install-system (default /usr/local)\n    --version                  Print version and exit"
     );
+}
+
+/// Remove our own firewall jumps/chains. If a live daemon holds the config
+/// lock, refuse so `--cleanup` can never tear down a running instance.
+fn run_cleanup(config_path: &Path, dry_run: bool) -> i32 {
+    let parent_exists = config_path
+        .parent()
+        .map(|p| p.as_os_str().is_empty() || p.exists())
+        .unwrap_or(true);
+    let _lock = if parent_exists {
+        match lock::try_acquire(config_path) {
+            Ok(lock::LockOutcome::Acquired(lock)) => Some(lock),
+            Ok(lock::LockOutcome::Busy(msg)) => {
+                println!("rethinkd: {msg}; firewall left untouched");
+                return 0;
+            }
+            Err(err) => {
+                eprintln!("rethinkd: cleanup lock failed: {err}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    if !dry_run && !Firewall::available() {
+        eprintln!("rethinkd: firewall cleanup needs root or CAP_NET_ADMIN; nothing cleared");
+        return 1;
+    }
+    let store = Arc::new(ConfigStore::new(config_path.to_path_buf(), None));
+    let fw = Firewall::new(store, dry_run);
+    match fw.clear() {
+        Ok(steps) => {
+            if dry_run {
+                println!(
+                    "rethinkd: cleanup plan (dry-run): would remove rethink-root iptables/ip6tables jumps and chains ({} rule steps)",
+                    steps.len()
+                );
+            } else {
+                println!("rethinkd: cleared rethink-root firewall redirects and chains");
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("rethinkd: firewall cleanup failed: {err}");
+            1
+        }
+    }
+}
+
+/// Clear any stale RETHINK_* rules from a previous crash/uninstall. Must only
+/// be called after the per-config instance lock has been acquired.
+fn clear_stale_firewall(config_path: &Path, dry_run: bool) {
+    if !dry_run && !Firewall::available() {
+        return;
+    }
+    let store = Arc::new(ConfigStore::new(config_path.to_path_buf(), None));
+    let fw = Firewall::new(store, dry_run);
+    if let Err(err) = fw.clear() {
+        eprintln!("rethinkd: warning: could not clear stale firewall rules: {err}");
+    }
 }
 
 fn main() {
@@ -47,6 +110,7 @@ fn main() {
     let mut install_system = false;
     let mut install_user = false;
     let mut enable = false;
+    let mut cleanup = false;
     let mut service_autostart: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -89,6 +153,7 @@ fn main() {
             }
             "--dry-run" => dry_run = true,
             "--verbose" => verbose = true,
+            "--cleanup" => cleanup = true,
             "--version" | "-V" => {
                 println!("rethinkd {VERSION}");
                 return;
@@ -154,22 +219,49 @@ fn main() {
         }
     }
     let config_path = config.unwrap_or_else(default_config_path);
+    if cleanup {
+        std::process::exit(run_cleanup(&config_path, dry_run));
+    }
     install_signals();
+
+    let _instance_lock = match lock::try_acquire(&config_path) {
+        Ok(lock::LockOutcome::Acquired(lock)) => lock,
+        Ok(lock::LockOutcome::Busy(msg)) => {
+            eprintln!("rethinkd: {msg}");
+            std::process::exit(1);
+        }
+        Err(err) => {
+            eprintln!("rethinkd: cannot acquire instance lock: {err}");
+            std::process::exit(1);
+        }
+    };
+    // We own the config lock, so any remaining RETHINK_* rules are stale from
+    // a previous crash or uninstall. Remove them before starting listeners.
+    clear_stale_firewall(&config_path, dry_run);
 
     let daemon = Daemon::new(config_path, dry_run, verbose);
     if let Err(err) = daemon.start() {
         eprintln!("rethinkd: failed to start: {err}");
+        daemon.shutdown();
         std::process::exit(1);
     }
     let listen = daemon.cfg.with(|c| c.settings.listen.clone());
     let mut api = match ApiServer::start(daemon.clone(), &listen) {
         Ok(server) => server,
         Err(err) => {
-            eprintln!("rethinkd: cannot start API: {err}");
+            eprintln!(
+                "rethinkd: cannot start API on {listen}: {err}. Another process may be using {listen}; stop it or change settings.listen in {}.",
+                daemon.cfg.path().display()
+            );
             daemon.shutdown();
             std::process::exit(1);
         }
     };
+    if let Err(err) = daemon.apply_firewall_after_start() {
+        eprintln!(
+            "rethinkd: warning: firewall redirects are not active ({err}); DNS/proxy listeners remain available without kernel redirects"
+        );
+    }
     eprintln!("rethinkd {VERSION} → http://{listen}/");
     // Flush stderr so log-based smoke checks see the banner immediately.
     use std::io::Write;

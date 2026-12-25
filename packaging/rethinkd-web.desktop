@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=Rethink Root (Web UI)
+Name=Spectra (Web UI)
 GenericName=DNS Firewall
-Comment=Open the Rethink Root web interface
+Comment=Open the Spectra web interface
 Exec=rethink-root-ui
 TryExec=rethink-root-ui
-Icon=io.github.kusal630.RethinkRoot
+Icon=io.github.kusal630.Spectra
 Terminal=false
 StartupNotify=false
 Categories=Network;Security;Settings;

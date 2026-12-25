@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # rethink-wg-helper — install the pinned userspace WireGuard helper used by
-# Rethink Root's WireGuard .conf import feature.
+# Spectra's WireGuard .conf import feature.
 #
 # WireGuard profiles imported in the app/API/CLI are validated and stored as
 # sanitized wireproxy configs under the daemon's private wireguard directory.
@@ -24,7 +24,7 @@ USAGE:
   rethink-wg-helper uninstall    remove the installed wireproxy helper
   rethink-wg-helper --help
 
-Run `sudo rethink-wg-helper install` once. Rethink Root then imports WireGuard
+Run `sudo rethink-wg-helper install` once. Spectra then imports WireGuard
 .conf files through the API/app/CLI (`rethinkctl proxy-import-wg file.conf`)
 without needing a system WireGuard kernel interface or root for each tunnel.
 EOF

@@ -42,11 +42,11 @@ jobs:
       - name: Validate desktop and AppStream metadata
         run: |
           desktop-file-validate \
-            packaging/io.github.kusal630.RethinkRoot.desktop \
+            packaging/io.github.kusal630.Spectra.desktop \
             packaging/rethinkd-web.desktop \
             packaging/rethinkd.desktop \
-            packaging/flatpak/io.github.kusal630.RethinkRoot.desktop
-          appstreamcli validate --no-net packaging/io.github.kusal630.RethinkRoot.metainfo.xml
+            packaging/flatpak/io.github.kusal630.Spectra.desktop
+          appstreamcli validate --no-net packaging/io.github.kusal630.Spectra.metainfo.xml
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
@@ -100,7 +100,7 @@ jobs:
           Copy-Item README.md, LICENSE, VERSION $stage
           Copy-Item docs/api.md, docs/research-fortinet-bypass.md $stage
           @"
-          Rethink Root $version for Windows x86_64
+          Spectra $version for Windows x86_64
           =========================================
 
           Binaries:
@@ -120,18 +120,18 @@ jobs:
             those features are disabled. Config lives in %APPDATA%\rethinkd.
           "@ | Set-Content -Encoding UTF8 "$stage/WINDOWS-README.txt"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/rethinkd_${version}_windows_x86_64.zip" -Force
-          Get-FileHash "dist/rethinkd_${version}_windows_x86_64.zip" -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLower())  rethinkd_${version}_windows_x86_64.zip" } |
-            Set-Content -Encoding ASCII "dist/rethinkd_${version}_windows_x86_64.zip.sha256"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/spectra_${version}_windows_x86_64.zip" -Force
+          Get-FileHash "dist/spectra_${version}_windows_x86_64.zip" -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  spectra_${version}_windows_x86_64.zip" } |
+            Set-Content -Encoding ASCII "dist/spectra_${version}_windows_x86_64.zip.sha256"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: windows-x86_64
           path: |
-            dist/rethinkd_*_windows_x86_64.zip
-            dist/rethinkd_*_windows_x86_64.zip.sha256
+            dist/spectra_*_windows_x86_64.zip
+            dist/spectra_*_windows_x86_64.zip.sha256
           if-no-files-found: error
 
   macos:
@@ -175,7 +175,7 @@ jobs:
           cp README.md LICENSE VERSION "$STAGE/"
           cp docs/api.md docs/research-fortinet-bypass.md "$STAGE/"
           cat > "$STAGE/MACOS-README.txt" <<EOF
-          Rethink Root ${VERSION} for macOS ${ARCH}
+          Spectra ${VERSION} for macOS ${ARCH}
           =========================================
 
           Binaries:
@@ -195,17 +195,17 @@ jobs:
             those features are disabled. The binaries are not notarized; allow
             them in System Settings > Privacy & Security if Gatekeeper blocks them.
           EOF
-          TARBALL="dist/rethinkd_${VERSION}_macos_${ARCH}.tar.gz"
+          TARBALL="dist/spectra_${VERSION}_macos_${ARCH}.tar.gz"
           tar -czf "$TARBALL" -C "$STAGE" .
-          (cd dist && shasum -a 256 "rethinkd_${VERSION}_macos_${ARCH}.tar.gz" > "rethinkd_${VERSION}_macos_${ARCH}.tar.gz.sha256")
+          (cd dist && shasum -a 256 "spectra_${VERSION}_macos_${ARCH}.tar.gz" > "spectra_${VERSION}_macos_${ARCH}.tar.gz.sha256")
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.runner }}
           path: |
-            dist/rethinkd_*_macos_*.tar.gz
-            dist/rethinkd_*_macos_*.tar.gz.sha256
+            dist/spectra_*_macos_*.tar.gz
+            dist/spectra_*_macos_*.tar.gz.sha256
           if-no-files-found: error
 
   release:
@@ -257,5 +257,5 @@ jobs:
           else
             echo "creating release $TAG"
             gh release create "$TAG" "${files[@]}" --repo "$REPO" \
-              --title "Rethink Root $TAG" --generate-notes
+              --title "Spectra $TAG" --generate-notes
           fi

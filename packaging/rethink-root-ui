@@ -1,5 +1,5 @@
 #!/bin/sh
-# rethink-root-ui — open the Rethink Root web UI (desktop entry + manual use).
+# rethink-root-ui — open the Spectra web UI (desktop entry + manual use).
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -13,8 +13,8 @@ for ctl in /usr/bin/rethinkctl /usr/local/bin/rethinkctl \
     PORT=${ADDR##*:}
     if [ -n "$ADDR" ] && command -v bash >/dev/null 2>&1; then
       if ! bash -c "exec 3<>/dev/tcp/$HOST/$PORT" 2>/dev/null; then
-        MSG="Rethink Root daemon is not running — run: sudo systemctl start rethinkd"
-        command -v notify-send >/dev/null 2>&1 && notify-send "Rethink Root" "$MSG" || true
+        MSG="Spectra daemon is not running — run: sudo systemctl start rethinkd"
+        command -v notify-send >/dev/null 2>&1 && notify-send "Spectra" "$MSG" || true
         echo "$MSG" >&2
         exit 1
       fi
@@ -26,5 +26,5 @@ for ctl in /usr/bin/rethinkctl /usr/local/bin/rethinkctl \
     exit 0
   fi
 done
-echo "rethink-root-ui: rethinkctl not found — install the package or build with 'cargo build --release -p rethinkctl'" >&2
+echo "spectra: rethinkctl not found — install the package or build with 'cargo build --release -p rethinkctl'" >&2
 exit 1

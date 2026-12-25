@@ -13,6 +13,7 @@ use rethink_core::util::euid;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 const UNIT_NAME: &str = "rethinkd.service";
 
@@ -147,23 +148,80 @@ fn existing_system_unit() -> Option<PathBuf> {
     None
 }
 
+fn wait_service_running(timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if system_service_active() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn service_diagnosis() -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(systemctl) = which("systemctl") {
+        if let Ok(out) = Command::new(systemctl)
+            .args(["status", "--no-pager", "--lines=0", UNIT_NAME])
+            .output()
+        {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            for line in text.lines() {
+                let line = line.trim();
+                if line.starts_with("Active:") || line.starts_with("Main PID:") {
+                    lines.push(line.to_string());
+                }
+            }
+        }
+    }
+    if let Some(journalctl) = which("journalctl") {
+        if let Ok(out) = Command::new(journalctl)
+            .args(["-u", UNIT_NAME, "-n", "12", "--no-pager", "-o", "cat"])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let line = line.trim();
+                if !line.is_empty() {
+                    lines.push(line.to_string());
+                }
+            }
+        }
+    }
+    let joined = lines.join("\n");
+    if joined.len() > 900 {
+        let start = joined.len() - 900;
+        format!("…{}", &joined[start..])
+    } else {
+        joined
+    }
+}
+
 fn write_system_unit(bin: &Path, config: &Path) -> Result<PathBuf, String> {
     let unit = format!(
         "[Unit]\n\
-         Description=Rethink Root system-wide DNS firewall and per-app blocker\n\
-         Documentation=https://github.com/kusal630/rethink-root-linux\n\
+         Description=Spectra system-wide DNS firewall and per-app blocker\n\
+         Documentation=https://github.com/kusal630/spectra-linux\n\
          Wants=network-online.target\n\
          After=network-online.target\n\n\
          [Service]\n\
          Type=simple\n\
          Environment=RETHINK_CONFIG={config}\n\
          ExecStart={bin} --config {config}\n\
+         ExecStopPost={bin} --cleanup --config {config}\n\
          Restart=on-failure\n\
          RestartSec=2\n\
+         TimeoutStopSec=15\n\
          CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID\n\
          NoNewPrivileges=true\n\
          ProtectSystem=strict\n\
-         ReadWritePaths=/etc/rethinkd /var/lib/rethinkd\n\
+         ReadWritePaths=/etc/rethinkd /var/lib/rethinkd /run\n\
          ProtectHome=true\n\
          PrivateTmp=true\n\
          LimitNOFILE=4096\n\n\
@@ -192,13 +250,14 @@ fn write_user_unit(bin: &Path, config: &Path) -> Result<PathBuf, String> {
     let path = dir.join(UNIT_NAME);
     let unit = format!(
         "[Unit]\n\
-         Description=Rethink Root daemon (standard mode)\n\n\
+         Description=Spectra daemon (standard mode)\n\n\
          [Service]\n\
          Type=simple\n\
          Environment=RETHINK_CONFIG={config}\n\
          ExecStart={bin} --config {config}\n\
          Restart=on-failure\n\
-         RestartSec=2\n\n\
+         RestartSec=2\n\
+         TimeoutStopSec=15\n\n\
          [Install]\n\
          WantedBy=default.target\n",
         config = config.display(),
@@ -221,8 +280,8 @@ fn write_user_autostart_desktop(bin: &Path, config: &Path) -> Result<PathBuf, St
     let body = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
-         Name=Rethink Root Daemon (standard mode)\n\
-         Comment=Start the Rethink Root daemon as your user at login\n\
+         Name=Spectra Daemon (standard mode)\n\
+         Comment=Start the Spectra daemon as your user at login\n\
          Exec={bin} --config {config}\n\
          Terminal=false\n\
          NoDisplay=true\n\
@@ -385,6 +444,24 @@ pub fn install_system(enable: bool, plan_only: bool) -> i32 {
                         .output();
                     match restart {
                         Ok(r) if r.status.success() => {
+                            // Type=simple reports "started" before the daemon
+                            // finishes binding its ports. Wait briefly and
+                            // verify it stayed up so a port conflict is shown
+                            // clearly instead of silently looping in systemd.
+                            std::thread::sleep(Duration::from_millis(700));
+                            if !wait_service_running(Duration::from_secs(4)) {
+                                let diag = service_diagnosis();
+                                eprintln!(
+                                    "rethinkd: root service {UNIT_NAME} did not stay running after restart."
+                                );
+                                if !diag.is_empty() {
+                                    eprintln!("{diag}");
+                                }
+                                eprintln!(
+                                    "rethinkd: fix the reported endpoint/port issue, then run Start / repair root service (or `sudo systemctl restart {UNIT_NAME}`)."
+                                );
+                                return 1;
+                            }
                             if let Some((_, _, Some(home))) = invoking_user() {
                                 let _ = Command::new(&systemctl)
                                     .args(["--user", "disable", "--now", UNIT_NAME])
@@ -543,6 +620,14 @@ pub fn set_system_service_autostart(enable: bool, plan_only: bool) -> Result<Str
                 .map_err(|e| format!("systemctl start: {e}"))?;
             if !start.status.success() {
                 return Err(format!("systemctl start failed: {}", String::from_utf8_lossy(&start.stderr).trim()));
+            }
+            std::thread::sleep(Duration::from_millis(700));
+            if !wait_service_running(Duration::from_secs(4)) {
+                let diag = service_diagnosis();
+                return Err(format!(
+                    "root service started but is not running{}",
+                    if diag.is_empty() { String::new() } else { format!(":\n{diag}") }
+                ));
             }
         }
         Ok("root service rethinkd.service enabled and running (starts at every boot)".into())

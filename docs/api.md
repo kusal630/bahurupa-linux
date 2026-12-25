@@ -1,4 +1,4 @@
-# rethinkd HTTP API contract (v0.4)
+# rethinkd HTTP API contract (v0.5)
 
 Base URL: `http://127.0.0.1:8777` (configurable). All API routes are JSON.
 
@@ -17,13 +17,13 @@ Errors everywhere else: `{"error": "<message>"}` with 4xx/5xx.
 ## Endpoints
 
 ### GET /api/session
-`{"authed": true|false, "version": "0.4.0"}` — no auth required; lets the UI decide
+`{"authed": true|false, "version": "0.5.0"}` — no auth required; lets the UI decide
 whether to show the token screen.
 
 ### GET /api/status
 ```json
 {
-  "authed": true, "version": "0.4.0", "uptime_s": 1234,
+  "authed": true, "version": "0.5.0", "uptime_s": 1234,
   "protected": true, "mode": "both",
   "privileged": false, "limited": true, "admin_available": false,
   "dry_run": true, "platform": "linux",
@@ -327,7 +327,7 @@ Unknown mode → `400`.
 ```json
 {"theme":"dark","start_protected":true,"log_level":"info",
  "listen":"127.0.0.1:8777","token_hint":"a1b2c3d4",
- "version":"0.4.0","uptime_s":120,"dry_run":false}
+ "version":"0.5.0","uptime_s":120,"dry_run":false}
 ```
 * `POST /api/settings` → `{"ok":true}`
 

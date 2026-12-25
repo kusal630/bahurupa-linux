@@ -420,16 +420,21 @@ impl RethinkApp {
             self.toast("Requesting administrator permission…", true);
         }
         std::thread::spawn(move || {
-            let result = elevate_and_start(auto);
-            save_root_decision(if result.0 { "granted" } else { "declined" });
-            let _ = tx.send(result);
+            let (ok, decision, message) = elevate_and_start(auto);
+            if !decision.is_empty() {
+                save_root_decision(decision);
+            }
+            let _ = tx.send((ok, message));
             ctx.request_repaint();
         });
     }
 
     fn start_standard_daemon(&mut self) {
         match spawn_standard_daemon() {
-            Ok(()) => self.toast("Starting daemon in standard mode…", true),
+            Ok(()) => {
+                self.toast("Started daemon in standard mode…", true);
+                self.refresh();
+            }
             Err(e) => self.toast(format!("Could not start daemon: {e}"), false),
         }
     }
@@ -1687,14 +1692,12 @@ fn configure_user_autostart(enable: bool) -> (bool, String) {
         .arg("--install-user-autostart")
         .arg("--config")
         .arg(&cfg)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdin(std::process::Stdio::null());
     if enable {
         command.arg("--enable");
     }
-    match command.status() {
-        Ok(st) if st.success() => (
+    match command.output() {
+        Ok(out) if out.status.success() => (
             true,
             if enable {
                 format!("Standard-mode login autostart enabled ({})", cfg.display())
@@ -1702,14 +1705,19 @@ fn configure_user_autostart(enable: bool) -> (bool, String) {
                 "Standard-mode login autostart disabled".into()
             },
         ),
-        Ok(_) => (
-            false,
-            if enable {
-                "Could not enable standard-mode login autostart".into()
-            } else {
-                "Could not disable standard-mode login autostart".into()
-            },
-        ),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            (
+                false,
+                format!(
+                    "Could not {} standard-mode login autostart{}",
+                    if enable { "enable" } else { "disable" },
+                    if detail.is_empty() { String::new() } else { format!(": {detail}") }
+                ),
+            )
+        }
         Err(e) => (
             false,
             format!(
@@ -1775,9 +1783,141 @@ fn which_in_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&paths).map(|dir| dir.join(name)).find(|p| p.is_file())
 }
 
+fn user_daemon_log_path() -> PathBuf {
+    user_config_base().join("rethinkd").join("daemon.log")
+}
+
+/// Last meaningful lines from the standard-mode daemon stderr log, used both
+/// for start-failure toasts and the offline banner.
+fn daemon_log_tail(max_lines: usize) -> String {
+    let text = match std::fs::read_to_string(user_daemon_log_path()) {
+        Ok(text) => text,
+        Err(_) => return String::new(),
+    };
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect();
+    if lines.len() > max_lines {
+        lines = lines.split_off(lines.len() - max_lines);
+    }
+    let mut joined = lines.join(" | ");
+    let count = joined.chars().count();
+    if count > 600 {
+        joined = joined.chars().skip(count - 600).collect();
+    }
+    joined
+}
+
+fn daemon_log_hint() -> Option<String> {
+    let tail = daemon_log_tail(2);
+    if tail.is_empty() { None } else { Some(tail) }
+}
+
+fn last_nonempty_lines(text: &str, max_lines: usize) -> String {
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect();
+    if lines.len() > max_lines {
+        lines = lines.split_off(lines.len() - max_lines);
+    }
+    let mut joined = lines.join(" | ");
+    let count = joined.chars().count();
+    if count > 500 {
+        joined = joined.chars().skip(count - 500).collect();
+    }
+    joined
+}
+
+fn listen_socket_addr() -> Option<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let raw = rethink_core::client::listen_addr();
+    let raw = raw.trim().trim_start_matches("http://").trim_start_matches("https://");
+    raw.to_socket_addrs().ok().and_then(|mut addrs| addrs.next())
+}
+
+fn daemon_reachable() -> bool {
+    let Some(addr) = listen_socket_addr() else { return false };
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+}
+
+fn wait_daemon_reachable(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if daemon_reachable() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+}
+
+fn start_standard_with_autostart(bin: &std::path::Path, cfg: &std::path::Path) -> Result<(), String> {
+    use std::process::Command;
+    if let Some(parent) = cfg.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let helper = Command::new(bin)
+        .arg("--install-user-autostart")
+        .arg("--enable")
+        .arg("--config")
+        .arg(cfg)
+        .stdin(std::process::Stdio::null())
+        .output();
+    let mut helper_detail = String::new();
+    match helper {
+        Ok(out) if !out.status.success() => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !err.is_empty() { err } else { stdout };
+            if !detail.is_empty() {
+                helper_detail = format!(" (autostart helper: {detail})");
+            }
+        }
+        Err(err) => helper_detail = format!(" (autostart helper failed to run: {err})"),
+        _ => {}
+    }
+    // `--install-user-autostart --enable` starts the daemon through systemd
+    // when available. Give it a moment, then fall back to a direct spawn with
+    // captured stderr so port/lock errors are surfaced instead of swallowed.
+    if wait_daemon_reachable(Duration::from_millis(1200)) {
+        return Ok(());
+    }
+    match spawn_standard_daemon() {
+        Ok(()) => {
+            if wait_daemon_reachable(Duration::from_millis(2500)) {
+                Ok(())
+            } else {
+                let tail = daemon_log_tail(3);
+                Err(format!(
+                    "the daemon started but its API is not reachable yet{}{}",
+                    if tail.is_empty() { String::new() } else { format!(": {tail}") },
+                    helper_detail
+                ))
+            }
+        }
+        Err(err) => {
+            if wait_daemon_reachable(Duration::from_millis(800)) {
+                Ok(())
+            } else {
+                Err(format!("{err}{helper_detail}"))
+            }
+        }
+    }
+}
+
 /// Request administrator permission through pkexec; on decline or failure start
 /// an unprivileged daemon so the app remains usable in standard mode.
-fn elevate_and_start(_auto: bool) -> (bool, String) {
+/// Returns `(success, root_prompt_decision, message)` where `root_prompt_decision`
+/// is `"granted"`, `"declined"` or empty when no administrator prompt occurred.
+fn elevate_and_start(_auto: bool) -> (bool, &'static str, String) {
     let exe = std::env::current_exe().ok();
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(path) = std::env::var("RETHINK_RETHINKD") {
@@ -1794,43 +1934,11 @@ fn elevate_and_start(_auto: bool) -> (bool, String) {
     let Some(bin) = candidates.into_iter().find(|p| p.is_file()) else {
         return (
             false,
+            "",
             "Could not find the rethinkd binary — install the package or add it to PATH".into(),
         );
     };
 
-    // 1) Privileged install: pkexec asks the desktop polkit agent for approval.
-    let privileged = std::process::Command::new("pkexec")
-        .arg(&bin)
-        .arg("--install-system")
-        .arg("--enable")
-        .stdin(std::process::Stdio::null())
-        .output();
-    match privileged {
-        Ok(out) if out.status.success() => {
-            return (
-                true,
-                "Administrator permission granted — system service installed and started".into(),
-            );
-        }
-        Ok(out) => {
-            // Dismissed or denied: fall through to user-mode startup.
-            let _ = out;
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // pkexec not installed: fall through to standard mode.
-        }
-        Err(_) => {}
-    }
-
-    if system_service_installed() {
-        return (
-            false,
-            "Administrator permission was not granted — the root service rethinkd is already installed; start it from Configure or with `sudo systemctl start rethinkd` (it starts automatically at every login without asking again)".into(),
-        );
-    }
-
-    // 2) Standard mode: configure per-user login autostart and start the
-    // daemon as the current user (no firewall, no port 53).
     let cfg = if let Ok(path) = std::env::var("RETHINK_CONFIG") {
         if !path.trim().is_empty() {
             PathBuf::from(path)
@@ -1840,41 +1948,146 @@ fn elevate_and_start(_auto: bool) -> (bool, String) {
     } else {
         default_user_config()
     };
-    if let Some(parent) = cfg.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    use std::process::{Command, Stdio};
-    let helper = Command::new(&bin)
-        .arg("--install-user-autostart")
+
+    // 1) Privileged install/repair: pkexec asks the desktop polkit agent once.
+    let privileged = std::process::Command::new("pkexec")
+        .arg(&bin)
+        .arg("--install-system")
         .arg("--enable")
-        .arg("--config")
-        .arg(&cfg)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if matches!(helper, Ok(st) if st.success()) {
-        return (
-            false,
-            "Administrator permission not granted — running in standard mode with autostart at login (firewall and port 53 need admin rights)".into(),
-        );
-    }
-    match Command::new(&bin)
-        .arg("--config")
-        .arg(&cfg)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(_) => (
-            false,
-            "Administrator permission not granted — running in standard mode (firewall and port 53 need admin rights)".into(),
-        ),
-        Err(err) => (
-            false,
-            format!("Administrator permission not granted and standard daemon could not start: {err}"),
-        ),
+        .stdin(std::process::Stdio::null())
+        .output();
+    match privileged {
+        Ok(out) if out.status.success() => {
+            if system_service_active() {
+                return (
+                    true,
+                    "granted",
+                    "Administrator permission granted — root service installed, restarted and running".into(),
+                );
+            }
+            let detail = last_nonempty_lines(
+                &format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                3,
+            );
+            let root_err = if detail.is_empty() {
+                "the root service did not stay active".to_string()
+            } else {
+                format!("the root service did not stay active: {detail}")
+            };
+            match start_standard_with_autostart(&bin, &cfg) {
+                Ok(()) => (
+                    false,
+                    "granted",
+                    format!(
+                        "Administrator permission granted, but {root_err}. Running in standard mode instead (firewall and port 53 need root)."
+                    ),
+                ),
+                Err(std_err) => (
+                    false,
+                    "granted",
+                    format!(
+                        "Administrator permission granted, but {root_err}. Standard mode also could not start: {std_err}"
+                    ),
+                ),
+            }
+        }
+        Ok(out) => {
+            if system_service_active() {
+                return (
+                    true,
+                    "granted",
+                    "Root service is already running".into(),
+                );
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            let combined = format!("{stdout}{stderr}");
+            let permission_granted = combined.contains("rethinkd:")
+                || combined.contains("root service rethinkd.service")
+                || combined.contains("did not stay running")
+                || combined.contains("systemctl");
+            let detail = last_nonempty_lines(&combined, 3);
+            if permission_granted {
+                // Admin auth succeeded but the service failed (for example a
+                // port conflict or broken unit). Keep the granted decision so
+                // we do not re-prompt at every launch; surface the real error
+                // and try standard-mode fallback.
+                match start_standard_with_autostart(&bin, &cfg) {
+                    Ok(()) => (
+                        false,
+                        "granted",
+                        format!(
+                            "Administrator permission was granted, but the root service failed to start{}. Started in standard mode instead (limited: no firewall or port-53 hijack).",
+                            if detail.is_empty() { String::new() } else { format!(": {detail}") }
+                        ),
+                    ),
+                    Err(std_err) => (
+                        false,
+                        "granted",
+                        format!(
+                            "Administrator permission was granted, but the root service failed to start{} and standard mode could not start: {std_err}",
+                            if detail.is_empty() { String::new() } else { format!(": {detail}") }
+                        ),
+                    ),
+                }
+            } else {
+                // Dismissed/denied prompt or pkexec error: standard fallback.
+                match start_standard_with_autostart(&bin, &cfg) {
+                    Ok(()) => (
+                        false,
+                        "declined",
+                        format!(
+                            "Administrator permission was not granted{} — started in standard mode (limited: no firewall or port-53 hijack).",
+                            if detail.is_empty() { String::new() } else { format!(" ({detail})") }
+                        ),
+                    ),
+                    Err(std_err) => (
+                        false,
+                        "declined",
+                        format!(
+                            "Administrator permission was not granted{} and standard mode could not start: {std_err}",
+                            if detail.is_empty() { String::new() } else { format!(" ({detail})") }
+                        ),
+                    ),
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match start_standard_with_autostart(&bin, &cfg) {
+                Ok(()) => (
+                    false,
+                    "declined",
+                    "Administrator helper pkexec/polkit is not available — started in standard mode (limited: no firewall or port-53 hijack).".into(),
+                ),
+                Err(std_err) => (
+                    false,
+                    "declined",
+                    format!(
+                        "Administrator helper pkexec/polkit is not available and standard mode could not start: {std_err}"
+                    ),
+                ),
+            }
+        }
+        Err(err) => match start_standard_with_autostart(&bin, &cfg) {
+            Ok(()) => (
+                false,
+                "declined",
+                format!(
+                    "Could not launch the administrator prompt ({err}) — started in standard mode (limited: no firewall or port-53 hijack)."
+                ),
+            ),
+            Err(std_err) => (
+                false,
+                "declined",
+                format!(
+                    "Could not launch the administrator prompt ({err}) and standard mode could not start: {std_err}"
+                ),
+            ),
+        },
     }
 }
 
@@ -1898,6 +2111,9 @@ fn find_rethinkd() -> Option<PathBuf> {
 }
 
 fn spawn_standard_daemon() -> Result<(), String> {
+    if daemon_reachable() {
+        return Ok(());
+    }
     let bin = find_rethinkd().ok_or_else(|| "rethinkd binary not found".to_string())?;
     let cfg = if let Ok(path) = std::env::var("RETHINK_CONFIG") {
         if !path.trim().is_empty() { PathBuf::from(path) } else { default_user_config() }
@@ -1907,16 +2123,53 @@ fn spawn_standard_daemon() -> Result<(), String> {
     if let Some(parent) = cfg.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let log_path = user_daemon_log_path();
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let log = std::fs::File::create(&log_path)
+        .map_err(|e| format!("cannot create daemon log {}: {e}", log_path.display()))?;
+    let log_child = log
+        .try_clone()
+        .map_err(|e| format!("cannot open daemon log {}: {e}", log_path.display()))?;
     use std::process::{Command, Stdio};
-    Command::new(&bin)
+    let mut child = Command::new(&bin)
         .arg("--config")
         .arg(&cfg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(log_child))
         .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // Catch immediate exits (port already in use, duplicate instance, bad
+    // config) and show the real daemon error instead of a silent spinner.
+    let deadline = Instant::now() + Duration::from_millis(800);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let tail = daemon_log_tail(3);
+                return Err(if tail.is_empty() {
+                    format!(
+                        "rethinkd exited immediately ({status}); see {}",
+                        log_path.display()
+                    )
+                } else {
+                    tail
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(70));
+            }
+            Err(err) => return Err(format!("wait for rethinkd: {err}")),
+        }
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 impl eframe::App for RethinkApp {
@@ -1970,19 +2223,11 @@ impl eframe::App for RethinkApp {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), Sense::hover());
-                        let logo_radius = CornerRadius::same(theme::RADIUS_MD);
-                        ui.painter().rect_filled(logo_rect, logo_radius, p.accent_soft);
-                        ui.painter().rect_stroke(
-                            logo_rect,
-                            logo_radius,
-                            Stroke::new(1.0, alpha(p.accent, 90)),
-                            StrokeKind::Inside,
-                        );
-                        icons::draw_icon(&ui.painter_at(logo_rect), logo_rect.shrink(8.0), Icon::Logo, p.accent);
+                        icons::draw_brand_logo(&ui.painter_at(logo_rect), logo_rect);
                         ui.add_space(2.0);
                         ui.vertical(|ui| {
                             ui.add_space(3.0);
-                            ui.label(RichText::new("Rethink Root").size(16.0).strong().color(p.text));
+                            ui.label(RichText::new("Spectra").size(16.0).strong().color(p.text));
                             ui.label(
                                 RichText::new(format!("Version {} · Rust", self.snapshot.version()))
                                     .size(10.5)
@@ -2117,18 +2362,10 @@ impl eframe::App for RethinkApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::hover());
-                            let logo_r = CornerRadius::same(theme::RADIUS_SM);
-                            ui.painter().rect_filled(logo_rect, logo_r, p.accent_soft);
-                            ui.painter().rect_stroke(
-                                logo_rect,
-                                logo_r,
-                                Stroke::new(1.0, alpha(p.accent, 80)),
-                                StrokeKind::Inside,
-                            );
-                            icons::draw_icon(&ui.painter_at(logo_rect), logo_rect.shrink(5.5), Icon::Logo, p.accent);
+                            icons::draw_brand_logo(&ui.painter_at(logo_rect), logo_rect);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("Rethink Root").size(13.5).strong().color(p.text),
+                                    RichText::new("Spectra").size(13.5).strong().color(p.text),
                                 )
                                 .truncate(),
                             );
@@ -2156,15 +2393,7 @@ impl eframe::App for RethinkApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
-                            let logo_r = CornerRadius::same(theme::RADIUS_SM);
-                            ui.painter().rect_filled(logo_rect, logo_r, p.accent_soft);
-                            ui.painter().rect_stroke(
-                                logo_rect,
-                                logo_r,
-                                Stroke::new(1.0, alpha(p.accent, 80)),
-                                StrokeKind::Inside,
-                            );
-                            icons::draw_icon(&ui.painter_at(logo_rect), logo_rect.shrink(6.0), Icon::Logo, p.accent);
+                            icons::draw_brand_logo(&ui.painter_at(logo_rect), logo_rect);
                             ui.add_space(2.0);
                             // All nine tabs fit in one row at this width.
                             let avail = (ui.available_width() - 74.0).max(60.0);
@@ -2255,18 +2484,28 @@ impl eframe::App for RethinkApp {
                 ui.add_space(10.0);
                 if !self.snapshot.connected {
                     let mut action = None;
+                    let admin_label = if system_service_installed() && !system_service_active() {
+                        "Start / repair root service"
+                    } else {
+                        "Start / grant admin"
+                    };
+                    let log_hint = if self.auto_started && !self.elevating {
+                        daemon_log_hint()
+                    } else {
+                        None
+                    };
                     quote_box(ui, if self.elevating { p.accent } else { p.warn }, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             if self.elevating {
                                 ui.spinner();
                                 ui.label(
-                                    RichText::new("Waiting for administrator permission — approve the system prompt to enable firewall and port 53.")
+                                    RichText::new("Waiting for administrator permission — approve the system prompt to start the root service and enable firewall and port 53.")
                                         .color(p.accent)
                                         .size(12.5),
                                 );
                             } else if self.auto_started {
                                 ui.label(
-                                    RichText::new("Daemon is not reachable yet. It may still be starting, or you can start it in standard mode.")
+                                    RichText::new("Daemon is not reachable yet. It may still be starting, or you can start/repair the root service or start standard mode below.")
                                         .color(p.warn)
                                         .size(12.5),
                                 );
@@ -2281,7 +2520,7 @@ impl eframe::App for RethinkApp {
                                 );
                             }
                             if !self.elevating {
-                                if ui.add(secondary_button("Start / grant admin")).clicked() {
+                                if ui.add(secondary_button(admin_label)).clicked() {
                                     action = Some(());
                                 }
                                 if ui
@@ -2293,6 +2532,14 @@ impl eframe::App for RethinkApp {
                                 }
                             }
                         });
+                        if let Some(hint) = log_hint {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("Last daemon error: {hint}"))
+                                    .size(11.5)
+                                    .color(p.warn),
+                            );
+                        }
                     });
                     if action.is_some() {
                         self.auto_started = true;
@@ -5997,13 +6244,12 @@ impl RethinkApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let (logo, _) = ui.allocate_exact_size(egui::vec2(54.0, 54.0), Sense::hover());
-                    ui.painter().rect_filled(logo, CornerRadius::same(15), alpha(p.accent, 34));
-                    icons::draw_icon(&ui.painter_at(logo), logo.shrink(14.0), Icon::Logo, p.accent);
+                    icons::draw_brand_logo(&ui.painter_at(logo), logo);
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Rethink Root — Rust edition").size(18.0).strong().color(p.text));
+                        ui.label(RichText::new("Spectra — Rust edition").size(18.0).strong().color(p.text));
                         ui.label(
-                            RichText::new("System-wide DNS firewall, per-app blocker, transparent proxy and Fortinet-bypass toolkit — modelled after the RethinkDNS Android app.")
+                            RichText::new("System-wide DNS firewall, per-app blocker, transparent proxy and encrypted-DNS bypass toolkit — inspired by modern Android DNS firewall apps.")
                                 .color(p.dim)
                                 .size(12.5),
                         );

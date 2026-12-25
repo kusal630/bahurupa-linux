@@ -333,6 +333,10 @@ pub struct Firewall {
     lock: Mutex<()>,
     last_error: Mutex<Option<String>>,
     applied: Mutex<bool>,
+    /// Whether the daemon's local DNS and proxy listeners are actually bound.
+    /// Redirects are only installed for listeners that can receive traffic, so
+    /// a bind failure can never blackhole the machine.
+    listeners: Mutex<(bool, bool)>,
     iptables: String,
     ip6tables: String,
 }
@@ -345,9 +349,25 @@ impl Firewall {
             lock: Mutex::new(()),
             last_error: Mutex::new(None),
             applied: Mutex::new(false),
+            listeners: Mutex::new((true, true)),
             iptables: find_binary("iptables"),
             ip6tables: find_binary("ip6tables"),
         }
+    }
+
+    /// Tell the firewall whether the daemon's DNS and transparent-proxy
+    /// listeners are currently bound. `false` keeps the corresponding jump
+    /// removed even when the config asks for it.
+    pub fn set_listener_ready(&self, dns_ready: bool, proxy_ready: bool) {
+        *self.listeners.lock().unwrap() = (dns_ready, proxy_ready);
+    }
+
+    pub fn set_dns_listener_ready(&self, ready: bool) {
+        self.listeners.lock().unwrap().0 = ready;
+    }
+
+    pub fn set_proxy_listener_ready(&self, ready: bool) {
+        self.listeners.lock().unwrap().1 = ready;
     }
 
     pub fn available() -> bool {
@@ -458,9 +478,26 @@ impl Firewall {
             *self.last_error.lock().unwrap() = Some(NON_LINUX_FIREWALL.into());
             return Err(NON_LINUX_FIREWALL.into());
         }
+        match self.apply_unlocked() {
+            Ok(executed) => Ok(executed),
+            Err(err) => {
+                // Never leave a partially-installed redirect behind: if any
+                // rule failed, remove all of our own jumps/chains immediately
+                // so traffic falls back to the direct path instead of a dead
+                // listener.
+                let _ = self.clear_unlocked();
+                *self.last_error.lock().unwrap() = Some(err.clone());
+                *self.applied.lock().unwrap() = false;
+                Err(err)
+            }
+        }
+    }
+
+    fn apply_unlocked(&self) -> Result<Vec<Vec<String>>, String> {
         let mut executed = Vec::new();
         let own_uid = euid();
         let conf = self.cfg.snapshot();
+        let (dns_ready, proxy_ready) = *self.listeners.lock().unwrap();
 
         for binary in [&self.iptables, &self.ip6tables] {
             executed.extend(self.run_all(Self::chain_argv(binary, "filter"))?);
@@ -500,7 +537,7 @@ impl Firewall {
         }
 
         let dns_port = listen_port(&conf.dns.listen, 5300);
-        let hijack = conf.dns.hijack && conf.dns.enabled;
+        let hijack = conf.dns.hijack && conf.dns.enabled && dns_ready;
         for binary in [&self.iptables, &self.ip6tables] {
             let family = family_of(binary);
             if hijack {
@@ -517,7 +554,7 @@ impl Firewall {
                 executed.extend(self.set_jump(binary, "nat", CHAIN_DNS, false)?);
             }
 
-            if conf.proxy.enabled && conf.proxy.listen_port() != 0 {
+            if conf.proxy.enabled && conf.proxy.listen_port() != 0 && proxy_ready {
                 for rule in proxy_rules(
                     conf.proxy.listen_port(),
                     own_uid,
@@ -542,21 +579,59 @@ impl Firewall {
         Ok(executed)
     }
 
-    pub fn clear(&self) -> Result<Vec<Vec<String>>, String> {
-        let _guard = self.lock.lock().unwrap();
-        let mut executed = self.remove_jumps()?;
+    fn clear_unlocked(&self) -> Result<Vec<Vec<String>>, String> {
+        let mut executed = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        // Remove every jump first, even if one binary/table fails, so a single
+        // iptables error never leaves the remaining family redirected.
         for binary in [&self.iptables, &self.ip6tables] {
             for (table, chain) in [("filter", CHAIN_APPS), ("nat", CHAIN_DNS), ("nat", CHAIN_PROXY)] {
-                let argv = vec![
+                for _ in 0..4 {
+                    let check = Self::jump_check(binary, table, chain);
+                    if self.run(&check).0 != 0 {
+                        break;
+                    }
+                    match self.run_all(vec![Self::jump_change(binary, table, chain, "-D")]) {
+                        Ok(steps) => executed.extend(steps),
+                        Err(err) => {
+                            errors.push(err);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Flush and delete our own chains; deleting them makes a later
+        // startup/cleanup start from a truly clean table.
+        for binary in [&self.iptables, &self.ip6tables] {
+            for (table, chain) in [("filter", CHAIN_APPS), ("nat", CHAIN_DNS), ("nat", CHAIN_PROXY)] {
+                let flush = vec![
                     binary.clone(), "-w".into(), "-t".into(), table.into(), "-F".into(), chain.into(),
                 ];
-                // ignore missing chains
-                let _ = self.run_all(vec![argv]);
-                executed.push(vec![]);
+                match self.run_all(vec![flush]) {
+                    Ok(steps) => executed.extend(steps),
+                    Err(err) => errors.push(err),
+                }
+                let delete = vec![
+                    binary.clone(), "-w".into(), "-t".into(), table.into(), "-X".into(), chain.into(),
+                ];
+                match self.run_all(vec![delete]) {
+                    Ok(steps) => executed.extend(steps),
+                    Err(err) => errors.push(err),
+                }
             }
         }
         *self.applied.lock().unwrap() = false;
-        Ok(executed)
+        if errors.is_empty() {
+            Ok(executed)
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    pub fn clear(&self) -> Result<Vec<Vec<String>>, String> {
+        let _guard = self.lock.lock().unwrap();
+        self.clear_unlocked()
     }
 
     pub fn counters(&self) -> HashMap<u32, (u64, u64)> {
@@ -613,6 +688,9 @@ fn ignorable(argv: &[String], stderr: &str) -> bool {
         return true;
     }
     if has("-F") && text.contains("no chain") {
+        return true;
+    }
+    if has("-X") && (text.contains("no chain") || text.contains("does not exist")) {
         return true;
     }
     false

@@ -17,7 +17,6 @@ pub enum Icon {
     Stats,
     Configure,
     About,
-    Logo,
     ShieldCheck,
     ShieldAlert,
     Refresh,
@@ -132,32 +131,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             dot(12.0, 7.6, 1.3);
             line(vec![(12.0, 11.2), (12.0, 17.2)]);
         }
-        Icon::Logo => {
-            // Shield + branching root network mark (matches the app icon).
-            closed(vec![
-                (12.0, 2.8),
-                (19.4, 5.5),
-                (19.4, 11.2),
-                (17.8, 15.4),
-                (14.9, 18.5),
-                (12.0, 21.0),
-                (9.1, 18.5),
-                (6.2, 15.4),
-                (4.6, 11.2),
-                (4.6, 5.5),
-            ]);
-            line(vec![(12.0, 8.2), (12.0, 15.0)]);
-            line(vec![(12.0, 11.6), (8.8, 14.6)]);
-            line(vec![(12.0, 11.6), (15.2, 14.6)]);
-            line(vec![(12.0, 15.0), (8.8, 18.0)]);
-            line(vec![(12.0, 15.0), (15.2, 18.0)]);
-            dot(12.0, 8.2, 1.5);
-            dot(12.0, 15.0, 1.25);
-            dot(8.8, 14.6, 1.0);
-            dot(15.2, 14.6, 1.0);
-            dot(8.8, 18.0, 1.0);
-            dot(15.2, 18.0, 1.0);
-        }
         Icon::ShieldCheck => {
             closed(vec![
                 (12.0, 2.8),
@@ -227,39 +200,63 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let _ = thin;
 }
 
+/// Paint the colorful Spectra brand mark: a glossy glass prism splitting a
+/// white beam into a spectrum, inside a deep indigo rounded tile.
+pub fn draw_brand_logo(painter: &Painter, rect: Rect) {
+    let side = rect.width().min(rect.height());
+    let tile = Rect::from_center_size(rect.center(), egui::vec2(side, side));
+    let radius = CornerRadius::same((side * 0.22).round().clamp(5.0, 18.0) as u8);
+    painter.rect_filled(tile, radius, Color32::from_rgb(0x17, 0x0b, 0x3a));
+    let p = painter.with_clip_rect(tile);
+    let c = |x: f32, y: f32| egui::pos2(tile.left() + x * side, tile.top() + y * side);
+    // Ambient magenta / cyan glows.
+    p.circle_filled(c(0.22, 0.22), side * 0.5, Color32::from_rgba_unmultiplied(255, 79, 216, 42));
+    p.circle_filled(c(0.86, 0.8), side * 0.48, Color32::from_rgba_unmultiplied(34, 211, 238, 40));
+    // Spectrum fan from the prism's right face.
+    let rays: [(Color32, f32, f32); 7] = [
+        (Color32::from_rgb(255, 77, 109), 0.48, 0.27),
+        (Color32::from_rgb(255, 159, 67), 0.50, 0.38),
+        (Color32::from_rgb(250, 204, 21), 0.51, 0.48),
+        (Color32::from_rgb(74, 222, 128), 0.52, 0.58),
+        (Color32::from_rgb(34, 211, 238), 0.53, 0.68),
+        (Color32::from_rgb(129, 140, 248), 0.54, 0.78),
+        (Color32::from_rgb(192, 132, 252), 0.55, 0.88),
+    ];
+    for (color, x1, y1) in rays {
+        p.line_segment(
+            [c(0.58, 0.58), c(x1 + 0.44, y1)],
+            Stroke::new((side * 0.05).max(1.4), color),
+        );
+    }
+    // Glass prism faces.
+    let apex = c(0.51, 0.24);
+    let left = c(0.25, 0.66);
+    let right = c(0.78, 0.66);
+    let mid = c(0.51, 0.60);
+    p.add(Shape::convex_polygon(
+        vec![apex, mid, left],
+        Color32::from_rgba_unmultiplied(125, 211, 252, 150),
+        Stroke::new((side * 0.035).max(1.0), Color32::from_rgb(224, 251, 255)),
+    ));
+    p.add(Shape::convex_polygon(
+        vec![apex, right, mid],
+        Color32::from_rgba_unmultiplied(244, 114, 182, 150),
+        Stroke::new((side * 0.035).max(1.0), Color32::from_rgb(255, 226, 244)),
+    ));
+    // White refractive highlight.
+    p.line_segment(
+        [c(0.50, 0.30), c(0.37, 0.55)],
+        Stroke::new((side * 0.035).max(1.0), Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
+    );
+    p.circle_filled(c(0.43, 0.44), side * 0.025, Color32::from_white_alpha(220));
+}
 
-/// A 96x96 procedural application icon (shield + branching root network)
-/// for the window and task switcher. Avoiding a PNG crate dependency keeps
-/// the binary small while matching the SVG brand mark in packaging/icons.
+/// A 96x96 procedural application icon (prism + spectrum) for the window and
+/// task switcher. Avoiding a PNG crate dependency keeps the binary small while
+/// matching the SVG brand mark in packaging/icons.
 pub fn window_icon() -> egui::IconData {
     const N: usize = 96;
     let mut rgba = vec![0u8; N * N * 4];
-    // Shield polygon in normalized [-1,1] coordinates.
-    let shield: [(f32, f32); 10] = [
-        (0.0, -0.72),
-        (0.62, -0.50),
-        (0.62, -0.06),
-        (0.55, 0.23),
-        (0.32, 0.48),
-        (0.0, 0.72),
-        (-0.32, 0.48),
-        (-0.55, 0.23),
-        (-0.62, -0.06),
-        (-0.62, -0.50),
-    ];
-    let inside_poly = |x: f32, y: f32| -> bool {
-        let mut inside = false;
-        let mut j = shield.len() - 1;
-        for i in 0..shield.len() {
-            let (xi, yi) = shield[i];
-            let (xj, yj) = shield[j];
-            if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
-                inside = !inside;
-            }
-            j = i;
-        }
-        inside
-    };
     let seg_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
         let vx = bx - ax;
         let vy = by - ay;
@@ -268,37 +265,50 @@ pub fn window_icon() -> egui::IconData {
         let t = ((wx * vx + wy * vy) / (vx * vx + vy * vy).max(1e-6)).clamp(0.0, 1.0);
         ((px - (ax + t * vx)).powi(2) + (py - (ay + t * vy)).powi(2)).sqrt()
     };
-    let lines: [((f32, f32), (f32, f32)); 5] = [
-        ((0.0, -0.24), (0.0, 0.22)),
-        ((0.0, -0.04), (-0.26, 0.20)),
-        ((0.0, -0.04), (0.26, 0.20)),
-        ((0.0, 0.22), (-0.26, 0.45)),
-        ((0.0, 0.22), (0.26, 0.45)),
+    let inside_tri = |x: f32, y: f32, tri: &[(f32, f32); 3]| -> bool {
+        let s = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| {
+            (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+        };
+        let d1 = s(tri[0], tri[1], (x, y));
+        let d2 = s(tri[1], tri[2], (x, y));
+        let d3 = s(tri[2], tri[0], (x, y));
+        let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+        let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+        !(neg && pos)
+    };
+    // Prism triangle and its two glass faces in normalized [-1,1] coords.
+    let tri: [(f32, f32); 3] = [(0.02, -0.58), (0.48, 0.36), (-0.42, 0.36)];
+    let face_left: [(f32, f32); 3] = [(0.02, -0.58), (0.02, 0.20), (-0.42, 0.36)];
+    let face_right: [(f32, f32); 3] = [(0.02, -0.58), (0.48, 0.36), (0.02, 0.20)];
+    // Spectrum rays sorted by target y (red at top, violet at bottom).
+    let ray_colors: [[f32; 3]; 7] = [
+        [255.0, 77.0, 109.0],
+        [255.0, 159.0, 67.0],
+        [250.0, 204.0, 21.0],
+        [74.0, 222.0, 128.0],
+        [34.0, 211.0, 238.0],
+        [129.0, 140.0, 248.0],
+        [192.0, 132.0, 252.0],
     ];
-    let nodes: [(f32, f32, f32); 6] = [
-        (0.0, -0.26, 0.075),
-        (0.0, 0.22, 0.065),
-        (-0.26, 0.20, 0.052),
-        (0.26, 0.20, 0.052),
-        (-0.26, 0.45, 0.052),
-        (0.26, 0.45, 0.052),
+    let ray_ends: [(f32, f32); 7] = [
+        (0.92, -0.46),
+        (0.96, -0.27),
+        (0.98, -0.08),
+        (0.98, 0.11),
+        (0.96, 0.30),
+        (0.92, 0.49),
+        (0.86, 0.68),
     ];
-    let outline_dist = |x: f32, y: f32| -> f32 {
-        let mut best = f32::MAX;
-        let mut j = shield.len() - 1;
-        for i in 0..shield.len() {
-            let (ax, ay) = shield[j];
-            let (bx, by) = shield[i];
-            best = best.min(seg_dist(x, y, ax, ay, bx, by));
-            j = i;
+    let mix = |col: &mut [f32; 3], target: [f32; 3], a: f32| {
+        let a = a.clamp(0.0, 1.0);
+        for c in 0..3 {
+            col[c] += (target[c] - col[c]) * a;
         }
-        best
     };
     for y in 0..N {
         for x in 0..N {
             let u = (x as f32 + 0.5) / N as f32 * 2.0 - 1.0;
             let v = (y as f32 + 0.5) / N as f32 * 2.0 - 1.0;
-            // rounded-square mask
             let r = 0.34f32;
             let edge_box = 0.90f32;
             let qx = (u.abs() - (edge_box - r)).max(0.0);
@@ -310,39 +320,49 @@ pub fn window_icon() -> egui::IconData {
             if inside <= 0.0 {
                 continue;
             }
-            // deep teal vertical gradient + soft glow near the top
-            let g = 1.0 - (v * 0.5 + 0.5) * 0.42;
-            let glow = (1.0 - ((u * u + (v + 0.25) * (v + 0.25)) / 0.42).sqrt()).clamp(0.0, 1.0);
-            let mut col = [
-                (11.0 * g + 24.0 * glow * g).clamp(0.0, 255.0),
-                (59.0 * g + 70.0 * glow * g).clamp(0.0, 255.0),
-                (60.0 * g + 72.0 * glow * g).clamp(0.0, 255.0),
-            ];
-            let mix = |col: &mut [f32; 3], target: [f32; 3], a: f32| {
-                let a = a.clamp(0.0, 1.0);
-                for c in 0..3 {
-                    col[c] += (target[c] - col[c]) * a;
+            // Deep indigo gradient with magenta/cyan ambient glow.
+            let g = 1.0 - (v * 0.5 + 0.5) * 0.32;
+            let mut col = [23.0 * g, 11.0 * g, 58.0 * g];
+            let ga = (1.0 - ((u + 0.55).powi(2) + (v + 0.55).powi(2)).sqrt() / 1.15).clamp(0.0, 1.0);
+            let gb = (1.0 - ((u - 0.65).powi(2) + (v - 0.55).powi(2)).sqrt() / 1.15).clamp(0.0, 1.0);
+            mix(&mut col, [120.0, 30.0, 120.0], ga * 0.55);
+            mix(&mut col, [15.0, 95.0, 120.0], gb * 0.55);
+
+            // Spectrum rays behind the prism.
+            for (idx, (ex, ey)) in ray_ends.iter().enumerate() {
+                let d = seg_dist(u, v, 0.18, 0.12, *ex, *ey);
+                let a = (1.0 - (d - 0.035).abs() / 0.04).clamp(0.0, 1.0);
+                if a > 0.0 {
+                    mix(&mut col, ray_colors[idx], a * 0.95);
                 }
-            };
-            // shield interior tint and outline
-            if inside_poly(u, v) {
-                mix(&mut col, [15.0, 118.0, 110.0], 0.32);
             }
-            let od = outline_dist(u, v);
-            let outline_a = (1.0 - (od - 0.028).abs() / 0.028).clamp(0.0, 1.0);
-            mix(&mut col, [94.0, 234.0, 212.0], outline_a);
-            // branching root lines
-            let mut line_d = f32::MAX;
-            for ((ax, ay), (bx, by)) in lines {
-                line_d = line_d.min(seg_dist(u, v, ax, ay, bx, by));
-            }
-            let line_a = (1.0 - (line_d - 0.028).abs() / 0.030).clamp(0.0, 1.0);
-            mix(&mut col, [236.0, 254.0, 255.0], line_a);
-            // nodes
-            for (nx, ny, nr) in nodes {
-                let nd = ((u - nx).powi(2) + (v - ny).powi(2)).sqrt();
-                let na = (1.0 - (nd - nr).abs() / 0.025).clamp(0.0, 1.0);
-                mix(&mut col, [94.0, 234.0, 212.0], na);
+            // White input beam entering the left side.
+            let beam = seg_dist(u, v, -0.62, 0.12, 0.02, 0.12);
+            let beam_a = (1.0 - (beam - 0.03).abs() / 0.035).clamp(0.0, 1.0);
+            mix(&mut col, [255.0, 255.0, 255.0], beam_a * 0.65);
+
+            // Glass prism faces.
+            if inside_tri(u, v, &tri) {
+                let mut glass = [120.0, 220.0, 255.0];
+                if inside_tri(u, v, &face_right) {
+                    glass = [244.0, 132.0, 200.0];
+                } else if inside_tri(u, v, &face_left) {
+                    glass = [125.0, 211.0, 252.0];
+                }
+                mix(&mut col, glass, 0.68);
+                let mut edge_d = f32::MAX;
+                for i in 0..3 {
+                    let (ax, ay) = tri[i];
+                    let (bx, by) = tri[(i + 1) % 3];
+                    edge_d = edge_d.min(seg_dist(u, v, ax, ay, bx, by));
+                }
+                let outline = (1.0 - (edge_d - 0.035).abs() / 0.035).clamp(0.0, 1.0);
+                mix(&mut col, [235.0, 252.0, 255.0], outline);
+                // Central facet line + highlight.
+                let facet = seg_dist(u, v, 0.02, -0.58, 0.02, 0.20);
+                mix(&mut col, [255.0, 255.0, 255.0], (1.0 - facet / 0.03).clamp(0.0, 1.0) * 0.55);
+                let hl = seg_dist(u, v, -0.02, -0.42, -0.20, -0.10);
+                mix(&mut col, [255.0, 255.0, 255.0], (1.0 - hl / 0.035).clamp(0.0, 1.0) * 0.6);
             }
             let i = (y * N + x) * 4;
             rgba[i] = col[0].clamp(0.0, 255.0) as u8;

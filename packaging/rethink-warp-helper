@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# rethink-warp-helper — local exit-pool helper for Rethink Root's timed
+# rethink-warp-helper — local exit-pool helper for Spectra's timed
 # public-IP rotation.
 #
 # Backends:
@@ -50,7 +50,7 @@ USAGE:
   rethink-warp-helper uninstall
   rethink-warp-helper --help
 
-The helper provisions local SOCKS5 exits for Rethink Root's public-IP
+The helper provisions local SOCKS5 exits for Spectra's public-IP
 rotation (default 20 exits, one 30-minute rotation slot each = 10-hour cycle).
 
 Backends:
@@ -124,7 +124,7 @@ write_unit() {
   local key="$1" label="$2" port="$3"
   cat > "$UNIT_DIR/$(unit_name "$key")" <<UNIT
 [Unit]
-Description=Rethink Root WARP exit ${label} (MASQUE HTTP/2)
+Description=Spectra WARP exit ${label} (MASQUE HTTP/2)
 After=network-online.target
 Wants=network-online.target
 
@@ -184,7 +184,7 @@ install_network_watchdog() {
   mkdir -p "$UNIT_DIR"
   cat > "$UNIT_DIR/rethink-warp-network.service" <<UNIT
 [Unit]
-Description=Rethink Root WARP exit-pool network-change responder
+Description=Spectra WARP exit-pool network-change responder
 After=network-online.target
 
 [Service]
@@ -193,7 +193,7 @@ ExecStart=${helper_bin} watch-network
 UNIT
   cat > "$UNIT_DIR/rethink-warp-network.timer" <<'UNIT'
 [Unit]
-Description=Detect network changes for Rethink Root WARP exits
+Description=Detect network changes for Spectra WARP exits
 
 [Timer]
 OnBootSec=5s
@@ -513,7 +513,7 @@ CONF
   echo "  rethinkctl proxy-auto on --every-min 30"
   echo "  rethinkctl proxy-on"
   echo
-  echo "Rethink Root's default redirect-exempt CIDRs cover the WARP endpoint ranges;"
+  echo "Spectra's default redirect-exempt CIDRs cover the WARP endpoint ranges;"
   echo "the Tor backend additionally needs the system Tor UID exempted."
 }
 

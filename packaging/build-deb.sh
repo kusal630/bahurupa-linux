@@ -19,12 +19,12 @@ CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
 # Validate shipped desktop/AppStream metadata when the tools are available.
 if command -v desktop-file-validate >/dev/null 2>&1; then
   desktop-file-validate \
-    packaging/io.github.kusal630.RethinkRoot.desktop \
+    packaging/io.github.kusal630.Spectra.desktop \
     packaging/rethinkd-web.desktop \
     packaging/rethinkd.desktop
 fi
 if command -v appstreamcli >/dev/null 2>&1; then
-  appstreamcli validate --no-net packaging/io.github.kusal630.RethinkRoot.metainfo.xml
+  appstreamcli validate --no-net packaging/io.github.kusal630.Spectra.metainfo.xml
 fi
 
 cargo build --release --locked -p rethinkd -p rethinkctl -p rethink-app
@@ -72,7 +72,7 @@ if [ "${SKIP_WIREPROXY:-0}" != "1" ] && [ "$ARCH" = "amd64" ]; then
 fi
 
 mkdir -p "$OUT"
-rm -rf "$OUT/stage" "$OUT/rethinkd_${VERSION}_${ARCH}.deb"
+rm -rf "$OUT/stage" "$OUT/spectra_${VERSION}_${ARCH}.deb"
 mkdir -p \
   "$STAGE/usr/bin" \
   "$STAGE/usr/lib/systemd/system" \
@@ -94,10 +94,10 @@ if [ -x "$WIREPROXY_CACHE" ]; then
 fi
 
 install -m 0644 systemd/rethinkd.service "$STAGE/usr/lib/systemd/system/rethinkd.service"
-install -m 0644 packaging/io.github.kusal630.RethinkRoot.desktop "$STAGE/usr/share/applications/io.github.kusal630.RethinkRoot.desktop"
+install -m 0644 packaging/io.github.kusal630.Spectra.desktop "$STAGE/usr/share/applications/io.github.kusal630.Spectra.desktop"
 install -m 0644 packaging/rethinkd-web.desktop "$STAGE/usr/share/applications/rethinkd-web.desktop"
-install -m 0644 packaging/io.github.kusal630.RethinkRoot.metainfo.xml "$STAGE/usr/share/metainfo/io.github.kusal630.RethinkRoot.metainfo.xml"
-install -m 0644 packaging/icons/io.github.kusal630.RethinkRoot.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/io.github.kusal630.RethinkRoot.svg"
+install -m 0644 packaging/io.github.kusal630.Spectra.metainfo.xml "$STAGE/usr/share/metainfo/io.github.kusal630.Spectra.metainfo.xml"
+install -m 0644 packaging/icons/io.github.kusal630.Spectra.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/io.github.kusal630.Spectra.svg"
 install -m 0644 docs/api.md "$STAGE/usr/share/doc/rethinkd/api.md"
 install -m 0644 docs/research-fortinet-bypass.md "$STAGE/usr/share/doc/rethinkd/research-fortinet-bypass.md"
 install -m 0644 docs/fortinet-bypass-v2.md "$STAGE/usr/share/doc/rethinkd/fortinet-bypass-v2.md"
@@ -112,13 +112,13 @@ Architecture: $ARCH
 Depends: $LIBC_DEP, libgcc-s1, iptables
 Recommends: xdg-utils
 Installed-Size: $SIZE
-Maintainer: Rethink Root <rethink-root@users.noreply.github.com>
-Homepage: https://github.com/kusal630/rethink-root-linux
+Maintainer: Spectra <spectra@users.noreply.github.com>
+Homepage: https://github.com/kusal630/spectra-linux
 Description: system-wide DNS firewall, per-app blocker and proxy for Linux
- Rethink Root runs at the root level of your machine: it filters DNS for the
+ Spectra runs at the root level of your machine: it filters DNS for the
  whole system, blocks selected apps from talking to the network, and can send
  outbound traffic through your own HTTP/SOCKS5 or TLS-wrapped proxy. A native
- Rust app ("Rethink Root" in your app grid), a local web UI and the rethinkctl
+ Rust app ("Spectra" in your app grid), a local web UI and the rethinkctl
  command drive every feature, including encrypted-DNS bypass for restrictive
  Fortinet-style networks. The daemon is a small Rust binary with no Python
  runtime dependency.
@@ -141,6 +141,24 @@ detect_install_user() {
     getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1 || true
   fi
   return 0
+}
+
+cleanup_firewall() {
+  if command -v rethinkd >/dev/null 2>&1; then
+    rethinkd --cleanup --config /etc/rethinkd/config.json >/dev/null 2>&1 || true
+  fi
+  for bin in iptables ip6tables; do
+    command -v "$bin" >/dev/null 2>&1 || continue
+    for pair in filter:RETHINK_APPS nat:RETHINK_DNS nat:RETHINK_PROXY; do
+      table="${pair%%:*}"
+      chain="${pair#*:}"
+      while "$bin" -w -t "$table" -C OUTPUT -m comment --comment rethink-root -j "$chain" >/dev/null 2>&1; do
+        "$bin" -w -t "$table" -D OUTPUT -m comment --comment rethink-root -j "$chain" >/dev/null 2>&1 || break
+      done
+      "$bin" -w -t "$table" -F "$chain" >/dev/null 2>&1 || true
+      "$bin" -w -t "$table" -X "$chain" >/dev/null 2>&1 || true
+    done
+  done
 }
 
 case "$1" in
@@ -182,6 +200,10 @@ case "$1" in
       usermod -aG rethinkd "$INSTALL_USER" >/dev/null 2>&1 || true
     fi
 
+    # Clear any stale redirects left by an older/crashed version before the
+    # new daemon starts and reinstalls only working redirects.
+    cleanup_firewall
+
     if command -v systemctl >/dev/null 2>&1; then
       systemctl daemon-reload >/dev/null 2>&1 || true
       systemctl enable rethinkd.service >/dev/null 2>&1 || true
@@ -220,17 +242,38 @@ EOF
 cat > "$STAGE/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
+
+cleanup_firewall() {
+  if command -v rethinkd >/dev/null 2>&1; then
+    rethinkd --cleanup --config /etc/rethinkd/config.json >/dev/null 2>&1 || true
+  fi
+  for bin in iptables ip6tables; do
+    command -v "$bin" >/dev/null 2>&1 || continue
+    for pair in filter:RETHINK_APPS nat:RETHINK_DNS nat:RETHINK_PROXY; do
+      table="${pair%%:*}"
+      chain="${pair#*:}"
+      while "$bin" -w -t "$table" -C OUTPUT -m comment --comment rethink-root -j "$chain" >/dev/null 2>&1; do
+        "$bin" -w -t "$table" -D OUTPUT -m comment --comment rethink-root -j "$chain" >/dev/null 2>&1 || break
+      done
+      "$bin" -w -t "$table" -F "$chain" >/dev/null 2>&1 || true
+      "$bin" -w -t "$table" -X "$chain" >/dev/null 2>&1 || true
+    done
+  done
+}
+
 case "$1" in
   upgrade)
     if command -v systemctl >/dev/null 2>&1; then
       systemctl stop rethinkd.service >/dev/null 2>&1 || true
     fi
+    cleanup_firewall
     ;;
   remove|deconfigure)
     if command -v systemctl >/dev/null 2>&1; then
       systemctl stop rethinkd.service >/dev/null 2>&1 || true
       systemctl disable rethinkd.service >/dev/null 2>&1 || true
     fi
+    cleanup_firewall
     ;;
 esac
 exit 0
@@ -239,8 +282,28 @@ EOF
 cat > "$STAGE/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
 set -e
+
+cleanup_firewall() {
+  if command -v rethinkd >/dev/null 2>&1; then
+    rethinkd --cleanup --config /etc/rethinkd/config.json >/dev/null 2>&1 || true
+  fi
+  for bin in iptables ip6tables; do
+    command -v "$bin" >/dev/null 2>&1 || continue
+    for pair in filter:RETHINK_APPS nat:RETHINK_DNS nat:RETHINK_PROXY; do
+      table="${pair%%:*}"
+      chain="${pair#*:}"
+      while "$bin" -w -t "$table" -C OUTPUT -m comment --comment rethink-root -j "$chain" >/dev/null 2>&1; do
+        "$bin" -w -t "$table" -D OUTPUT -m comment --comment rethink-root -j "$chain" >/dev/null 2>&1 || break
+      done
+      "$bin" -w -t "$table" -F "$chain" >/dev/null 2>&1 || true
+      "$bin" -w -t "$table" -X "$chain" >/dev/null 2>&1 || true
+    done
+  done
+}
+
 case "$1" in
   remove|purge)
+    cleanup_firewall
     if command -v update-desktop-database >/dev/null 2>&1; then
       update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
     fi
@@ -263,16 +326,16 @@ EOF
 
 chmod 0755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm" "$STAGE/DEBIAN/postrm"
 
-dpkg-deb --build --root-owner-group "$STAGE" "$OUT/rethinkd_${VERSION}_${ARCH}.deb" >/dev/null
+dpkg-deb --build --root-owner-group "$STAGE" "$OUT/spectra_${VERSION}_${ARCH}.deb" >/dev/null
 
 # Defense in depth: the shipping package is all-Rust, no Python payload.
-if dpkg-deb -c "$OUT/rethinkd_${VERSION}_${ARCH}.deb" | grep -Eq '\.py[cod]?$|/usr/lib/python'; then
+if dpkg-deb -c "$OUT/spectra_${VERSION}_${ARCH}.deb" | grep -Eq '\.py[cod]?$|/usr/lib/python'; then
   echo "error: .deb unexpectedly contains Python files" >&2
   exit 1
 fi
 
 # source tarball for people who prefer to build from git
-TARBALL="$OUT/rethinkd_${VERSION}_linux_${ARCH}.tar.gz"
+TARBALL="$OUT/spectra_${VERSION}_linux_${ARCH}.tar.gz"
 tar -czf "$TARBALL" \
   --exclude='__pycache__' --exclude='*.pyc' --exclude='dist' --exclude='.git' \
   --exclude='.firecrawl' --exclude='target' \
@@ -289,8 +352,8 @@ tar -czf "$TARBALL" \
   "$(basename "$PWD")/systemd" \
   "$(basename "$PWD")/Makefile"
 
-dpkg-deb --info "$OUT/rethinkd_${VERSION}_${ARCH}.deb" || true
-(cd "$OUT" && sha256sum "rethinkd_${VERSION}_${ARCH}.deb" "rethinkd_${VERSION}_linux_${ARCH}.tar.gz" > SHA256SUMS.txt)
+dpkg-deb --info "$OUT/spectra_${VERSION}_${ARCH}.deb" || true
+(cd "$OUT" && sha256sum "spectra_${VERSION}_${ARCH}.deb" "spectra_${VERSION}_linux_${ARCH}.tar.gz" > SHA256SUMS.txt)
 echo
 echo "built:"
 cat "$OUT/SHA256SUMS.txt"

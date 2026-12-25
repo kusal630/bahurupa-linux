@@ -328,9 +328,18 @@ fn firewall_rule_generation_separates_families_and_dry_run() {
     let fw = Firewall::new(store, true);
     let rules = fw.apply().unwrap();
     assert!(!rules.is_empty());
+    assert!(rules.iter().any(|r| r.iter().any(|x| x == "REDIRECT")));
     assert_eq!(fw.last_error(), None);
     assert_eq!(fw.status()["dry_run"], serde_json::json!(true));
-    fw.clear().unwrap();
+    // A dead/unbound DNS listener must never get a redirect installed.
+    fw.set_dns_listener_ready(false);
+    let no_dns = fw.apply().unwrap();
+    assert!(!no_dns.iter().any(|r| r.iter().any(|x| x == "REDIRECT")));
+    let cleared = fw.clear().unwrap();
+    // Cleanup removes jumps and deletes our chains, not just flushes them.
+    assert!(cleared.iter().any(|r| r.iter().any(|x| x == "-D")));
+    assert!(cleared.iter().any(|r| r.iter().any(|x| x == "-X")));
+    assert_eq!(fw.applied(), false);
     std::fs::remove_dir_all(dir).ok();
 }
 

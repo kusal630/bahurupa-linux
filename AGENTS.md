@@ -1,4 +1,4 @@
-# AGENTS.md — Rethink Root (Linux) handoff
+# AGENTS.md — Spectra (Linux) handoff
 
 > Single-file project context for coding agents. Read this first. Keep it updated when
 > architecture, commands, files or behavior change.
@@ -10,9 +10,9 @@
 
 ## 1. What this project is
 
-**Rethink Root — Linux edition** is a system-wide DNS firewall, per-app blocker,
+**Spectra — Linux edition** is a system-wide DNS firewall, per-app blocker,
 transparent outbound proxy and anti-censorship/Fortinet-bypass toolkit for Linux
-desktops, modelled after the RethinkDNS Android app. It was originally a Python daemon
+desktops, inspired by modern Android DNS firewall apps. It was originally a Python daemon
 (`src/rethinkd/`) + Python GTK4 app (`src/rethinkapp/`) + vanilla web UI
 (`src/rethinkd/ui/`). It is being rewritten as a fast, low-RAM **Rust workspace** in
 `crates/` while keeping the same HTTP API and web UI contract.
@@ -343,7 +343,7 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
   sidebar scroll with pinned status card; work at 360x320 through 1180px+.
 - Real vector icons hand-drawn via egui painter (`icons.rs`) and clean teal shield
   SVG app icon; demo placeholder domains removed from UI hints and runtime data.
-- Packaging metadata: `packaging/icons/io.github.kusal630.RethinkRoot.svg`,
+- Packaging metadata: `packaging/icons/io.github.kusal630.Spectra.svg`,
   `.desktop`, `.metainfo.xml` (AppStream validation passes), Flatpak manifest
   (`packaging/flatpak/...`, standard/limited mode only) and launcher; `build-deb.sh`
   installs desktop/metainfo/icon and refreshes caches.
@@ -605,3 +605,52 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
   (`make deb`, smoke, metadata validation) and GitHub v0.4.0 release published while
   preserving older releases. Legacy Python edits under `src/`, `tests/`, `bin/` remain
   untouched/uncommitted.
+
+## 19. v0.5.0 networking lifecycle safety + Spectra rebrand (2026-12-25)
+
+- **Never blackhole the laptop**:
+  - `rethink-core/src/firewall.rs`: listener-readiness flags (`set_listener_ready`,
+    `set_dns_listener_ready`, `set_proxy_listener_ready`); redirects for DNS/proxy are
+    omitted unless the listener is ready; transactional `apply()` rolls back through
+    `clear_unlocked()` on failure; `clear()` removes jumps, flushes/deletes own chains
+    and ignores missing chains.
+  - `rethinkd/src/daemon.rs`: starts/binds DNS and transparent proxy strictly before
+    firewall, sets readiness, rolls back firewall on failure, `shutdown()` is
+    idempotent and clears firewall first, runtime apply errors propagate/log clearly.
+  - `rethinkd/src/main.rs`: per-config instance lock (`lock.rs`, Unix `flock` with PID
+    diagnostic; non-Unix fallback) acquired before clearing stale rules; API bound
+    before firewall apply; actionable errors for DNS (`dns.listen`), proxy
+    (`proxy.local_port`) and API (`settings.listen`) conflicts; new
+    `rethinkd --cleanup [--dry-run]` (leaves rules untouched when lock is held).
+  - `rethinkd/src/install.rs` + `systemd/rethinkd.service`: `ExecStopPost` cleanup,
+    `TimeoutStopSec=15`, service start/restart verification and diagnosis.
+  - `packaging/build-deb.sh`: `cleanup_firewall()` in postinst/prerm/postrm (runs
+    `rethinkd --cleanup` plus direct iptables/ip6tables fallback) on install, upgrade,
+    removal and purge, before service restart.
+  - GUI `rethink-app/src/app.rs`: `elevate_and_start` returns `(bool, decision, msg)`,
+    verifies root service stays active, falls back to standard mode, captures standard
+    daemon stderr to `~/.config/rethinkd/daemon.log`, detects immediate exit and shows
+    real error tail in the offline banner; autostart helper output captured.
+  - Tests: firewall readiness/rollback/clear unit tests in `core.rs`; API tests
+    `daemon_single_instance_lock_and_cleanup_semantics` and
+    `daemon_startup_fails_cleanly_on_port_conflicts` (DNS/proxy/API conflicts and
+    listener release). `cargo test --workspace --offline` = **47 passed**, 0 warnings.
+- **Spectra rebrand**: visible name **Spectra**, app ID `io.github.kusal630.Spectra`,
+  repo `kusal630/spectra-linux`; internal binary/crate/service/package/chain/config
+  names remain `rethinkd`, `rethinkctl`, `rethink-app`, `RETHINK_*`, `/etc/rethinkd`
+  for compatibility. Renamed packaging desktop/metainfo/flatpak/icon files; new glossy
+  prism+spectrum SVG in `packaging/icons/io.github.kusal630.Spectra.svg` and
+  `crates/rethinkd/assets/logo.svg`; native procedural prism `window_icon()` and
+  `draw_brand_logo()` in `crates/rethink-app/src/icons.rs` used by sidebar/compact/About;
+  embedded legacy web UI strings (`Rethink Root`, `rethink-root-linux`) replaced at
+  serve time in `api.rs` so legacy `src/` files stay untouched. About/README/docs say
+  "inspired by modern Android DNS firewall apps" instead of naming the old app.
+  Version **0.5.0** in VERSION/Cargo workspace+lock/tests/docs/metainfo (metainfo keeps
+  0.4.0 and earlier entries); release artifacts renamed `spectra_*` (Debian control
+  `Package:` stays `rethinkd` for seamless upgrade). README gained a startup/cleanup
+  safety section. `make smoke`, `make deb`, desktop-file-validate, appstreamcli validate
+  pass. Legacy Python edits under `src/`/`tests/`/`bin/` remain uncommitted.
+- **Laptop install**: old package purged, no `/etc/rethinkd`; installing v0.5.0 `.deb`
+  needs admin auth (no polkit agent in session). WARP user units 01..19 still present
+  in auto-restart from old helper; Tor running; internet works directly.
+

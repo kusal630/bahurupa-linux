@@ -1,16 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.kusal630.RethinkRoot</id>
-  <name>Rethink Root</name>
+  <id>io.github.kusal630.Spectra</id>
+  <name>Spectra</name>
   <summary>System-wide DNS firewall, per-app blocker and encrypted-DNS bypass</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>Apache-2.0</project_license>
   <developer id="io.github.kusal630">
-    <name>Rethink Root contributors</name>
+    <name>Spectra contributors</name>
   </developer>
   <description>
     <p>
-      Rethink Root is a native Linux DNS firewall and per-app network blocker.
+      Spectra is a native Linux DNS firewall and per-app network blocker.
       With administrator privileges, one small daemon filters DNS for the whole
       system, applies per-application firewall policy with dedicated iptables
       chains, and can route outbound TCP through an HTTP, SOCKS5 or TLS-wrapped
@@ -42,10 +42,10 @@
       standard limited mode on high ports.
     </p>
   </description>
-  <launchable type="desktop-id">io.github.kusal630.RethinkRoot.desktop</launchable>
-  <url type="homepage">https://github.com/kusal630/rethink-root-linux</url>
-  <url type="bugtracker">https://github.com/kusal630/rethink-root-linux/issues</url>
-  <url type="vcs-browser">https://github.com/kusal630/rethink-root-linux</url>
+  <launchable type="desktop-id">io.github.kusal630.Spectra.desktop</launchable>
+  <url type="homepage">https://github.com/kusal630/spectra-linux</url>
+  <url type="bugtracker">https://github.com/kusal630/spectra-linux/issues</url>
+  <url type="vcs-browser">https://github.com/kusal630/spectra-linux</url>
   <categories>
     <category>Network</category>
     <category>Security</category>
@@ -68,6 +68,17 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.5.0" date="2026-12-25">
+      <description>
+        <p>Spectra rebrand with a colorful prism logo, plus networking-lifecycle hardening so the laptop always keeps working internet when the daemon stops, crashes, fails to start, restarts or is uninstalled.</p>
+        <ul>
+          <li>Transactional startup binds DNS, transparent proxy and API before installing any redirect; port conflicts fail cleanly with actionable messages and rollback partial rules.</li>
+          <li>Per-config single-instance lock, always-on shutdown cleanup, new `rethinkd --cleanup`, systemd `ExecStopPost`, and .deb prerm/postrm/postinst firewall cleanup remove our iptables/ip6tables jumps and chains in every exit path.</li>
+          <li>Runtime listener-readiness guards prevent DNS/proxy redirects when a listener is not bound; root-service start/repair verifies the service stays active and the GUI surfaces real daemon errors.</li>
+          <li>New name, app ID, desktop metadata, web/native branding and a glossy prism-and-spectrum icon; executable names stay `rethinkd`, `rethinkctl` and `rethink-app` for compatibility.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-24">
       <description>
         <p>One-time root setup with persistent root-at-login and a user-controlled login autostart toggle, modern bundled Inter/JetBrains Mono typography, and further Android parity.</p>

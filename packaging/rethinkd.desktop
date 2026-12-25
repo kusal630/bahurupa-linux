@@ -1,14 +1,14 @@
 [Desktop Entry]
 Type=Application
-Name=Rethink Root
+Name=Spectra
 GenericName=DNS Firewall
 Comment=System-wide DNS firewall, per-app blocking and proxy
 Exec=rethink-app
 TryExec=rethink-app
-Icon=io.github.kusal630.RethinkRoot
+Icon=io.github.kusal630.Spectra
 Terminal=false
 StartupNotify=true
-StartupWMClass=io.github.kusal630.RethinkRoot
+StartupWMClass=io.github.kusal630.Spectra
 Categories=Network;Security;Settings;
 Keywords=firewall;dns;adblock;tracker;privacy;proxy;root;fortinet;doh;dot;
 X-GNOME-UsesNotifications=true

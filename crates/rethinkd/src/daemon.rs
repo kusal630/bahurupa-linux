@@ -81,6 +81,7 @@ impl Daemon {
         let blocklists = Arc::new(BlocklistManager::new(cache_dir));
         let upstream = Arc::new(Upstream::new());
         let firewall = Arc::new(Firewall::new(cfg.clone(), dry_run));
+        firewall.set_listener_ready(false, false);
         let proxy = Arc::new(TransparentProxy::new(cfg.clone(), activity.clone()));
         let bypass = Arc::new(BypassManager::new());
 
@@ -142,8 +143,20 @@ impl Daemon {
                 });
             }
         }
+        // Bind every configured local listener before any kernel redirect is
+        // installed. A port conflict must fail startup cleanly instead of
+        // leaving the machine pointed at a dead DNS/proxy port.
         if self.cfg.snapshot().dns.enabled {
-            self.start_dns();
+            if let Err(err) = self.start_dns() {
+                self.stop_dns();
+                self.proxy.stop();
+                self.firewall.set_listener_ready(false, false);
+                return Err(format!(
+                    "DNS listener could not start: {err}. Check `dns.listen` in the config; free the port or stop the process using it."
+                ));
+            }
+        } else {
+            self.stop_dns();
         }
         let conf = self.cfg.snapshot();
         if conf.proxy.enabled {
@@ -167,26 +180,55 @@ impl Daemon {
                 }
             }
         }
-        if let Err(err) = self.firewall.apply() {
-            eprintln!("firewall: not applied ({err})");
-        }
         let conf = self.cfg.snapshot();
-        if conf.proxy.enabled {
+        if conf.proxy.enabled && conf.proxy.listen_port() != 0 {
             let port = conf.proxy.listen_port();
-            if port != 0 {
-                if let Err(err) = self.proxy.start(port) {
-                    eprintln!("proxy: {err}");
-                }
+            if let Err(err) = self.proxy.start(port) {
+                self.stop_dns();
+                self.proxy.stop();
+                self.firewall.set_listener_ready(false, false);
+                return Err(format!(
+                    "transparent proxy listener could not start: {err}. Check `proxy.local_port` (currently {port}); another process may be using that port."
+                ));
             }
+            self.firewall.set_listener_ready(
+                self.cfg.snapshot().dns.enabled && self.dns.lock().unwrap().is_some(),
+                true,
+            );
+        } else {
+            self.proxy.stop();
+            let dns_ready = self.cfg.snapshot().dns.enabled && self.dns.lock().unwrap().is_some();
+            self.firewall.set_listener_ready(dns_ready, false);
+        }
+        Ok(())
+    }
+
+    /// Apply kernel redirects only after DNS, proxy and the HTTP API are all
+    /// bound. Any partial failure rolls back our own rules.
+    pub fn apply_firewall_after_start(&self) -> Result<(), String> {
+        if let Err(err) = self.firewall.apply() {
+            eprintln!("firewall: apply failed, rolling back own rules ({err})");
+            if let Err(clear_err) = self.firewall.clear() {
+                eprintln!("firewall: rollback cleanup failed: {clear_err}");
+            }
+            return Err(err);
         }
         Ok(())
     }
 
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        // Remove kernel redirects first so even a slow listener shutdown never
+        // leaves traffic pointed at a dead port.
+        if self.dry_run || Firewall::available() {
+            if let Err(err) = self.firewall.clear() {
+                eprintln!("firewall: cleanup on shutdown failed: {err}");
+            }
+        }
         self.wireguard.stop_all();
         self.stop_dns();
         self.proxy.stop();
+        self.firewall.set_listener_ready(false, false);
     }
 
     /// Ensure the helper process backing the currently active WireGuard
@@ -286,12 +328,11 @@ impl Daemon {
         euid() == 0 || has_capability(10)
     }
 
-    pub fn start_dns(&self) {
+    pub fn start_dns(&self) -> Result<(), String> {
         self.stop_dns();
         let conf = self.cfg.snapshot();
         if conf.dns.listen.is_empty() {
-            eprintln!("dns: no listen addresses configured — DNS filtering is off");
-            return;
+            return Err("dns.listen is empty while DNS filtering is enabled".into());
         }
         let mut endpoints = Vec::new();
         for endpoint in &conf.dns.listen {
@@ -302,8 +343,9 @@ impl Daemon {
             endpoints.push(endpoint.clone());
         }
         if endpoints.is_empty() {
-            eprintln!("dns: no usable listen address — DNS filtering is off");
-            return;
+            return Err(
+                "no usable dns.listen address (port < 1024 needs root or CAP_NET_BIND_SERVICE)".into(),
+            );
         }
         let cfg = self.cfg.clone();
         let blocklists = self.blocklists.clone();
@@ -348,14 +390,18 @@ impl Daemon {
         match server.start() {
             Ok(()) => {
                 *self.dns.lock().unwrap() = Some(server);
+                self.firewall.set_dns_listener_ready(true);
+                Ok(())
             }
             Err(err) => {
-                eprintln!("dns: cannot bind {endpoints:?}: {err}");
+                self.firewall.set_dns_listener_ready(false);
+                Err(format!("cannot bind {}: {err}", endpoints.join(", ")))
             }
         }
     }
 
     pub fn stop_dns(&self) {
+        self.firewall.set_dns_listener_ready(false);
         let server = self.dns.lock().unwrap().take();
         if let Some(server) = server {
             server.stop();
@@ -383,16 +429,22 @@ impl Daemon {
             c.dns.enabled = dns_on;
             c.firewall.enabled = fw_on;
         })?;
+        let mut dns_error = None;
         if dns_on {
             let running = self.dns.lock().unwrap().is_some();
             if !running {
-                self.start_dns();
+                if let Err(err) = self.start_dns() {
+                    dns_error = Some(err);
+                }
             }
         } else {
             self.stop_dns();
         }
         let _ = self.firewall.apply();
-        Ok(())
+        match dns_error {
+            Some(err) => Err(format!("DNS listener could not start: {err}")),
+            None => Ok(()),
+        }
     }
 
     pub fn set_protected(&self, on: bool) -> Result<(), String> {
@@ -1134,7 +1186,7 @@ impl Daemon {
         }
         self.cfg.update(|c| *c = conf.clone())?;
         if activation_changed {
-            self.apply_proxy();
+            self.apply_proxy()?;
         }
         let enabled = conf.proxy.rotation.enabled;
         let mut out = self.proxy_status();
@@ -1752,7 +1804,9 @@ impl Daemon {
                 "elapsed_ms": started.elapsed().as_millis() as u64,
                 "error": Value::Null
             }));
-            self.apply_proxy();
+            if let Err(err) = self.apply_proxy() {
+                eprintln!("proxy: {err}");
+            }
             // Drop still-open relayed TCP sessions so apps reconnect and the
             // remote service sees the new public IP instead of the old one.
             self.proxy.cut_active_connections();
@@ -1932,7 +1986,7 @@ impl Daemon {
             }
         })?;
         if activate {
-            self.apply_proxy();
+            self.apply_proxy()?;
         }
         let mut status = self.proxy_status();
         if let Some(obj) = status.as_object_mut() {
@@ -2078,7 +2132,9 @@ impl Daemon {
                             activated = true;
                             public_ip = Some(ip);
                             self.wireguard.stop_except(Some(&id));
-                            self.apply_proxy();
+                            if let Err(err) = self.apply_proxy() {
+                                eprintln!("proxy: {err}");
+                            }
                         }
                         Err(err) => {
                             self.wireguard.stop(&id);
@@ -2186,7 +2242,7 @@ impl Daemon {
             None
         };
         self.wireguard.stop_except(keep_wg);
-        self.apply_proxy();
+        self.apply_proxy()?;
         let mut status = self.proxy_status();
         if let Some(obj) = status.as_object_mut() {
             obj.insert("ok".into(), json!(true));
@@ -2225,7 +2281,7 @@ impl Daemon {
             let _ = fs_remove_wg_files(&self.wg_dir, &target.wg_id);
         }
         if was_active {
-            self.apply_proxy();
+            self.apply_proxy()?;
         }
         let mut status = self.proxy_status();
         if let Some(obj) = status.as_object_mut() {
@@ -2432,7 +2488,7 @@ impl Daemon {
             return Err("proxy needs host and port".into());
         }
         self.cfg.update(|c| c.proxy = proxy.clone())?;
-        self.apply_proxy();
+        self.apply_proxy()?;
         Ok(())
     }
 
@@ -2442,21 +2498,32 @@ impl Daemon {
             return Err("set host and port first".into());
         }
         self.cfg.update(|c| c.proxy.enabled = enabled)?;
-        self.apply_proxy();
+        self.apply_proxy()?;
         Ok(())
     }
 
-    fn apply_proxy(&self) {
+    fn apply_proxy(&self) -> Result<(), String> {
         let conf = self.cfg.snapshot();
         let port = conf.proxy.listen_port();
+        let mut proxy_error = None;
         if conf.proxy.enabled && port != 0 {
             if let Err(err) = self.proxy.start(port) {
-                eprintln!("proxy: {err}");
+                self.firewall.set_proxy_listener_ready(false);
+                proxy_error = Some(format!(
+                    "transparent proxy listener could not start: {err}. Check `proxy.local_port` (currently {port}); another process may be using that port."
+                ));
+            } else {
+                self.firewall.set_proxy_listener_ready(true);
             }
         } else {
             self.proxy.stop();
+            self.firewall.set_proxy_listener_ready(false);
         }
         let _ = self.firewall.apply();
+        match proxy_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
 
@@ -2477,13 +2544,16 @@ impl Daemon {
                 if let Some(server) = self.dns.lock().unwrap().as_ref() {
                     server.set_block_mode(&conf.dns.block_mode);
                 }
-            } else {
-                self.start_dns();
+            } else if let Err(err) = self.start_dns() {
+                let _ = self.firewall.apply();
+                return Err(format!("DNS listener could not start: {err}"));
             }
         } else {
             self.stop_dns();
         }
-        self.apply_proxy();
+        let proxy_res = self.apply_proxy();
+        let _ = self.firewall.apply();
+        proxy_res?;
         Ok(json!({"ok": true, "mode": self.mode()}))
     }
 
@@ -2694,9 +2764,11 @@ impl Daemon {
         if running {
             self.stop_dns();
         }
-        self.start_dns();
-        self.apply_proxy();
+        let dns_res = self.start_dns();
+        let proxy_res = self.apply_proxy();
         let _ = self.firewall.apply();
+        dns_res?;
+        proxy_res?;
         Ok(())
     }
 
@@ -2849,18 +2921,25 @@ impl Daemon {
         })?;
         self.configure_upstream_from_cfg();
         let conf = self.cfg.snapshot();
+        let mut dns_error = None;
         if conf.dns.enabled {
             let running = self.dns.lock().unwrap().is_some();
             if running {
                 self.stop_dns();
             }
-            self.start_dns();
+            if let Err(err) = self.start_dns() {
+                dns_error = Some(err);
+            }
         } else {
             self.stop_dns();
         }
         self.wireguard.stop_all();
-        self.apply_proxy();
+        let proxy_res = self.apply_proxy();
         let _ = self.firewall.apply();
+        if let Some(err) = dns_error {
+            return Err(format!("DNS listener could not start: {err}"));
+        }
+        proxy_res?;
         *self.public_ip.lock().unwrap() = None;
         let mut out = self.bypass_status();
         if let Some(obj) = out.as_object_mut() {

@@ -12,6 +12,71 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+/// Run the daemon expecting it to exit (startup failure / duplicate instance).
+/// Panics with captured output if it stays alive past `timeout`.
+fn run_daemon_expect_exit(
+    cfg: &std::path::Path,
+    extra_args: &[&str],
+    timeout: Duration,
+) -> (std::process::ExitStatus, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rethinkd"))
+        .arg("--dry-run")
+        .arg("--config")
+        .arg(cfg)
+        .args(extra_args)
+        .env("RETHINK_NO_BLOCKLIST_AUTOREFRESH", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rethinkd");
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait().expect("try_wait") {
+            Some(_) => {
+                let out = child.wait_with_output().expect("wait_with_output");
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return (out.status, text);
+            }
+            None => {
+                if Instant::now() > deadline {
+                    let _ = child.kill();
+                    let out = child.wait_with_output().ok();
+                    let text = out
+                        .map(|o| {
+                            format!(
+                                "{}{}",
+                                String::from_utf8_lossy(&o.stdout),
+                                String::from_utf8_lossy(&o.stderr)
+                            )
+                        })
+                        .unwrap_or_default();
+                    panic!("daemon did not exit within {timeout:?}; output:\n{text}");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn cleanup_cmd(cfg: &std::path::Path) -> (std::process::ExitStatus, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rethinkd"))
+        .args(["--cleanup", "--dry-run", "--config"])
+        .arg(cfg)
+        .env("RETHINK_NO_BLOCKLIST_AUTOREFRESH", "1")
+        .output()
+        .expect("run rethinkd --cleanup");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status, text)
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "rethinkd-test-{tag}-{}-{}",
@@ -362,15 +427,25 @@ fn daemon_api_end_to_end() {
     assert_eq!(api(p, "", "GET", "/api/status", None).0, 401);
     assert_eq!(api(p, "wrong", "GET", "/api/status", None).0, 401);
     let (_, _, index) = http_raw(p, "GET", "/", &[], None);
-    assert!(String::from_utf8_lossy(&index).contains("<html"));
+    let index_text = String::from_utf8_lossy(&index);
+    assert!(index_text.contains("<html"));
+    assert!(index_text.contains("Spectra"), "web UI should carry the new brand");
+    assert!(!index_text.contains("Rethink Root"), "old brand must not leak in the web UI");
     let (status, ct, js) = http_raw(p, "GET", "/app.js", &[], None);
     assert_eq!(status, 200);
     assert!(ct.contains("javascript"));
     assert!(js.len() > 1000);
+    let js_text = String::from_utf8_lossy(&js);
+    assert!(js_text.contains("spectra-linux"), "web UI links should use the renamed repo");
     for asset in ["/style.css", "/icon.svg"] {
         let (s, _, bytes) = http_raw(p, "GET", asset, &[], None);
         assert_eq!(s, 200, "{asset}");
         assert!(!bytes.is_empty());
+        if asset == "/icon.svg" {
+            let svg = String::from_utf8_lossy(&bytes);
+            assert!(svg.contains("Spectra"), "icon should be the new brand mark");
+            assert!(!svg.contains("Rethink"));
+        }
     }
     assert_eq!(api(p, &d.token, "GET", "/api/nope", None).0, 404);
 
@@ -378,7 +453,7 @@ fn daemon_api_end_to_end() {
     let (status, s) = api(p, &d.token, "GET", "/api/status", None);
     assert_eq!(status, 200);
     assert_eq!(s["authed"], true);
-    assert_eq!(s["version"], "0.4.0");
+    assert_eq!(s["version"], "0.5.0");
     assert_eq!(s["protected"], true);
     assert_eq!(s["mode"], "both");
     assert_eq!(s["firewall"]["dry_run"], true);
@@ -609,7 +684,7 @@ fn daemon_api_end_to_end() {
 
     // --- settings ---
     let (_, settings) = api(p, &d.token, "GET", "/api/settings", None);
-    assert_eq!(settings["version"], "0.4.0");
+    assert_eq!(settings["version"], "0.5.0");
     assert_eq!(settings["dry_run"], true);
     assert_eq!(settings["token_hint"].as_str().unwrap().len(), 8);
     assert_eq!(api(p, &d.token, "POST", "/api/settings", Some(&json!({"listen": "127.0.0.1:9"}))).0, 400);
@@ -1850,6 +1925,132 @@ fn daemon_wireguard_blocked_activation_keeps_working_exit() {
     assert_eq!(px["profiles"][0]["active"], true);
     assert_eq!(px["profiles"][1]["active"], false);
     let _ = std::fs::remove_dir_all(&script_dir);
+}
+
+#[test]
+#[cfg(unix)]
+fn daemon_single_instance_lock_and_cleanup_semantics() {
+    let mut d = start_daemon("lock");
+    let cfg = d.dir.join("config.json");
+
+    // A second daemon on the same config must exit cleanly without touching
+    // ports or firewall rules.
+    let (status, text) = run_daemon_expect_exit(&cfg, &[], Duration::from_secs(5));
+    assert!(!status.success(), "duplicate daemon should fail: {text}");
+    assert!(
+        text.contains("already running") && text.contains("refusing to start a duplicate"),
+        "expected clear duplicate-instance message, got:\n{text}"
+    );
+
+    // Cleanup must refuse to rip out redirects while the daemon owns the lock.
+    let (status, text) = cleanup_cmd(&cfg);
+    assert!(status.success(), "cleanup while running should be a no-op: {text}");
+    assert!(text.contains("firewall left untouched"), "{text}");
+
+    // After the daemon goes away, cleanup may plan/clear stale rules.
+    unsafe {
+        libc::kill(d.child.id() as i32, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Some(_)) = d.child.try_wait() {
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("daemon did not exit on SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (status, text) = cleanup_cmd(&cfg);
+    assert!(status.success(), "cleanup after exit failed: {text}");
+    assert!(text.contains("cleanup plan (dry-run)"), "{text}");
+}
+
+#[test]
+#[cfg(unix)]
+fn daemon_startup_fails_cleanly_on_port_conflicts() {
+    // DNS port conflict: occupy the TCP side of dns.listen.
+    let dir = temp_dir("dns-conflict");
+    let api_port = free_port();
+    let busy_dns = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let dns_port = busy_dns.local_addr().unwrap().port();
+    let cfg = dir.join("config.json");
+    std::fs::write(
+        &cfg,
+        serde_json::to_string(&json!({
+            "settings": {"listen": format!("127.0.0.1:{api_port}")},
+            "dns": {"listen": [format!("127.0.0.1:{dns_port}")]},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (status, text) = run_daemon_expect_exit(&cfg, &[], Duration::from_secs(6));
+    assert!(!status.success(), "daemon should fail on busy DNS port: {text}");
+    assert!(
+        text.contains("DNS listener could not start") && text.contains("dns.listen"),
+        "DNS conflict message should be actionable:\n{text}"
+    );
+    drop(busy_dns);
+
+    // Proxy port conflict: occupy proxy.local_port while DNS/API are free.
+    let dir = temp_dir("proxy-conflict");
+    let api_port = free_port();
+    let dns_port = free_port();
+    let upstream_port = free_port();
+    let busy_proxy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let proxy_port = busy_proxy.local_addr().unwrap().port();
+    let cfg = dir.join("config.json");
+    std::fs::write(
+        &cfg,
+        serde_json::to_string(&json!({
+            "settings": {"listen": format!("127.0.0.1:{api_port}")},
+            "dns": {"listen": [format!("127.0.0.1:{dns_port}")]},
+            "proxy": {
+                "enabled": true,
+                "type": "http",
+                "host": "127.0.0.1",
+                "port": upstream_port,
+                "local_port": proxy_port
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (status, text) = run_daemon_expect_exit(&cfg, &[], Duration::from_secs(6));
+    assert!(!status.success(), "daemon should fail on busy proxy port: {text}");
+    assert!(
+        text.contains("transparent proxy listener could not start")
+            && text.contains("proxy.local_port"),
+        "proxy conflict message should be actionable:\n{text}"
+    );
+    // The DNS listener started before the proxy failure must be released again.
+    assert!(TcpListener::bind(("127.0.0.1", dns_port)).is_ok());
+    drop(busy_proxy);
+
+    // API port conflict: occupy settings.listen. DNS must be stopped on rollback.
+    let dir = temp_dir("api-conflict");
+    let busy_api = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let api_port = busy_api.local_addr().unwrap().port();
+    let dns_port = free_port();
+    let cfg = dir.join("config.json");
+    std::fs::write(
+        &cfg,
+        serde_json::to_string(&json!({
+            "settings": {"listen": format!("127.0.0.1:{api_port}")},
+            "dns": {"listen": [format!("127.0.0.1:{dns_port}")]},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (status, text) = run_daemon_expect_exit(&cfg, &[], Duration::from_secs(6));
+    assert!(!status.success(), "daemon should fail on busy API port: {text}");
+    assert!(
+        text.contains("cannot start API") && text.contains("settings.listen"),
+        "API conflict message should be actionable:\n{text}"
+    );
+    assert!(TcpListener::bind(("127.0.0.1", dns_port)).is_ok());
+    assert!(UdpSocket::bind(("127.0.0.1", dns_port)).is_ok());
+    drop(busy_api);
 }
 
 #[test]

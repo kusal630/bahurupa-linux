@@ -1,8 +1,8 @@
-# Rethink Root — Linux edition (Rust)
+# Spectra — Linux edition (Rust)
 
-**System-wide DNS firewall, per-app blocker, transparent proxy and Fortinet/filtered-network bypass toolkit for Linux desktops — a native Rust workspace modelled after the RethinkDNS Android app.**
+**System-wide DNS firewall, per-app blocker, transparent proxy and Fortinet/filtered-network bypass toolkit for Linux desktops — a native Rust workspace inspired by modern Android DNS firewall apps.**
 
-Rethink Root runs one small daemon that can own DNS for the whole system, installs dedicated `iptables`/`ip6tables` chains for per-app policy, and transparently routes outbound TCP through your own HTTP/SOCKS5 or TLS-wrapped proxy. Everything is controlled from the native desktop app, the local web UI on `127.0.0.1:8777`, or the `rethinkctl` CLI.
+Spectra runs one small daemon that can own DNS for the whole system, installs dedicated `iptables`/`ip6tables` chains for per-app policy, and transparently routes outbound TCP through your own HTTP/SOCKS5 or TLS-wrapped proxy. Everything is controlled from the native desktop app, the local web UI on `127.0.0.1:8777`, or the `rethinkctl` CLI.
 
 * **Daemon**: `rethinkd` — Rust binary (std threads + blocking I/O, no async runtime), ~2.7 MB stripped, about 4 MB idle RSS in standard mode; the GeoIP range table loads lazily only while the Statistics page is open.
 * **Desktop app**: `rethink-app` — native `eframe`/`egui` window (no browser, no Python/GTK bindings needed) with bundled Inter and JetBrains Mono typography: Home, Firewall, DNS & Blocklists, Fortinet Bypass, Proxy, Logs & Activity, Statistics, Configure, About. Layouts adapt from a 360×320 tile through half/quarter/stacked COSMIC/Pop!_OS tilings to full screen.
@@ -29,6 +29,25 @@ Rethink Root runs one small daemon that can own DNS for the whole system, instal
 
 Everything is undoable: `rethinkctl off` or the UI switch removes our chains/jumps and leaves the rest of your firewall untouched, because rules only live in our own chains.
 
+### Startup, failure and cleanup safety
+
+Stopping, crashing, failing to start, restarting or uninstalling Spectra never leaves
+the laptop without internet:
+
+* DNS, transparent proxy and API listeners are bound **before** any `iptables`/`ip6tables`
+  redirect is installed. If a configured port is occupied, the daemon exits with an
+  explicit error naming the listener and setting (`dns.listen`, `proxy.local_port` or
+  `settings.listen`), and any partially applied rules are rolled back.
+* Redirect rules are only emitted for listeners that are actually bound; runtime apply
+  failures roll back instead of blackholing traffic.
+* Shutdown removes our jumps, flushes and deletes our own chains, and is idempotent.
+  The systemd unit also runs `ExecStopPost=/usr/bin/rethinkd --cleanup --config /etc/rethinkd/config.json`,
+  and the `.deb` prerm/postrm/postinst scripts run the same cleanup on upgrade, removal
+  and purge. A per-config instance lock stops two daemons from fighting over the same
+  config, and `rethinkd --cleanup [--dry-run]` lets you clear stale rules manually.
+* Only our own `RETHINK_*` chains and jumps are touched; the rest of the firewall is
+  left alone.
+
 ## Build & test
 
 Requires Rust (1.85+; built with 1.95) and Cargo. X11 and Wayland clients are loaded dynamically by the GUI at runtime.
@@ -37,7 +56,7 @@ Requires Rust (1.85+; built with 1.95) and Cargo. X11 and Wayland clients are lo
 cargo build --release -p rethinkd -p rethinkctl -p rethink-app
 cargo test --workspace        # core unit tests + live dry-run API/CLI/headless UI tests
 make smoke                    # boots dry-run daemon, checks API/UI/CLI/selftest, no display needed
-make deb                      # builds dist/rethinkd_<ver>_amd64.deb + source tarball + SHA256SUMS
+make deb                      # builds dist/spectra_<ver>_amd64.deb + source tarball + SHA256SUMS
 ```
 
 Unprivileged development:
@@ -57,13 +76,13 @@ RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --ui          # p
 
 ```bash
 make deb
-sudo dpkg -i dist/rethinkd_0.4.0_amd64.deb
+sudo dpkg -i dist/spectra_0.5.0_amd64.deb
 sudo apt-get install -f        # pulls in iptables / xdg-utils if needed
 ```
 
 The postinst creates a `rethinkd` system user, enables `rethinkd.service`, adds the installing user to the `rethinkd` group and copies the API token to `~/.config/rethinkd/token` so the app/CLI work before your next login.
 
-Then launch **Rethink Root** from your app grid or terminal:
+Then launch **Spectra** from your app grid or terminal:
 
 ```bash
 rethink-app                   # native Rust eframe/egui app
@@ -112,9 +131,9 @@ directly, and the package ships the privileged unit (`CAP_NET_ADMIN`,
 Pushing a `v*` tag (or manually running the **Release** GitHub Actions workflow
 with a tag) builds and publishes:
 
-- Linux x86_64: `rethinkd_<version>_amd64.deb`, `rethinkd_<version>_linux_amd64.tar.gz`, `SHA256SUMS.txt`
-- Windows x86_64: `rethinkd_<version>_windows_x86_64.zip` (+ `.sha256`)
-- macOS: `rethinkd_<version>_macos_arm64.tar.gz` and `rethinkd_<version>_macos_x86_64.tar.gz` (+ `.sha256`)
+- Linux x86_64: `spectra_<version>_amd64.deb`, `spectra_<version>_linux_amd64.tar.gz`, `SHA256SUMS.txt`
+- Windows x86_64: `spectra_<version>_windows_x86_64.zip` (+ `.sha256`)
+- macOS: `spectra_<version>_macos_arm64.tar.gz` and `spectra_<version>_macos_x86_64.tar.gz` (+ `.sha256`)
 
 Existing releases are updated in place (assets re-uploaded), never deleted. The source
 tarball builds the Rust workspace with `cargo build --release -p rethinkd -p rethinkctl -p rethink-app`.
@@ -149,7 +168,7 @@ background at daemon start when missing, and enabling an empty category fetches 
 automatically, so counts populate without a manual refresh. The app also lists selectable
 preset lists (HaGeZi PRO mini, HaGeZi Threat Intelligence mini, Phishing Army, HaGeZi
 NSFW/Social/Gambling mini, OISD Big, StevenBlack Fake News) with **Add / enable / remove**
-controls, mirrors of RethinkDNS's preset list picker. Custom URL lists accept hosts,
+controls, mirrors the preset list picker style of modern DNS firewall apps. Custom URL lists accept hosts,
 plain-domain, dnsmasq, wildcard (`*.domain`) and Adblock-style (`||domain^`) formats via
 automatic detection; adding a URL that is already present reuses the existing entry.
 Use **Test a domain** or `rethinkctl test <domain>` to check `domain:block`, `domain:allow`,
@@ -288,12 +307,12 @@ Why it works and what it does **not** do:
 
 ## API & web UI
 
-The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.4). All `/api/*` routes except `/api/session` require `X-Auth-Token` or the `rethink_token` cookie. Bypass routes: `GET/POST /api/bypass`, `POST /api/bypass/probe`, `POST /api/bypass/activate`, `POST /api/bypass/disable`. Proxy rotation routes: `GET/POST /api/proxy/public-ip`, `POST /api/proxy/rotate`, `POST /api/proxy/rotation`, `POST /api/proxy/rotation/release` (release one/more cooldown entries and optionally switch now); `POST /api/proxy` also validates `exempt_cidrs`. Blocklist routes return category descriptions and preset catalog (`GET /api/blocklists`), support `POST /api/blocklists/refresh?background=1`, and WireGuard routes include `POST /api/proxy/import-wireguard` and `POST /api/proxy/wireguard/helper` (auto-install). v0.4 adds `GET /api/apps/usage`, `POST /api/firewall` (QUIC block + IP denylist), `POST/DELETE /api/dns/rewrite[/<domain>]`, `GET /api/service`, and `POST /api/service/autostart`. Static web UI assets are embedded in the daemon binary.
+The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.5). All `/api/*` routes except `/api/session` require `X-Auth-Token` or the `rethink_token` cookie. Bypass routes: `GET/POST /api/bypass`, `POST /api/bypass/probe`, `POST /api/bypass/activate`, `POST /api/bypass/disable`. Proxy rotation routes: `GET/POST /api/proxy/public-ip`, `POST /api/proxy/rotate`, `POST /api/proxy/rotation`, `POST /api/proxy/rotation/release` (release one/more cooldown entries and optionally switch now); `POST /api/proxy` also validates `exempt_cidrs`. Blocklist routes return category descriptions and preset catalog (`GET /api/blocklists`), support `POST /api/blocklists/refresh?background=1`, and WireGuard routes include `POST /api/proxy/import-wireguard` and `POST /api/proxy/wireguard/helper` (auto-install). v0.4 added `GET /api/apps/usage`, `POST /api/firewall` (QUIC block + IP denylist), `POST/DELETE /api/dns/rewrite[/<domain>]`, `GET /api/service`, and `POST /api/service/autostart`. Static web UI assets are embedded in the daemon binary.
 
 ## Repository layout
 
 ```text
-Cargo.toml                  Rust workspace (version 0.4.0)
+Cargo.toml                  Rust workspace (version 0.5.0)
 crates/rethink-core/        library: config, activity, dns (wire/upstream/server),
                             blocklists, http_client (rustls), firewall, proxy, geo,
                             bypass, client, util
@@ -304,7 +323,7 @@ src/rethinkd/ui/            web UI assets embedded into rethinkd
 docs/api.md                 HTTP API contract
 docs/research-fortinet-bypass.md  research, sources, limitations
 docs/fortinet-bypass-v2.md  deeper Fortinet/FortiOS bypass research + tunnel roadmap
-docs/android-parity.md      RethinkDNS Android parity matrix and gap list
+docs/android-parity.md      Android feature-parity matrix and gap list
 packaging/, systemd/        packager, smoke test, desktop entries, unit file, rethink-warp-helper, rethink-wg-helper
 src/, bin/, tests/          legacy Python implementation retained for reference
 AGENTS.md                   project context for coding agents
