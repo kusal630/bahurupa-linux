@@ -706,3 +706,9 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
 - UI: `worldmap.rs` rasterizes cached Modern heat + Classic 1000x395 world maps rendered in Stats below/above preserved GeoIP pills, counts, country and ASN lists; `icons.rs` redesigned all nav icons with soft duotone fills. Headless `--selftest` still passes.
 - Live WARP pool: 50 slots `rethink-warp-01..50` on ports 18081..18130 via helper; 50 profiles imported into root config, auto-rotation 30 min; SNUC exposes 5 distinct public IPs (duplicates reported honestly; strict rotation exhausts after fresh IPs used). Tor blocked on SNUC. Root `rethinkd 0.6.1` service active/enabled, protection ON, strict rotation success + honest no-fresh failure verified; `make smoke`/`make deb` passed, `.deb` installed live, selftest 0.6.1 errors=0.
 - Legacy Python edits under `src/`/`tests/`/`bin/` remain untouched/uncommitted; release `v0.6.1` assets published preserving older releases.
+
+
+### v0.6.1 addendum: Tor-over-bypass pool (2026-12-25)
+
+- Tor (installed `tor.service`, SOCKS 127.0.0.1:9050) works on SNUC when its TCP egress traverses the transparent proxy/WARP bypass; verified proxy-check-ips on Tor profiles.
+- Live pool: 30 WARP profiles (18081..18110) + 20 Tor profiles using SOCKS credential isolation (`socks5://torN:isolate@127.0.0.1:9050#Tor-N`) = 50 profiles, **24 distinct public IPs** observed (`rethinkctl proxy-check-ips`), 0 failed; 20 extra WARP user units 31..50 disabled to reduce overhead, one Tor daemon shared. Auto-rotation 30 min, strict rotation, profile IP checks all active; docs updated and pushed on main; release v0.6.1 assets unchanged/published.

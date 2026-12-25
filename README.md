@@ -269,8 +269,7 @@ Wi-Fi/route change and restarts stalled slots. Enable `sudo loginctl enable-ling
 "$USER"` if you want the helpers to start at boot before login.
 
 **Duplicate IPs are honest reality:** Cloudflare may give several WARP devices the same
-public IP (observed on SNUC: 50 WARP slots collapsed to only 5 distinct exit IPs
-`104.28.225.171/.172`, `104.28.193.171/.172` and `104.28.252.175`). The helper and `GET /api/proxy` report the distinct count, each saved profile's
+public IP (observed on SNUC: 50 WARP slots collapsed to only 5 distinct exit IPs). **Tor over the bypass path:** because the transparent proxy carries the local Tor daemon's TCP through the Fortinet-bypass/WARP tunnel, Tor works on SNUC too; using Tor's SOCKS username/password circuit isolation (`socks5://torN:isolate@127.0.0.1:9050#Tor-N`) gives one distinct Tor exit per saved profile (20 Tor profiles + 30 WARP profiles = **50 saved profiles / 24 distinct public IPs observed live** on SNUC). Tor profiles share the single low-RAM `tor` daemon (no extra processes per profile). The helper and `GET /api/proxy` report the distinct count, each saved profile's
 observed public IP, and duplicate/shared-IP groups (`rethinkctl proxy-check-ips` lists
 the pool from the terminal; the Proxy page probes automatically and shows per-row
 `public IP` / `duplicate` badges); they never claim unique exits when the network
@@ -288,9 +287,9 @@ Why it works and what it does **not** do:
 
 - WARP MASQUE rides inside normal TLS/HTTP/2 to TCP/443, so it survives SNI/category
   blocking as long as Cloudflare's WARP endpoints are reachable. Multiple WARP
-  endpoints yielded distinct exits for real timed rotation; on SNUC 50 WARP slots
-  produced 5 distinct public IPs, so strict rotation can make only four fresh
-  changes before no fresh exit remains (it then refuses instead of reusing an IP).
+  endpoints yielded distinct exits for real timed rotation; on SNUC 30 WARP slots produced 5 distinct public IPs and 20 credential-isolated
+  Tor profiles (carried through the bypass tunnel) produced 19+ more, for 24
+  distinct public IPs observed live among 50 profiles (it then refuses instead of reusing an IP).
   Any cooldown entry can be released explicitly from the Proxy page or with
   `rethinkctl proxy-release`.
 - The local helper dials public WARP endpoints. `proxy.exempt_cidrs` defaults to
