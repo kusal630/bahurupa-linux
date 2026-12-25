@@ -1,14 +1,14 @@
 [Desktop Entry]
 Type=Application
-Name=Spectra
+Name=NetFence
 GenericName=DNS Firewall
 Comment=System-wide DNS firewall, per-app blocking and proxy
 Exec=rethink-app
 TryExec=rethink-app
-Icon=io.github.kusal630.Spectra
+Icon=io.github.kusal630.NetFence
 Terminal=false
 StartupNotify=true
-StartupWMClass=io.github.kusal630.Spectra
+StartupWMClass=io.github.kusal630.NetFence
 Categories=Network;Security;Settings;
 Keywords=firewall;dns;adblock;tracker;privacy;proxy;root;fortinet;doh;dot;
 X-GNOME-UsesNotifications=true

@@ -1,6 +1,6 @@
-# Android parity audit — Android DNS firewall reference vs Spectra (Linux)
+# Android parity audit — Android DNS firewall reference vs NetFence (Linux)
 
-Status: 2026-12-25 (v0.5.0; feature parity from v0.4.0, v0.5.0 is lifecycle + Spectra rebrand). Scope: feature parity tracking. Sources: this repo
+Status: 2026-12-25 (v0.6.0; feature parity from v0.4.0, v0.6.0 is lifecycle + NetFence rebrand). Scope: feature parity tracking. Sources: this repo
 (`crates/`, `docs/api.md`, `PROJECT_STATUS.md`) and the Android reference project README
 (reference project README, fetched 2026-12-22). Items marked *(assumed)* are
 known app behavior not stated in that README; verify against a current build before
@@ -10,7 +10,7 @@ Legend: **impl** = implemented, **part** = partial, **miss** = missing.
 
 ## 1. Feature matrix
 
-| Area | Android reference (expected) | Spectra Linux (current) | Gap |
+| Area | Android reference (expected) | NetFence Linux (current) | Gap |
 | --- | --- | --- | --- |
 | DNS filtering & blocklists | Cloud resolver with user denylists/allowlists; ~100+ list catalog; per-app DNS rules; DNS rewrites | **part** — 7 built-in categories + builtin seed, 8 one-click preset lists, custom URL lists (hosts/domains/dnsmasq/wildcard/adblock), walk-up suffix matching, local rewrites (`blocklists.rs`, `/api/blocklists*`, `/api/dns/rewrite`) | Catalog breadth (not 100+ categories), per-app DNS rules, CNAME rewrites |
 | Custom domain rules | Wildcard/regex denylists, allowlist overrides, rewrites | **impl (v0.4.0)** — exact domains, `*.wildcard` subdomains and `re:<regex>` block/allow rules via `normalise_domain_rule`; local A/AAAA rewrites for exact/wildcard domains (`domains.rewrites`, `POST /api/dns/rewrite`, DNS page UI) | Rule tags/labels; CNAME targets |

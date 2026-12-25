@@ -7,7 +7,7 @@ built into `rethinkd`, and what this tool cannot defeat. See
 (FortiOS 7.6/8.x DoH/DoQ/ECH controls, DPI-resistant tunnel comparison, and the roadmap
 for external Xray/VLESS+REALITY, Hysteria2, WireGuard and diagnostics integration).
 
-> Scope and ethics: Spectra implements **standards-based circumvention** — encrypted
+> Scope and ethics: NetFence implements **standards-based circumvention** — encrypted
 > DNS (DoH/DoT) with bootstrap IPs, endpoint probing/auto-fallback, and TLS-wrapped
 > user-controlled proxies. It does **not** exploit FortiGate vulnerabilities (e.g.
 > CVE-2022-40684 admin auth bypass or FG-IR-24-053 DNS type-65 filter bypass) and does not
@@ -28,7 +28,7 @@ documentation and independent research:
 | DNS inspection for DoT/DoH (FortiOS 7.0+) | Explicit-proxy/DoS inspection features for encrypted DNS | Encrypted DNS is not invisible to a FortiGate that is in-path |
 | DoH server external blocklists (FortiOS 7.6+) | Ships/maintains lists of known public DoH server IPs/domains (`DoH_Servers`) | Well-known DoH hosts (Cloudflare, Google, etc.) may be blocked by IP or SNI |
 | TLS/SSL deep inspection | MITM with enterprise-trusted CA; can see SNI/HTTP host/paths | Defeats SNI-based hiding and custom DoH endpoints if the CA is trusted |
-| ECH control (FortiOS 7.6/8.x) | DNS filters can strip ECH config from DNS responses; 8.x can block ECH TLS | ECH cannot be relied on; Spectra's rustls client does not advertise ECH anyway |
+| ECH control (FortiOS 7.6/8.x) | DNS filters can strip ECH config from DNS responses; 8.x can block ECH TLS | ECH cannot be relied on; NetFence's rustls client does not advertise ECH anyway |
 | Default-deny egress | Only allow-listed destinations/ports leave the network | No client-side technique can reach the outside |
 
 Sources:
@@ -110,7 +110,7 @@ inside TLS rather than plain 53.
    your resolver/exit node is not among them, no client-side DNS/proxy trick works.
 3. **Blocking all DoH/DoT endpoints by IP/SNI** including custom ones (e.g. only allow
    corporate resolver). Use an external tunnel that blends with allowed traffic if permitted.
-4. **ECH.** Spectra's rustls client does not enable ECH; FortiOS 8.x can strip/block ECH
+4. **ECH.** NetFence's rustls client does not enable ECH; FortiOS 8.x can strip/block ECH
    anyway. SNI is visible to an in-path observer.
 5. **Application control fingerprinting VPN/tunnel protocols.** A plain HTTP/SOCKS proxy or
    TLS-wrapped proxy on 443 may still be fingerprinted or the exit IP blocked.

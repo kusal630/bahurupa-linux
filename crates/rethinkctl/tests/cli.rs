@@ -49,12 +49,14 @@ impl Fixture {
         std::fs::create_dir_all(&dir).unwrap();
         let port = free_port();
         let dns_port = free_port();
+        let proxy_port = free_port();
         let config = dir.join("config.json");
         std::fs::write(
             &config,
             serde_json::to_string(&json!({
                 "settings": {"listen": format!("127.0.0.1:{port}")},
                 "dns": {"listen": [format!("127.0.0.1:{dns_port}")]},
+                "proxy": {"local_port": proxy_port},
             }))
             .unwrap(),
         )
@@ -232,7 +234,7 @@ fn cli_commands_against_live_daemon() {
     let out = fx.ctl(&[]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("protection : ON"));
-    assert!(fx.ctl_ok(&["status"]).contains("rethinkd 0.5.0"));
+    assert!(fx.ctl_ok(&["status"]).contains("rethinkd 0.6.0"));
 
     // on/off
     assert!(fx.ctl_ok(&["off"]).contains("protection disabled"));

@@ -1,6 +1,6 @@
 [Unit]
-Description=Spectra — system-wide DNS firewall and per-app blocker
-Documentation=https://github.com/kusal630/spectra-linux
+Description=NetFence — system-wide DNS firewall and per-app blocker
+Documentation=https://github.com/kusal630/netfence-linux
 Wants=network-online.target
 After=network-online.target
 

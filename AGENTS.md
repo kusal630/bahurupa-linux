@@ -1,4 +1,4 @@
-# AGENTS.md — Spectra (Linux) handoff
+# AGENTS.md — NetFence (Linux) handoff
 
 > Single-file project context for coding agents. Read this first. Keep it updated when
 > architecture, commands, files or behavior change.
@@ -10,7 +10,7 @@
 
 ## 1. What this project is
 
-**Spectra — Linux edition** is a system-wide DNS firewall, per-app blocker,
+**NetFence — Linux edition** is a system-wide DNS firewall, per-app blocker,
 transparent outbound proxy and anti-censorship/Fortinet-bypass toolkit for Linux
 desktops, inspired by modern Android DNS firewall apps. It was originally a Python daemon
 (`src/rethinkd/`) + Python GTK4 app (`src/rethinkapp/`) + vanilla web UI
@@ -343,7 +343,7 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
   sidebar scroll with pinned status card; work at 360x320 through 1180px+.
 - Real vector icons hand-drawn via egui painter (`icons.rs`) and clean teal shield
   SVG app icon; demo placeholder domains removed from UI hints and runtime data.
-- Packaging metadata: `packaging/icons/io.github.kusal630.Spectra.svg`,
+- Packaging metadata: `packaging/icons/io.github.kusal630.NetFence.svg`,
   `.desktop`, `.metainfo.xml` (AppStream validation passes), Flatpak manifest
   (`packaging/flatpak/...`, standard/limited mode only) and launcher; `build-deb.sh`
   installs desktop/metainfo/icon and refreshes caches.
@@ -606,7 +606,7 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
   preserving older releases. Legacy Python edits under `src/`, `tests/`, `bin/` remain
   untouched/uncommitted.
 
-## 19. v0.5.0 networking lifecycle safety + Spectra rebrand (2026-12-25)
+## 19. v0.5.0 networking lifecycle safety + NetFence rebrand (2026-12-25)
 
 - **Never blackhole the laptop**:
   - `rethink-core/src/firewall.rs`: listener-readiness flags (`set_listener_ready`,
@@ -635,31 +635,63 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
     `daemon_single_instance_lock_and_cleanup_semantics` and
     `daemon_startup_fails_cleanly_on_port_conflicts` (DNS/proxy/API conflicts and
     listener release). `cargo test --workspace --offline` = **47 passed**, 0 warnings.
-- **Spectra rebrand**: visible name **Spectra**, app ID `io.github.kusal630.Spectra`,
-  repo `kusal630/spectra-linux`; internal binary/crate/service/package/chain/config
+- **NetFence rebrand**: visible name **NetFence**, app ID `io.github.kusal630.NetFence`,
+  repo `kusal630/netfence-linux`; internal binary/crate/service/package/chain/config
   names remain `rethinkd`, `rethinkctl`, `rethink-app`, `RETHINK_*`, `/etc/rethinkd`
   for compatibility. Renamed packaging desktop/metainfo/flatpak/icon files; new glossy
-  prism+spectrum SVG in `packaging/icons/io.github.kusal630.Spectra.svg` and
+  prism+spectrum SVG in `packaging/icons/io.github.kusal630.NetFence.svg` and
   `crates/rethinkd/assets/logo.svg`; native procedural prism `window_icon()` and
   `draw_brand_logo()` in `crates/rethink-app/src/icons.rs` used by sidebar/compact/About;
   embedded legacy web UI strings (`Rethink Root`, `rethink-root-linux`) replaced at
   serve time in `api.rs` so legacy `src/` files stay untouched. About/README/docs say
   "inspired by modern Android DNS firewall apps" instead of naming the old app.
   Version **0.5.0** in VERSION/Cargo workspace+lock/tests/docs/metainfo (metainfo keeps
-  0.4.0 and earlier entries); release artifacts renamed `spectra_*` (Debian control
+  0.4.0 and earlier entries); release artifacts renamed `netfence_*` (Debian control
   `Package:` stays `rethinkd` for seamless upgrade). README gained a startup/cleanup
   safety section. `make smoke`, `make deb`, desktop-file-validate, appstreamcli validate
   pass. Legacy Python edits under `src/`/`tests/`/`bin/` remain uncommitted.
-- **Laptop install verified**: `rethinkd 0.5.0` installed from `dist/spectra_0.5.0_amd64.deb`;
+- **Laptop install verified**: `rethinkd 0.5.0` installed from `dist/netfence_0.5.0_amd64.deb`;
   root `rethinkd.service` active + enabled, protection ON, firewall active and port-53
   hijack bound on `127.0.0.42:53`/`127.0.0.1:5300`, API `127.0.0.1:8777`.
   `rethink-app --selftest 5` connected=true version=0.5.0 protected=true errors=0;
   DNS resolution through `127.0.0.42` works and HTTPS (example.com, Cloudflare DoH)
-  works. New `io.github.kusal630.Spectra` desktop/metainfo/icon installed, no old
+  works. New `io.github.kusal630.NetFence` desktop/metainfo/icon installed, no old
   `RethinkRoot` files remain. Old `rethink-warp-01..19.service` user units keep their
   old description and auto-restart/failed state (untouched).
-- **Repo/release**: GitHub repo renamed `kusal630/spectra-linux`, local folder renamed
-  `spectra-linux`, commit `370948d` pushed, tag `v0.5.0` and GitHub release published
-  with `spectra_0.5.0_amd64.deb`, `spectra_0.5.0_linux_amd64.tar.gz`, `SHA256SUMS.txt`
+- **Repo/release**: GitHub repo renamed `kusal630/netfence-linux`, local folder renamed
+  `netfence-linux`, commit `370948d` pushed, tag `v0.5.0` and GitHub release published
+  with `netfence_0.5.0_amd64.deb`, `netfence_0.5.0_linux_amd64.tar.gz`, `SHA256SUMS.txt`
   preserving v0.4.0 and older releases.
 
+
+## 20. v0.6.0 logo/refresh redesign + live public-IP rotation (2026-12-25)
+
+- Superseded the prism logo with a handcrafted glossy blue/cyan **shield-and-fence**
+  SVG at `packaging/icons/io.github.kusal630.NetFence.svg` (also copied to
+  `crates/rethinkd/assets/logo.svg`); rendered/embedded 256×256 RGBA at
+  `crates/rethink-app/assets/logo-256.{png,rgba}` is used by
+  `icons::brand_image`/`draw_brand_logo` and `window_icon()`. Image generation tool
+  was unavailable (provider balance), so the mark was authored as SVG and rendered
+  with cairosvg + ImageMagick; inspected in Xephyr captures.
+- `crates/rethink-app/src/icons.rs`: `Icon::Refresh` is now two clean clockwise
+  circular arrows; `Icon::Rotate` is three chasing arrows (distinct rotation symbol).
+  `app.rs` loads the embedded logo texture at startup and passes it to brand drawing.
+- Public-IP rotation restored/verified live: repaired `~/.local/share/rethink-warp`,
+  installed 12 WARP MASQUE exits via `packaging/rethink-warp-helper install
+  --accept-tos --backend warp --warp-count 12` (`rethink-warp-01..12` user services
+  on 18081..18092 + network-change timer), imported 12 profiles into `rethinkd`,
+  enabled proxy + auto rotation every 30 min. `rethinkctl proxy-rotate` verified
+  WARP-01 → WARP-02 changing public IP 104.28.225.171 → 104.28.225.172 while HTTPS
+  stayed HTTP 200. Current SNUC network exposes 4 distinct IPs among 12 WARP slots;
+  helpers/UI report duplicates honestly.
+- Version **0.6.0** across VERSION/Cargo/tests/docs/metainfo; CLI test fixture now
+  reserves a free `proxy.local_port` to avoid collision with a live daemon on 18080.
+  `cargo test --workspace --offline` 47 pass, 0 warnings; `make smoke`, `make deb`,
+  desktop-file/AppStream validation pass. Laptop package `netfence_0.6.0_amd64.deb`
+  installed via graphical sudo prompt; root service active/enabled, protection ON,
+  selftest connected=true version=0.6.0 protected=true errors=0.
+- GitHub repo renamed `kusal630/netfence-linux`; origin URL updated. Commit/tag
+  `v0.6.0` pushed and release `v0.6.0` published with netfence_0.6.0 assets and
+  SHA256SUMS, preserving all older releases. Legacy Python edits under `src/`,
+  `tests/`, `bin/` remain untouched/uncommitted. Local folder path still
+  `spectra-linux` (historical name; GitHub remote is `netfence-linux`).

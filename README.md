@@ -1,8 +1,8 @@
-# Spectra — Linux edition (Rust)
+# NetFence — Linux edition (Rust)
 
 **System-wide DNS firewall, per-app blocker, transparent proxy and Fortinet/filtered-network bypass toolkit for Linux desktops — a native Rust workspace inspired by modern Android DNS firewall apps.**
 
-Spectra runs one small daemon that can own DNS for the whole system, installs dedicated `iptables`/`ip6tables` chains for per-app policy, and transparently routes outbound TCP through your own HTTP/SOCKS5 or TLS-wrapped proxy. Everything is controlled from the native desktop app, the local web UI on `127.0.0.1:8777`, or the `rethinkctl` CLI.
+NetFence runs one small daemon that can own DNS for the whole system, installs dedicated `iptables`/`ip6tables` chains for per-app policy, and transparently routes outbound TCP through your own HTTP/SOCKS5 or TLS-wrapped proxy. Everything is controlled from the native desktop app, the local web UI on `127.0.0.1:8777`, or the `rethinkctl` CLI.
 
 * **Daemon**: `rethinkd` — Rust binary (std threads + blocking I/O, no async runtime), ~2.7 MB stripped, about 4 MB idle RSS in standard mode; the GeoIP range table loads lazily only while the Statistics page is open.
 * **Desktop app**: `rethink-app` — native `eframe`/`egui` window (no browser, no Python/GTK bindings needed) with bundled Inter and JetBrains Mono typography: Home, Firewall, DNS & Blocklists, Fortinet Bypass, Proxy, Logs & Activity, Statistics, Configure, About. Layouts adapt from a 360×320 tile through half/quarter/stacked COSMIC/Pop!_OS tilings to full screen.
@@ -31,7 +31,7 @@ Everything is undoable: `rethinkctl off` or the UI switch removes our chains/jum
 
 ### Startup, failure and cleanup safety
 
-Stopping, crashing, failing to start, restarting or uninstalling Spectra never leaves
+Stopping, crashing, failing to start, restarting or uninstalling NetFence never leaves
 the laptop without internet:
 
 * DNS, transparent proxy and API listeners are bound **before** any `iptables`/`ip6tables`
@@ -56,7 +56,7 @@ Requires Rust (1.85+; built with 1.95) and Cargo. X11 and Wayland clients are lo
 cargo build --release -p rethinkd -p rethinkctl -p rethink-app
 cargo test --workspace        # core unit tests + live dry-run API/CLI/headless UI tests
 make smoke                    # boots dry-run daemon, checks API/UI/CLI/selftest, no display needed
-make deb                      # builds dist/spectra_<ver>_amd64.deb + source tarball + SHA256SUMS
+make deb                      # builds dist/netfence_<ver>_amd64.deb + source tarball + SHA256SUMS
 ```
 
 Unprivileged development:
@@ -76,13 +76,13 @@ RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --ui          # p
 
 ```bash
 make deb
-sudo dpkg -i dist/spectra_0.5.0_amd64.deb
+sudo dpkg -i dist/netfence_0.6.0_amd64.deb
 sudo apt-get install -f        # pulls in iptables / xdg-utils if needed
 ```
 
 The postinst creates a `rethinkd` system user, enables `rethinkd.service`, adds the installing user to the `rethinkd` group and copies the API token to `~/.config/rethinkd/token` so the app/CLI work before your next login.
 
-Then launch **Spectra** from your app grid or terminal:
+Then launch **NetFence** from your app grid or terminal:
 
 ```bash
 rethink-app                   # native Rust eframe/egui app
@@ -131,9 +131,9 @@ directly, and the package ships the privileged unit (`CAP_NET_ADMIN`,
 Pushing a `v*` tag (or manually running the **Release** GitHub Actions workflow
 with a tag) builds and publishes:
 
-- Linux x86_64: `spectra_<version>_amd64.deb`, `spectra_<version>_linux_amd64.tar.gz`, `SHA256SUMS.txt`
-- Windows x86_64: `spectra_<version>_windows_x86_64.zip` (+ `.sha256`)
-- macOS: `spectra_<version>_macos_arm64.tar.gz` and `spectra_<version>_macos_x86_64.tar.gz` (+ `.sha256`)
+- Linux x86_64: `netfence_<version>_amd64.deb`, `netfence_<version>_linux_amd64.tar.gz`, `SHA256SUMS.txt`
+- Windows x86_64: `netfence_<version>_windows_x86_64.zip` (+ `.sha256`)
+- macOS: `netfence_<version>_macos_arm64.tar.gz` and `netfence_<version>_macos_x86_64.tar.gz` (+ `.sha256`)
 
 Existing releases are updated in place (assets re-uploaded), never deleted. The source
 tarball builds the Rust workspace with `cargo build --release -p rethinkd -p rethinkctl -p rethink-app`.
@@ -312,7 +312,7 @@ The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.5). All 
 ## Repository layout
 
 ```text
-Cargo.toml                  Rust workspace (version 0.5.0)
+Cargo.toml                  Rust workspace (version 0.6.0)
 crates/rethink-core/        library: config, activity, dns (wire/upstream/server),
                             blocklists, http_client (rustls), firewall, proxy, geo,
                             bypass, client, util

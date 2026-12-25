@@ -3,8 +3,13 @@
 //! Every icon is painted from primitives on a 24x24 grid so the interface
 //! never depends on symbol glyphs being present in the bundled fonts.
 
-use eframe::egui::{self, Color32, CornerRadius, Painter, Rect, Shape, Stroke, StrokeKind};
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, Painter, Rect, Shape, Stroke, StrokeKind, TextureHandle,
+};
 use std::f32::consts::TAU;
+
+const BRAND_RGBA: &[u8] = include_bytes!("../assets/logo-256.rgba");
+const BRAND_SIZE: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
@@ -163,9 +168,9 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             dot(12.0, 15.9, 1.15);
         }
         Icon::Refresh => {
-            let pts = arc(12.0, 12.0, 7.6, 7.6, -0.35 * std::f32::consts::PI, 1.30 * std::f32::consts::PI, 30);
-            line(pts);
-            line(vec![(17.6, 4.4), (18.4, 9.1), (13.7, 9.8)]);
+            // Two clean circular arrows (classic sync/refresh symbol).
+            circular_arrow(painter, &p, 12.0, 12.0, 7.4, 3.55, 6.06, color, sw);
+            circular_arrow(painter, &p, 12.0, 12.0, 7.4, 0.44, 2.95, color, sw);
         }
         Icon::Close => {
             line(vec![(6.6, 6.6), (17.4, 17.4)]);
@@ -175,13 +180,13 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(vec![(5.2, 12.4), (10.0, 17.2), (18.8, 7.0)]);
         }
         Icon::Rotate => {
-            let pts = arc(12.0, 12.0, 7.4, 7.4, -0.42 * std::f32::consts::PI, 1.28 * std::f32::consts::PI, 34);
-            line(pts);
-            let a = 1.28 * std::f32::consts::PI;
-            let ex = 12.0 + 7.4 * a.cos();
-            let ey = 12.0 + 7.4 * a.sin();
-            line(vec![(ex, ey), (ex, ey + 4.6)]);
-            line(vec![(ex, ey), (ex + 4.6, ey)]);
+            // Three chasing arrows for public-IP / exit rotation.
+            let step = TAU / 3.0;
+            for k in 0..3 {
+                let a0 = k as f32 * step - 0.22;
+                let a1 = a0 + step - 0.62;
+                circular_arrow(painter, &p, 12.0, 12.0, 7.1, a0, a1, color, sw);
+            }
         }
         Icon::Globe => {
             painter.circle_stroke(p(12.0, 12.0), 8.2 * s, stroke);
@@ -200,180 +205,67 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let _ = thin;
 }
 
-/// Paint the colorful Spectra brand mark: a glossy glass prism splitting a
-/// white beam into a spectrum, inside a deep indigo rounded tile.
-pub fn draw_brand_logo(painter: &Painter, rect: Rect) {
-    let side = rect.width().min(rect.height());
-    let tile = Rect::from_center_size(rect.center(), egui::vec2(side, side));
-    let radius = CornerRadius::same((side * 0.22).round().clamp(5.0, 18.0) as u8);
-    painter.rect_filled(tile, radius, Color32::from_rgb(0x17, 0x0b, 0x3a));
-    let p = painter.with_clip_rect(tile);
-    let c = |x: f32, y: f32| egui::pos2(tile.left() + x * side, tile.top() + y * side);
-    // Ambient magenta / cyan glows.
-    p.circle_filled(c(0.22, 0.22), side * 0.5, Color32::from_rgba_unmultiplied(255, 79, 216, 42));
-    p.circle_filled(c(0.86, 0.8), side * 0.48, Color32::from_rgba_unmultiplied(34, 211, 238, 40));
-    // Spectrum fan from the prism's right face.
-    let rays: [(Color32, f32, f32); 7] = [
-        (Color32::from_rgb(255, 77, 109), 0.48, 0.27),
-        (Color32::from_rgb(255, 159, 67), 0.50, 0.38),
-        (Color32::from_rgb(250, 204, 21), 0.51, 0.48),
-        (Color32::from_rgb(74, 222, 128), 0.52, 0.58),
-        (Color32::from_rgb(34, 211, 238), 0.53, 0.68),
-        (Color32::from_rgb(129, 140, 248), 0.54, 0.78),
-        (Color32::from_rgb(192, 132, 252), 0.55, 0.88),
-    ];
-    for (color, x1, y1) in rays {
-        p.line_segment(
-            [c(0.58, 0.58), c(x1 + 0.44, y1)],
-            Stroke::new((side * 0.05).max(1.4), color),
-        );
-    }
-    // Glass prism faces.
-    let apex = c(0.51, 0.24);
-    let left = c(0.25, 0.66);
-    let right = c(0.78, 0.66);
-    let mid = c(0.51, 0.60);
-    p.add(Shape::convex_polygon(
-        vec![apex, mid, left],
-        Color32::from_rgba_unmultiplied(125, 211, 252, 150),
-        Stroke::new((side * 0.035).max(1.0), Color32::from_rgb(224, 251, 255)),
+/// Draw a clockwise circular arrow arc with a crisp triangular arrowhead.
+fn circular_arrow<F: Fn(f32, f32) -> egui::Pos2>(
+    painter: &Painter,
+    to: &F,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    a0: f32,
+    a1: f32,
+    color: Color32,
+    width: f32,
+) {
+    let n = 28;
+    let pts: Vec<egui::Pos2> = (0..=n)
+        .map(|i| {
+            let a = a0 + (a1 - a0) * (i as f32 / n as f32);
+            to(cx + radius * a.cos(), cy + radius * a.sin())
+        })
+        .collect();
+    painter.add(Shape::line(pts, Stroke::new(width, color)));
+
+    let a = a1;
+    let ex = cx + radius * a.cos();
+    let ey = cy + radius * a.sin();
+    // Clockwise tangent and outward radial normal.
+    let tx = -a.sin();
+    let ty = a.cos();
+    let nx = a.cos();
+    let ny = a.sin();
+    let tip = to(ex + tx * 3.35, ey + ty * 3.35);
+    let bx = ex - tx * 0.55;
+    let by = ey - ty * 0.55;
+    let half = 3.35;
+    let left = to(bx + nx * half, by + ny * half);
+    let right = to(bx - nx * half, by - ny * half);
+    painter.add(Shape::convex_polygon(
+        vec![tip, left, right],
+        color,
+        Stroke::NONE,
     ));
-    p.add(Shape::convex_polygon(
-        vec![apex, right, mid],
-        Color32::from_rgba_unmultiplied(244, 114, 182, 150),
-        Stroke::new((side * 0.035).max(1.0), Color32::from_rgb(255, 226, 244)),
-    ));
-    // White refractive highlight.
-    p.line_segment(
-        [c(0.50, 0.30), c(0.37, 0.55)],
-        Stroke::new((side * 0.035).max(1.0), Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
-    );
-    p.circle_filled(c(0.43, 0.44), side * 0.025, Color32::from_white_alpha(220));
 }
 
-/// A 96x96 procedural application icon (prism + spectrum) for the window and
-/// task switcher. Avoiding a PNG crate dependency keeps the binary small while
-/// matching the SVG brand mark in packaging/icons.
+/// Decoded 256x256 RGBA brand mark for the native UI.
+pub fn brand_image() -> ColorImage {
+    ColorImage::from_rgba_unmultiplied([BRAND_SIZE, BRAND_SIZE], BRAND_RGBA)
+}
+
+/// Paint the colorful NetFence brand mark: a glossy blue-cyan shield with a
+/// luminous fence-and-network glyph inside a deep navy rounded tile.
+pub fn draw_brand_logo(painter: &Painter, rect: Rect, texture: &TextureHandle) {
+    let side = rect.width().min(rect.height());
+    let tile = Rect::from_center_size(rect.center(), egui::vec2(side, side));
+    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    painter.image(texture.id(), tile, uv, Color32::WHITE);
+}
+
+/// The same brand mark as the native window/task-switcher icon.
 pub fn window_icon() -> egui::IconData {
-    const N: usize = 96;
-    let mut rgba = vec![0u8; N * N * 4];
-    let seg_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
-        let vx = bx - ax;
-        let vy = by - ay;
-        let wx = px - ax;
-        let wy = py - ay;
-        let t = ((wx * vx + wy * vy) / (vx * vx + vy * vy).max(1e-6)).clamp(0.0, 1.0);
-        ((px - (ax + t * vx)).powi(2) + (py - (ay + t * vy)).powi(2)).sqrt()
-    };
-    let inside_tri = |x: f32, y: f32, tri: &[(f32, f32); 3]| -> bool {
-        let s = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| {
-            (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
-        };
-        let d1 = s(tri[0], tri[1], (x, y));
-        let d2 = s(tri[1], tri[2], (x, y));
-        let d3 = s(tri[2], tri[0], (x, y));
-        let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-        let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-        !(neg && pos)
-    };
-    // Prism triangle and its two glass faces in normalized [-1,1] coords.
-    let tri: [(f32, f32); 3] = [(0.02, -0.58), (0.48, 0.36), (-0.42, 0.36)];
-    let face_left: [(f32, f32); 3] = [(0.02, -0.58), (0.02, 0.20), (-0.42, 0.36)];
-    let face_right: [(f32, f32); 3] = [(0.02, -0.58), (0.48, 0.36), (0.02, 0.20)];
-    // Spectrum rays sorted by target y (red at top, violet at bottom).
-    let ray_colors: [[f32; 3]; 7] = [
-        [255.0, 77.0, 109.0],
-        [255.0, 159.0, 67.0],
-        [250.0, 204.0, 21.0],
-        [74.0, 222.0, 128.0],
-        [34.0, 211.0, 238.0],
-        [129.0, 140.0, 248.0],
-        [192.0, 132.0, 252.0],
-    ];
-    let ray_ends: [(f32, f32); 7] = [
-        (0.92, -0.46),
-        (0.96, -0.27),
-        (0.98, -0.08),
-        (0.98, 0.11),
-        (0.96, 0.30),
-        (0.92, 0.49),
-        (0.86, 0.68),
-    ];
-    let mix = |col: &mut [f32; 3], target: [f32; 3], a: f32| {
-        let a = a.clamp(0.0, 1.0);
-        for c in 0..3 {
-            col[c] += (target[c] - col[c]) * a;
-        }
-    };
-    for y in 0..N {
-        for x in 0..N {
-            let u = (x as f32 + 0.5) / N as f32 * 2.0 - 1.0;
-            let v = (y as f32 + 0.5) / N as f32 * 2.0 - 1.0;
-            let r = 0.34f32;
-            let edge_box = 0.90f32;
-            let qx = (u.abs() - (edge_box - r)).max(0.0);
-            let qy = (v.abs() - (edge_box - r)).max(0.0);
-            let d_round = (qx * qx + qy * qy).sqrt() - r;
-            let box_edge = u.abs().max(v.abs()) - edge_box;
-            let edge = if d_round > 0.0 { d_round } else { box_edge };
-            let inside = (1.0 - edge / 0.035).clamp(0.0, 1.0);
-            if inside <= 0.0 {
-                continue;
-            }
-            // Deep indigo gradient with magenta/cyan ambient glow.
-            let g = 1.0 - (v * 0.5 + 0.5) * 0.32;
-            let mut col = [23.0 * g, 11.0 * g, 58.0 * g];
-            let ga = (1.0 - ((u + 0.55).powi(2) + (v + 0.55).powi(2)).sqrt() / 1.15).clamp(0.0, 1.0);
-            let gb = (1.0 - ((u - 0.65).powi(2) + (v - 0.55).powi(2)).sqrt() / 1.15).clamp(0.0, 1.0);
-            mix(&mut col, [120.0, 30.0, 120.0], ga * 0.55);
-            mix(&mut col, [15.0, 95.0, 120.0], gb * 0.55);
-
-            // Spectrum rays behind the prism.
-            for (idx, (ex, ey)) in ray_ends.iter().enumerate() {
-                let d = seg_dist(u, v, 0.18, 0.12, *ex, *ey);
-                let a = (1.0 - (d - 0.035).abs() / 0.04).clamp(0.0, 1.0);
-                if a > 0.0 {
-                    mix(&mut col, ray_colors[idx], a * 0.95);
-                }
-            }
-            // White input beam entering the left side.
-            let beam = seg_dist(u, v, -0.62, 0.12, 0.02, 0.12);
-            let beam_a = (1.0 - (beam - 0.03).abs() / 0.035).clamp(0.0, 1.0);
-            mix(&mut col, [255.0, 255.0, 255.0], beam_a * 0.65);
-
-            // Glass prism faces.
-            if inside_tri(u, v, &tri) {
-                let mut glass = [120.0, 220.0, 255.0];
-                if inside_tri(u, v, &face_right) {
-                    glass = [244.0, 132.0, 200.0];
-                } else if inside_tri(u, v, &face_left) {
-                    glass = [125.0, 211.0, 252.0];
-                }
-                mix(&mut col, glass, 0.68);
-                let mut edge_d = f32::MAX;
-                for i in 0..3 {
-                    let (ax, ay) = tri[i];
-                    let (bx, by) = tri[(i + 1) % 3];
-                    edge_d = edge_d.min(seg_dist(u, v, ax, ay, bx, by));
-                }
-                let outline = (1.0 - (edge_d - 0.035).abs() / 0.035).clamp(0.0, 1.0);
-                mix(&mut col, [235.0, 252.0, 255.0], outline);
-                // Central facet line + highlight.
-                let facet = seg_dist(u, v, 0.02, -0.58, 0.02, 0.20);
-                mix(&mut col, [255.0, 255.0, 255.0], (1.0 - facet / 0.03).clamp(0.0, 1.0) * 0.55);
-                let hl = seg_dist(u, v, -0.02, -0.42, -0.20, -0.10);
-                mix(&mut col, [255.0, 255.0, 255.0], (1.0 - hl / 0.035).clamp(0.0, 1.0) * 0.6);
-            }
-            let i = (y * N + x) * 4;
-            rgba[i] = col[0].clamp(0.0, 255.0) as u8;
-            rgba[i + 1] = col[1].clamp(0.0, 255.0) as u8;
-            rgba[i + 2] = col[2].clamp(0.0, 255.0) as u8;
-            rgba[i + 3] = (255.0 * inside) as u8;
-        }
-    }
     egui::IconData {
-        rgba,
-        width: N as u32,
-        height: N as u32,
+        rgba: BRAND_RGBA.to_vec(),
+        width: BRAND_SIZE as u32,
+        height: BRAND_SIZE as u32,
     }
 }

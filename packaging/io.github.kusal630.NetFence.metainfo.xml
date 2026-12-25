@@ -1,16 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.kusal630.Spectra</id>
-  <name>Spectra</name>
+  <id>io.github.kusal630.NetFence</id>
+  <name>NetFence</name>
   <summary>System-wide DNS firewall, per-app blocker and encrypted-DNS bypass</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>Apache-2.0</project_license>
   <developer id="io.github.kusal630">
-    <name>Spectra contributors</name>
+    <name>NetFence contributors</name>
   </developer>
   <description>
     <p>
-      Spectra is a native Linux DNS firewall and per-app network blocker.
+      NetFence is a native Linux DNS firewall and per-app network blocker.
       With administrator privileges, one small daemon filters DNS for the whole
       system, applies per-application firewall policy with dedicated iptables
       chains, and can route outbound TCP through an HTTP, SOCKS5 or TLS-wrapped
@@ -42,10 +42,10 @@
       standard limited mode on high ports.
     </p>
   </description>
-  <launchable type="desktop-id">io.github.kusal630.Spectra.desktop</launchable>
-  <url type="homepage">https://github.com/kusal630/spectra-linux</url>
-  <url type="bugtracker">https://github.com/kusal630/spectra-linux/issues</url>
-  <url type="vcs-browser">https://github.com/kusal630/spectra-linux</url>
+  <launchable type="desktop-id">io.github.kusal630.NetFence.desktop</launchable>
+  <url type="homepage">https://github.com/kusal630/netfence-linux</url>
+  <url type="bugtracker">https://github.com/kusal630/netfence-linux/issues</url>
+  <url type="vcs-browser">https://github.com/kusal630/netfence-linux</url>
   <categories>
     <category>Network</category>
     <category>Security</category>
@@ -68,9 +68,19 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.6.0" date="2026-12-25">
+      <description>
+        <p>NetFence identity focused on the app's network-fencing purpose, a new glossy shield-and-fence app icon, clearer refresh and rotation symbols, and public-IP rotation ready for imported exit pools.</p>
+        <ul>
+          <li>Renamed to NetFence with a new shield-and-fence logo, app ID, desktop metadata and refreshed native/web UI branding; executable names stay compatible.</li>
+          <li>Redesigned native refresh icon as two clean circular arrows and the public-IP rotation icon as three chasing arrows.</li>
+          <li>Restored exit-pool profiles and enabled scheduled public-IP rotation; rotation verifies each new exit IP and skips dead or duplicate endpoints.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-25">
       <description>
-        <p>Spectra rebrand with a colorful prism logo, plus networking-lifecycle hardening so the laptop always keeps working internet when the daemon stops, crashes, fails to start, restarts or is uninstalled.</p>
+        <p>Desktop rebrand, plus networking-lifecycle hardening so the laptop always keeps working internet when the daemon stops, crashes, fails to start, restarts or is uninstalled.</p>
         <ul>
           <li>Transactional startup binds DNS, transparent proxy and API before installing any redirect; port conflicts fail cleanly with actionable messages and rollback partial rules.</li>
           <li>Per-config single-instance lock, always-on shutdown cleanup, new `rethinkd --cleanup`, systemd `ExecStopPost`, and .deb prerm/postrm/postinst firewall cleanup remove our iptables/ip6tables jumps and chains in every exit path.</li>

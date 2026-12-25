@@ -10,7 +10,7 @@ use state::run_selftest;
 
 fn usage() {
     println!(
-        "rethink-app — Spectra native desktop app\n\n\
+        "rethink-app — NetFence native desktop app\n\n\
          USAGE:\n    rethink-app [--page NAME] [--size WxH] [--selftest [SECONDS]] [--ui] [--version] [--help]\n\n\
          OPTIONS:\n    --page NAME      Open on home|firewall|dns|bypass|proxy|logs|stats|configure|about
     --size WxH       Initial window size (default 1180x800; adapts to tiling)\n    --selftest [N]   Run headless against the running daemon, print a report and exit\n    --ui             Print (and open) the web UI URL\n    --version        Print version and exit"
@@ -115,13 +115,13 @@ fn main() -> eframe::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size(size)
             .with_min_inner_size([360.0, 320.0])
-            .with_app_id("io.github.kusal630.Spectra")
+            .with_app_id("io.github.kusal630.NetFence")
             .with_icon(icons::window_icon())
-            .with_title("Spectra"),
+            .with_title("NetFence"),
         ..Default::default()
     };
     eframe::run_native(
-        "Spectra",
+        "NetFence",
         options,
         Box::new(move |cc| Ok(Box::new(RethinkApp::new(cc, &page)) as Box<dyn eframe::App>)),
     )

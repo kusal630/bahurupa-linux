@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=Spectra (Web UI)
+Name=NetFence (Web UI)
 GenericName=DNS Firewall
-Comment=Open the Spectra web interface
+Comment=Open the NetFence web interface
 Exec=rethink-root-ui
 TryExec=rethink-root-ui
-Icon=io.github.kusal630.Spectra
+Icon=io.github.kusal630.NetFence
 Terminal=false
 StartupNotify=false
 Categories=Network;Security;Settings;

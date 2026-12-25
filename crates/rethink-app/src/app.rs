@@ -119,6 +119,7 @@ pub struct RethinkApp {
     applied_theme: String,
     applied_resolved: String,
     ctx: egui::Context,
+    brand_tex: egui::TextureHandle,
     countries_requested_at: Option<Instant>,
     started_at: Instant,
     offline_ticks: u32,
@@ -227,6 +228,11 @@ impl RethinkApp {
             applied_theme: "dark".into(),
             applied_resolved: "dark".into(),
             ctx: cc.egui_ctx.clone(),
+            brand_tex: cc.egui_ctx.load_texture(
+                "netfence-logo",
+                icons::brand_image(),
+                egui::TextureOptions::LINEAR,
+            ),
             countries_requested_at: None,
             started_at: Instant::now(),
             offline_ticks: 0,
@@ -2223,11 +2229,11 @@ impl eframe::App for RethinkApp {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), Sense::hover());
-                        icons::draw_brand_logo(&ui.painter_at(logo_rect), logo_rect);
+                        icons::draw_brand_logo(&ui.painter_at(logo_rect), logo_rect, &self.brand_tex);
                         ui.add_space(2.0);
                         ui.vertical(|ui| {
                             ui.add_space(3.0);
-                            ui.label(RichText::new("Spectra").size(16.0).strong().color(p.text));
+                            ui.label(RichText::new("NetFence").size(16.0).strong().color(p.text));
                             ui.label(
                                 RichText::new(format!("Version {} · Rust", self.snapshot.version()))
                                     .size(10.5)
@@ -2362,10 +2368,10 @@ impl eframe::App for RethinkApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::hover());
-                            icons::draw_brand_logo(&ui.painter_at(logo_rect), logo_rect);
+                            icons::draw_brand_logo(&ui.painter_at(logo_rect), logo_rect, &self.brand_tex);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("Spectra").size(13.5).strong().color(p.text),
+                                    RichText::new("NetFence").size(13.5).strong().color(p.text),
                                 )
                                 .truncate(),
                             );
@@ -2393,7 +2399,7 @@ impl eframe::App for RethinkApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
-                            icons::draw_brand_logo(&ui.painter_at(logo_rect), logo_rect);
+                            icons::draw_brand_logo(&ui.painter_at(logo_rect), logo_rect, &self.brand_tex);
                             ui.add_space(2.0);
                             // All nine tabs fit in one row at this width.
                             let avail = (ui.available_width() - 74.0).max(60.0);
@@ -6244,10 +6250,10 @@ impl RethinkApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let (logo, _) = ui.allocate_exact_size(egui::vec2(54.0, 54.0), Sense::hover());
-                    icons::draw_brand_logo(&ui.painter_at(logo), logo);
+                    icons::draw_brand_logo(&ui.painter_at(logo), logo, &self.brand_tex);
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Spectra — Rust edition").size(18.0).strong().color(p.text));
+                        ui.label(RichText::new("NetFence — Rust edition").size(18.0).strong().color(p.text));
                         ui.label(
                             RichText::new("System-wide DNS firewall, per-app blocker, transparent proxy and encrypted-DNS bypass toolkit — inspired by modern Android DNS firewall apps.")
                                 .color(p.dim)

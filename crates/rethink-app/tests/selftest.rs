@@ -106,7 +106,7 @@ fn help_and_version_do_not_need_a_display() {
     assert!(text.contains("--ui"));
     let version = Command::new(APP).arg("--version").output().unwrap();
     assert!(version.status.success());
-    assert!(String::from_utf8_lossy(&version.stdout).starts_with("rethink-app 0.5.0"));
+    assert!(String::from_utf8_lossy(&version.stdout).starts_with("rethink-app 0.6.0"));
     let unknown = Command::new(APP).arg("--nope").output().unwrap();
     assert!(!unknown.status.success());
 }
@@ -150,7 +150,7 @@ fn selftest_against_live_daemon_is_headless_and_complete() {
     );
     assert!(out.status.success(), "selftest failed:\n{text}");
     assert!(text.contains("connected=true"), "{text}");
-    assert!(text.contains("version=0.5.0"), "{text}");
+    assert!(text.contains("version=0.6.0"), "{text}");
     assert!(text.contains("protected=true"), "{text}");
     assert!(
         text.contains("pages=about,bypass,configure,dns,firewall,home,logs,proxy,stats"),

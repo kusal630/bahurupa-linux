@@ -111,12 +111,14 @@ fn start_daemon_with_env(tag: &str, envs: &[(&str, String)]) -> DaemonGuard {
     let dir = temp_dir(tag);
     let port = free_port();
     let dns_port = free_port();
+    let proxy_port = free_port();
     let cfg_path = dir.join("config.json");
     std::fs::write(
         &cfg_path,
         serde_json::to_string(&json!({
             "settings": {"listen": format!("127.0.0.1:{port}")},
             "dns": {"listen": [format!("127.0.0.1:{dns_port}")]},
+            "proxy": {"local_port": proxy_port},
         }))
         .unwrap(),
     )
@@ -429,21 +431,21 @@ fn daemon_api_end_to_end() {
     let (_, _, index) = http_raw(p, "GET", "/", &[], None);
     let index_text = String::from_utf8_lossy(&index);
     assert!(index_text.contains("<html"));
-    assert!(index_text.contains("Spectra"), "web UI should carry the new brand");
+    assert!(index_text.contains("NetFence"), "web UI should carry the new brand");
     assert!(!index_text.contains("Rethink Root"), "old brand must not leak in the web UI");
     let (status, ct, js) = http_raw(p, "GET", "/app.js", &[], None);
     assert_eq!(status, 200);
     assert!(ct.contains("javascript"));
     assert!(js.len() > 1000);
     let js_text = String::from_utf8_lossy(&js);
-    assert!(js_text.contains("spectra-linux"), "web UI links should use the renamed repo");
+    assert!(js_text.contains("netfence-linux"), "web UI links should use the renamed repo");
     for asset in ["/style.css", "/icon.svg"] {
         let (s, _, bytes) = http_raw(p, "GET", asset, &[], None);
         assert_eq!(s, 200, "{asset}");
         assert!(!bytes.is_empty());
         if asset == "/icon.svg" {
             let svg = String::from_utf8_lossy(&bytes);
-            assert!(svg.contains("Spectra"), "icon should be the new brand mark");
+            assert!(svg.contains("NetFence"), "icon should be the new brand mark");
             assert!(!svg.contains("Rethink"));
         }
     }
@@ -453,7 +455,7 @@ fn daemon_api_end_to_end() {
     let (status, s) = api(p, &d.token, "GET", "/api/status", None);
     assert_eq!(status, 200);
     assert_eq!(s["authed"], true);
-    assert_eq!(s["version"], "0.5.0");
+    assert_eq!(s["version"], "0.6.0");
     assert_eq!(s["protected"], true);
     assert_eq!(s["mode"], "both");
     assert_eq!(s["firewall"]["dry_run"], true);
@@ -684,7 +686,7 @@ fn daemon_api_end_to_end() {
 
     // --- settings ---
     let (_, settings) = api(p, &d.token, "GET", "/api/settings", None);
-    assert_eq!(settings["version"], "0.5.0");
+    assert_eq!(settings["version"], "0.6.0");
     assert_eq!(settings["dry_run"], true);
     assert_eq!(settings["token_hint"].as_str().unwrap().len(), 8);
     assert_eq!(api(p, &d.token, "POST", "/api/settings", Some(&json!({"listen": "127.0.0.1:9"}))).0, 400);

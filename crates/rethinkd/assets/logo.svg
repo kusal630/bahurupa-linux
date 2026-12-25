@@ -1,95 +1,79 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Spectra">
+<svg role="img" aria-label="NetFence" xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#170b3a"/>
-      <stop offset="0.48" stop-color="#221057"/>
-      <stop offset="1" stop-color="#07112e"/>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#06152e"/>
+      <stop offset="0.55" stop-color="#0a2347"/>
+      <stop offset="1" stop-color="#050d1f"/>
     </linearGradient>
-    <radialGradient id="glowA" cx="0.22" cy="0.2" r="0.72">
-      <stop offset="0" stop-color="#ff4fd8" stop-opacity="0.5"/>
-      <stop offset="1" stop-color="#ff4fd8" stop-opacity="0"/>
+    <radialGradient id="glowA" cx="0.2" cy="0.14" r="0.8">
+      <stop offset="0" stop-color="#22d3ee" stop-opacity="0.5"/>
+      <stop offset="0.5" stop-color="#0ea5e9" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#0ea5e9" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="glowB" cx="0.84" cy="0.78" r="0.7">
-      <stop offset="0" stop-color="#22d3ee" stop-opacity="0.42"/>
-      <stop offset="1" stop-color="#22d3ee" stop-opacity="0"/>
+    <radialGradient id="glowB" cx="0.86" cy="0.92" r="0.76">
+      <stop offset="0" stop-color="#7c3aed" stop-opacity="0.5"/>
+      <stop offset="0.58" stop-color="#4f46e5" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#4f46e5" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="sheen" x1="0" y1="0" x2="0.8" y2="1">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.24"/>
-      <stop offset="0.32" stop-color="#ffffff" stop-opacity="0.04"/>
+    <linearGradient id="tileRim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.5"/>
+      <stop offset="0.45" stop-color="#7dd3fc" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="shieldEdge" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#7df9ff"/>
+      <stop offset="0.4" stop-color="#22b8ff"/>
+      <stop offset="0.72" stop-color="#3b82f6"/>
+      <stop offset="1" stop-color="#5b5cf0"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#0c2f58"/>
+      <stop offset="0.5" stop-color="#071d3a"/>
+      <stop offset="1" stop-color="#08142c"/>
+    </linearGradient>
+    <linearGradient id="glassShine" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7dd3fc" stop-opacity="0.30"/>
+      <stop offset="0.45" stop-color="#38bdf8" stop-opacity="0.03"/>
+      <stop offset="1" stop-color="#818cf8" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="glyph" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#bae6fd"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
       <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="prismFill" x1="0.12" y1="0.08" x2="0.92" y2="0.96">
-      <stop offset="0" stop-color="#e0fbff" stop-opacity="0.92"/>
-      <stop offset="0.3" stop-color="#67e8f9" stop-opacity="0.74"/>
-      <stop offset="0.62" stop-color="#818cf8" stop-opacity="0.7"/>
-      <stop offset="0.86" stop-color="#f472b6" stop-opacity="0.78"/>
-      <stop offset="1" stop-color="#fb923c" stop-opacity="0.88"/>
-    </linearGradient>
-    <linearGradient id="edge" x1="0" y1="0" x2="0.9" y2="1">
-      <stop offset="0" stop-color="#ffffff"/>
-      <stop offset="0.45" stop-color="#a5f3fc"/>
-      <stop offset="0.76" stop-color="#f0abfc"/>
-      <stop offset="1" stop-color="#fdba74"/>
-    </linearGradient>
-    <linearGradient id="faceLeft" x1="0" y1="0" x2="0.7" y2="1">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.7"/>
-      <stop offset="0.55" stop-color="#7dd3fc" stop-opacity="0.3"/>
-      <stop offset="1" stop-color="#4c1d95" stop-opacity="0.36"/>
-    </linearGradient>
-    <linearGradient id="faceRight" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#f9a8d4" stop-opacity="0.62"/>
-      <stop offset="0.5" stop-color="#c084fc" stop-opacity="0.34"/>
-      <stop offset="1" stop-color="#fb923c" stop-opacity="0.48"/>
-    </linearGradient>
-    <filter id="soft" x="-40%" y="-40%" width="180%" height="180%">
-      <feGaussianBlur stdDeviation="7"/>
-    </filter>
-    <filter id="tiny" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="2.2"/>
-    </filter>
-    <clipPath id="tile">
-      <rect width="256" height="256" rx="58"/>
-    </clipPath>
   </defs>
 
-  <g clip-path="url(#tile)">
-    <rect width="256" height="256" fill="url(#bg)"/>
-    <rect width="256" height="256" fill="url(#glowA)"/>
-    <rect width="256" height="256" fill="url(#glowB)"/>
-    <rect x="10" y="10" width="236" height="236" rx="50" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="2"/>
-    <rect width="256" height="256" fill="url(#sheen)"/>
+  <rect x="36" y="36" width="952" height="952" rx="228" fill="url(#tile)"/>
+  <rect x="36" y="36" width="952" height="952" rx="228" fill="url(#glowA)"/>
+  <rect x="36" y="36" width="952" height="952" rx="228" fill="url(#glowB)"/>
+  <path d="M264 36 H760 C 886 36 988 138 988 264 V 380 C 760 260 480 190 36 330 V 264 C 36 138 138 36 264 36 Z" fill="url(#gloss)" opacity="0.5"/>
+  <rect x="37" y="37" width="950" height="950" rx="227" fill="none" stroke="url(#tileRim)" stroke-width="6"/>
 
-    <!-- soft shadow beneath the glass prism -->
-    <ellipse cx="112" cy="211" rx="68" ry="15" fill="#020617" fill-opacity="0.55" filter="url(#soft)"/>
+  <!-- outer neon shield rim -->
+  <path d="M512 188 C 584 236 660 256 736 272 C 736 488 688 682 512 824 C 336 682 288 488 288 272 C 364 256 440 236 512 188 Z" fill="#04152c" opacity="0.6" transform="translate(0 20)"/>
+  <path d="M512 188 C 584 236 660 256 736 272 C 736 488 688 682 512 824 C 336 682 288 488 288 272 C 364 256 440 236 512 188 Z" fill="url(#shieldEdge)"/>
+  <!-- inner glass face leaves a bold glowing rim -->
+  <path d="M512 258 C 574 298 636 318 700 333 C 700 502 660 660 512 774 C 364 660 324 502 324 333 C 388 318 450 298 512 258 Z" fill="url(#glass)"/>
+  <path d="M512 258 C 574 298 636 318 700 333 C 700 502 660 660 512 774 C 364 660 324 502 324 333 C 388 318 450 298 512 258 Z" fill="url(#glassShine)"/>
+  <path d="M512 258 C 574 298 636 318 700 333 C 700 502 660 660 512 774 C 364 660 324 502 324 333 C 388 318 450 298 512 258 Z" fill="none" stroke="#7dd3fc" stroke-opacity="0.45" stroke-width="6"/>
 
-    <!-- spectrum fan exiting the prism -->
-    <g fill="none" stroke-linecap="round" filter="url(#tiny)" opacity="0.95">
-      <path d="M151 123 226 70" stroke="#ff4d6d" stroke-width="12"/>
-      <path d="M151 131 232 94" stroke="#ff9f43" stroke-width="12"/>
-      <path d="M151 139 235 119" stroke="#facc15" stroke-width="12"/>
-      <path d="M151 147 235 144" stroke="#4ade80" stroke-width="12"/>
-      <path d="M151 155 232 169" stroke="#22d3ee" stroke-width="12"/>
-      <path d="M151 163 226 193" stroke="#818cf8" stroke-width="12"/>
-      <path d="M151 171 216 216" stroke="#c084fc" stroke-width="12"/>
-    </g>
-    <!-- white hot core beam through the prism -->
-    <path d="M68 149 151 149" stroke="#ffffff" stroke-width="10" stroke-linecap="round" opacity="0.62" filter="url(#tiny)"/>
+  <!-- bright rim highlight -->
+  <path d="M512 188 C 584 236 660 256 736 272 C 736 488 688 682 512 824 C 336 682 288 488 288 272 C 364 256 440 236 512 188 Z" fill="none" stroke="#e0fbff" stroke-opacity="0.35" stroke-width="6"/>
 
-    <!-- glossy triangular prism -->
-    <path d="M67 158 123 63c4.5-7.4 15.4-7.4 19.9 0L199 158c5 8.2-0.9 18.6-10.5 18.6h-111C67.9 176.6 62 166.2 67 158Z"
-          fill="url(#prismFill)" stroke="url(#edge)" stroke-width="8" stroke-linejoin="round"/>
-    <!-- faceted glass planes -->
-    <path d="M130 64 151 149 77 162 67 158 123 63c4.5-7.4 15.4-7.4 19.9 0Z"
-          fill="url(#faceLeft)" opacity="0.72"/>
-    <path d="M130 64 198 158c5 8.2-0.9 18.6-10.5 18.6h-37L151 149Z"
-          fill="url(#faceRight)" opacity="0.72"/>
-    <path d="M130 64 151 149 132 158Z" fill="#ffffff" fill-opacity="0.36"/>
-    <!-- crisp refractive highlights -->
-    <path d="M128 76 91 143" fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round" opacity="0.7"/>
-    <path d="M141 82 175 140" fill="none" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round" opacity="0.38"/>
-    <circle cx="107" cy="112" r="4" fill="#ffffff" opacity="0.8"/>
-    <circle cx="187" cy="166" r="3.5" fill="#fff7ed" opacity="0.75"/>
-    <path d="M80 166c31 8 72 8 108 0" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" opacity="0.28"/>
+  <!-- fence gate glyph -->
+  <g fill="url(#glyph)">
+    <rect x="380" y="434" width="264" height="36" rx="18"/>
+    <rect x="380" y="534" width="264" height="36" rx="18"/>
+    <rect x="410" y="370" width="46" height="264" rx="23"/>
+    <rect x="489" y="346" width="46" height="296" rx="23"/>
+    <rect x="568" y="370" width="46" height="264" rx="23"/>
+  </g>
+  <g fill="#67e8f9">
+    <circle cx="433" cy="392" r="16"/>
+    <circle cx="512" cy="368" r="16"/>
+    <circle cx="591" cy="392" r="16"/>
   </g>
 </svg>

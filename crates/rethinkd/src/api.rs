@@ -16,12 +16,12 @@ const APP_JS: &str = include_str!("../../../src/rethinkd/ui/app.js");
 const STYLE_CSS: &str = include_str!("../../../src/rethinkd/ui/style.css");
 const ICON_SVG: &str = include_str!("../assets/logo.svg");
 
-/// Apply the Spectra brand to the embedded legacy web UI assets at serve time.
+/// Apply the NetFence brand to the embedded legacy web UI assets at serve time.
 /// The source files stay untouched (they are shared with the reference Python
 /// layout), while every visible brand string and repository link is updated.
 fn branded_asset(body: &str) -> String {
-    body.replace("Rethink Root", "Spectra")
-        .replace("rethink-root-linux", "spectra-linux")
+    body.replace("Rethink Root", "NetFence")
+        .replace("rethink-root-linux", "netfence-linux")
 }
 
 pub struct ApiServer {
