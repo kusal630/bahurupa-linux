@@ -44,6 +44,7 @@
   </description>
   <launchable type="desktop-id">io.github.kusal630.Bahurupa.desktop</launchable>
   <url type="homepage">https://github.com/kusal630/bahurupa-linux</url>
+  <url type="donation">https://buymeacoffee.com/kusal630</url>
   <url type="bugtracker">https://github.com/kusal630/bahurupa-linux/issues</url>
   <url type="vcs-browser">https://github.com/kusal630/bahurupa-linux</url>
   <categories>

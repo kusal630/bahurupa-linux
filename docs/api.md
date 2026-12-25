@@ -290,7 +290,7 @@ records a `system` event (“Filtering mode set to …”) in `/api/activity`.
   last verified `rotation.last_ip` with `"cached": true` until the next check/rotation.
 * `POST /api/proxy/rotation/release` → release a public IP and/or profile from the
   rotation cooldown history so it can be reused. Body accepts any selector:
-  `{"ip":"104.28.225.171"}`, `{"profile_key":"socks5://127.0.0.1:18087|WARP-07"}`,
+  `{"ip":"203.0.113.10"}`, `{"profile_key":"socks5://127.0.0.1:1080|Example-Exit"}`,
   `{"profile":"WARP-07"}` (saved profile name or key), `{"index":6}` (saved profile
   index), or `{"all":true}` to clear every cooldown record. Multiple selectors are
   ANDed to target a specific record. Add `"use":true` to switch to the matching saved

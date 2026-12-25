@@ -2,6 +2,8 @@
 
 **System-wide DNS firewall, per-app blocker, transparent proxy and Fortinet/filtered-network bypass toolkit for Linux desktops — a native Rust workspace inspired by modern Android DNS firewall apps.**
 
+> ☕ **Support Bahurupa:** [Buy Me a Coffee](https://buymeacoffee.com/kusal630)
+
 Bahurupa runs one small daemon that can own DNS for the whole system, installs dedicated `iptables`/`ip6tables` chains for per-app policy, and transparently routes outbound TCP through your own HTTP/SOCKS5 or TLS-wrapped proxy. Everything is controlled from the native desktop app, the local web UI on `127.0.0.1:8777`, or the `rethinkctl` CLI.
 
 * **Daemon**: `rethinkd` — Rust binary (std threads + blocking I/O, no async runtime), ~2.7 MB stripped, about 4 MB idle RSS in standard mode; the GeoIP range table loads lazily only while the Statistics page is open.
@@ -234,15 +236,15 @@ rethinkctl token [--rotate]
 
 `rethinkd` probes DoH endpoints over TCP/443 and DoT over TCP/853, picks the first working encrypted resolver, and switches the system resolver to it while keeping DNS filtering + port-53 hijack active. Bootstrap IPs let it reach well-known resolvers even when local DNS is poisoned; custom DoH/DoT endpoints can be configured when public ones are blocklisted. The proxy's `https`/`socks5s` modes wrap the proxy handshake in TLS on port 443.
 
-This is standards-based circumvention (encrypted DNS + user-controlled proxy/tunnel), **not** exploit code. It **cannot** defeat full TLS deep inspection with a trusted CA, default-deny egress, all encrypted-DNS/tunnel endpoints being blocked, or ECH stripping/blocking (the client does not use ECH). Fortinet CVEs are not used. See [`docs/research-fortinet-bypass.md`](docs/research-fortinet-bypass.md) for sources, mechanisms and limitations, and [`docs/fortinet-bypass-v2.md`](docs/fortinet-bypass-v2.md) for the 2026 FortiOS control review, live SNUC results and roadmap.
+This is standards-based circumvention (encrypted DNS + user-controlled proxy/tunnel), **not** exploit code. It **cannot** defeat full TLS deep inspection with a trusted CA, default-deny egress, all encrypted-DNS/tunnel endpoints being blocked, or ECH stripping/blocking (the client does not use ECH). Fortinet CVEs are not used. See [`docs/research-fortinet-bypass.md`](docs/research-fortinet-bypass.md) for sources, mechanisms and limitations, and [`docs/fortinet-bypass-v2.md`](docs/fortinet-bypass-v2.md) for the 2026 FortiOS control review, design notes and roadmap.
 
-### Verified on SNUC/FortiGate Wi-Fi with WARP (MASQUE over HTTP/2)
+### Verified on filtered Wi-Fi with WARP (MASQUE over HTTP/2)
 
-On the filtered SNUC network, direct traffic to some categorised sites timed out
-(Netflix, Instagram, Twitch, Pornhub), ClientHello fragmentation did not help, and
-Tor/obfs4 endpoints were blocked. **Cloudflare WARP via MASQUE over HTTP/2 on TCP/443**
-worked through the transparent proxy: with two local exits, plain unmodified `curl`
-reached every tested site and timed rotation genuinely changed the public IP.
+On a filtered Wi-Fi network, direct traffic to some categorised sites timed out,
+ClientHello fragmentation did not help, and Tor/obfs4 endpoints were blocked.
+**Cloudflare WARP via MASQUE over HTTP/2 on TCP/443** worked through the transparent
+proxy: with two local exits, plain unmodified `curl` reached sampled HTTPS hosts and
+timed rotation genuinely changed the public IP.
 
 ```bash
 # 1. Unprivileged helper (Linux x86_64): pinned usque 5.0.0 + per-user services.
@@ -269,7 +271,7 @@ Wi-Fi/route change and restarts stalled slots. Enable `sudo loginctl enable-ling
 "$USER"` if you want the helpers to start at boot before login.
 
 **Duplicate IPs are honest reality:** Cloudflare may give several WARP devices the same
-public IP (observed on SNUC: 50 WARP slots collapsed to only 5 distinct exit IPs). **Tor over the bypass path:** because the transparent proxy carries the local Tor daemon's TCP through the Fortinet-bypass/WARP tunnel, Tor works on SNUC too; using Tor's SOCKS username/password circuit isolation (`socks5://torN:isolate@127.0.0.1:9050#Tor-N`) gives one distinct Tor exit per saved profile (20 Tor profiles + 30 WARP profiles = **50 saved profiles / 24 distinct public IPs observed live** on SNUC). Tor profiles share the single low-RAM `tor` daemon (no extra processes per profile). The helper and `GET /api/proxy` report the distinct count, each saved profile's
+public IP (on one filtered network, 50 WARP slots collapsed to only 5 distinct exit IPs). **Tor over the bypass path:** because the transparent proxy carries the local Tor daemon's TCP through the Fortinet-bypass/WARP tunnel, Tor works over the bypass path too; using Tor's SOCKS username/password circuit isolation (`socks5://torN:isolate@127.0.0.1:9050#Tor-N`) gives one distinct Tor exit per saved profile (20 Tor profiles + 30 WARP profiles = **50 saved profiles / 24 distinct public IPs observed live**). Tor profiles share the single low-RAM `tor` daemon (no extra processes per profile). The helper and `GET /api/proxy` report the distinct count, each saved profile's
 observed public IP, and duplicate/shared-IP groups (`rethinkctl proxy-check-ips` lists
 the pool from the terminal; the Proxy page probes automatically and shows per-row
 `public IP` / `duplicate` badges); they never claim unique exits when the network
@@ -287,7 +289,7 @@ Why it works and what it does **not** do:
 
 - WARP MASQUE rides inside normal TLS/HTTP/2 to TCP/443, so it survives SNI/category
   blocking as long as Cloudflare's WARP endpoints are reachable. Multiple WARP
-  endpoints yielded distinct exits for real timed rotation; on SNUC 30 WARP slots produced 5 distinct public IPs and 20 credential-isolated
+  endpoints yielded distinct exits for real timed rotation; in live testing 30 WARP slots produced 5 distinct public IPs and 20 credential-isolated
   Tor profiles (carried through the bypass tunnel) produced 19+ more, for 24
   distinct public IPs observed live among 50 profiles (it then refuses instead of reusing an IP).
   Any cooldown entry can be released explicitly from the Proxy page or with
@@ -302,11 +304,10 @@ Why it works and what it does **not** do:
   full TLS deep inspection with a trusted CA, default-deny egress that blocks Cloudflare,
   ECH blocking, or WARP being blocklisted. Site-level blocks (HTTP 403 from the site's
   own WAF) and CAPTCHAs remain the site's decision, not a tunnel failure.
-- Verified live on SNUC (2026-12-24): plain user `curl` returned Netflix 302, Instagram
-  200, Twitch 200, Pornhub 302, Wikipedia 301, Reddit 200, YouTube 200, GitHub 200, X 200,
-  Discord 200; direct root traffic to Netflix/Instagram/Twitch/Pornhub still timed out.
-  Timed auto-rotation fired after ~18 s in a 20 s test, changing the exit IP, with Netflix
-  still returning 302; the production schedule is 5 minutes.
+- Verified live on a filtered Wi-Fi network (2026-12-24): plain user `curl` reached
+  sampled HTTPS test hosts while direct root traffic to categorised sites timed out.
+  Timed auto-rotation fired after ~18 s in a 20 s test, changing the exit IP while
+  HTTPS stayed reachable; the production schedule is 5 minutes.
 
 ## API & web UI
 
@@ -329,8 +330,6 @@ docs/fortinet-bypass-v2.md  deeper Fortinet/FortiOS bypass research + tunnel roa
 docs/android-parity.md      Android feature-parity matrix and gap list
 packaging/, systemd/        packager, smoke test, desktop entries, unit file, rethink-warp-helper, rethink-wg-helper
 src/, bin/, tests/          legacy Python implementation retained for reference
-AGENTS.md                   project context for coding agents
-PROJECT_STATUS.md           living status tracker: done / in-progress / bugs / backlog
 ```
 
 ## Notes

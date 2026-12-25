@@ -1,12 +1,12 @@
-# Fortinet / filtered-network bypass v2 — 2025–2026 research, limits, SNUC test plan, Rust roadmap
+# Fortinet / filtered-network bypass v2 — 2025–2026 research, limits, filtered-network test plan, Rust roadmap
 
-Status: design/research note (2026-12-22, updated 2026-12-24 with live SNUC
+Status: design/research note (2026-12-22, updated 2026-12-24 with live filtered-network
 verification). Supersedes the mechanism survey in
 `docs/research-fortinet-bypass.md`; that document remains the record of what v0.2.0
 implements, while v0.3.0 adds the verified WARP MASQUE HTTP/2 helper path,
 redirect-exempt tunnel CIDRs and live-tested timed public-IP rotation. **This note does
 not claim that unrestricted bypass is possible.** It maps
-which technique defeats which FortiOS control, where each fails, what worked on SNUC,
+which technique defeats which FortiOS control, where each fails, what worked in practice,
 and what to build in the Rust workspace.
 
 > **Scope/ethics:** user-authorized traffic on the user's own machine only. No FortiGate
@@ -55,7 +55,7 @@ UI/CLI/docs must keep saying so. A failed probe or failed tunnel is a valid, hon
 - **Domain fronting / SNI spoofing are unreliable by design.** CloudFront rejects SNI/Host mismatch with 421, Fastly enforces certificate-SAN/Host association, and other majors block fronting [18][19][20]. FortiOS explicit proxy has domain-fronting protection; CVE-2025-25255 was a 7.6.0–7.6.3 bypass fixed in 7.6.4, not something to rely on [7]. HTTP/2 coalescing is normal CDN behaviour; deep inspection sees `:authority`/paths.
 - **QUIC/UDP tunnels are fast but throttled/blockable, and obfuscation keeps iterating.** USENIX Security 2025 documents QUIC SNI censorship and UDP blocking [11]; Hysteria2 says port hopping fails when UDP as a whole is restricted, and Mimic (fake TCP via eBPF) still uses UDP and cannot combine with port hopping [21][22]. AmneziaWG 1.5→3.1 (Aug 2026, responding to mid-2026 Russian blocking) adds protocol imitation, random headers/padding/timing, but remains UDP [23][24]; kernel module GPLv2, Go MIT, client GPLv3 [25].
 - **REALITY/Vision and Tor bridges help but are an arms race.** REALITY redirects unauthenticated probes to a real TLS 1.3/H2 target site and Vision pads inner TLS handshakes/direct-passes after handshake [13][14][15], yet encapsulated TLS handshakes remain fingerprintable [12] and Xray's own example warns there is no 100% guarantee [16]. In 2025 China, obfs4/meek/Snowflake were reported unusable and WebTunnel worked for some [30]; in Oct 2025 CDN77 fronts used by Snowflake/Conjure were blocked [31]. Tailscale says Fortinet with DPI can prevent control-plane connection; otherwise it uses DERP/peer relay over TCP/443 [33][34], and still needs an exit node for general egress.
-- **Project baseline (network/time-specific).** Earlier SNUC checks saw Cloudflare DoH (~113 ms), AdGuard DoH (~547 ms) and Cloudflare DoT work while Google/Quad9 DoH and several DoT endpoints timed out; a later snapshot reached all tested DoH/DoT families except Quad9 DoH returns **HTTP 505 to HTTP/1.1** (curl HTTP/2 gets 200). Resolver health must treat 505 as a protocol mismatch and fall back (fallback is WIP in the working tree). SNUC also showed TCP 22/1194/51820 blocked while common web ports were open, and no FortiGate CA in the system trust store. Re-test on every network/profile.
+- **Project baseline (network/time-specific).** In filtered-network tests, some DoH/DoT families worked while others timed out; at least one resolver returned **HTTP 505 to HTTP/1.1** (curl HTTP/2 gets 200). Resolver health should treat 505 as a protocol mismatch and fall back. Some non-web ports were blocked while common web ports were open, and no FortiGate CA was installed in the trust store. Re-test on every network/profile.
 
 ## 3. What a FortiGate can observe or enforce
 
@@ -92,7 +92,7 @@ leaving toward that endpoint.
 | **Tor + obfs4 / Snowflake / meek / WebTunnel** | Crowd anonymity and pluggable transports; Snowflake uses WebRTC volunteers, WebTunnel looks like HTTPS to a bridge; Tor SOCKS5 gives an exit. | Bridges are blocked in waves (China 2025 obfs4/meek/Snowflake, CDN77 fronts blocked Oct 2025 [30][31]); slow high latency; Tor bootstrap/control can be filtered; deep inspection sees bridge SNI/IP; Tor Browser/Tor external. | **External-only P2.** Import user bridge config/attach local Tor SOCKS (typically `127.0.0.1:9050`); do not bundle or claim it defeats DPI. |
 | **cloudflared / WARP / MASQUE** | cloudflared is an **origin/reverse** tunnel connector, not general client egress by itself (Apache-2.0, but Cloudflare ToS applies). WARP uses MASQUE/HTTP3 (RFC 9298/9484 CONNECT-UDP/IP) for device egress; local proxy mode requires MASQUE over HTTP/3 UDP, so UDP must work. | WARP client is proprietary (attach/detect only if user installed); Cloudflare ingress IPs/UDP 443/domain can be blocked or throttled; local proxy mode unsupported if MASQUE falls back to HTTP/2; traffic exits via Cloudflare, not arbitrary egress; ToS/branding; not a censorship guarantee. | **P2 attach external local proxy only** if user installs WARP; no redistribution. MASQUE is not a standalone bypass when UDP is blocked. [35][36][37][38] |
 | **DNS tunnels: dnstt, Slipstream** | Works through a recursive resolver even with no direct TCP/UDP egress; dnstt supports DoH/DoT resolvers; Slipstream uses QUIC-style reliability/multipath over DNS. | Very low throughput/high latency; resolver must allow the record types/volume; DNS operators and firewalls detect anomalous tunnelling; requires a domain/authoritative server; dnstt original is public domain, forks may be AGPL; Slipstream Apache-2.0. | **P2 last-resort external profile** (e.g. emergency SSH over DNS). Never default. [32][46][47] |
-| **Tailscale DERP / peer relay / exit node** | WireGuard packets over HTTPS/TCP 443 DERP relays survive UDP blocking; peer relays and exit nodes provide egress; used on SNUC in earlier tests. | Fortinet DPI can block Tailscale control plane [33]; DERP/control domains/IPs are known and can be blocked; relay adds latency; requires tailnet + exit node; local Tailscale app privileges/routing may conflict with Bahurupa; not a DPI stealth protocol. | Optional P2 detect/status only; document as user-installed exit path, not core bypass. [33][34] |
+| **Tailscale DERP / peer relay / exit node** | WireGuard packets over HTTPS/TCP 443 DERP relays survive UDP blocking; peer relays and exit nodes provide egress; used in earlier filtered-network tests. | Fortinet DPI can block Tailscale control plane [33]; DERP/control domains/IPs are known and can be blocked; relay adds latency; requires tailnet + exit node; local Tailscale app privileges/routing may conflict with Bahurupa; not a DPI stealth protocol. | Optional P2 detect/status only; document as user-installed exit path, not core bypass. [33][34] |
 | **TCP fragmentation / desync (zapret, GoodbyeDPI, SpoofDPI, ByeDPI)** | Splits/reorders/drops packets so simple stateless DPI cannot find SNI in one segment; useful on some ISP/college transparent filters. | Fails against stateful DPI that reassembles streams or deep inspection; can break TLS/HTTP2/middleboxes unpredictably; requires NFQUEUE/root or raw sockets; not a full tunnel and not usable for UDP/QUIC; licensing varies. | **P2 optional diagnostic external helper** only; off by default, never a promise. [39][40][41] |
 | **Port hopping / uTLS / MTU handling (cross-cutting)** | Port hopping dodges a rate-limited single UDP port [21]; uTLS hides Go TLS fingerprint; lower MTU avoids fragmentation. | All-UDP blocking/throttling defeats port hopping; Mimic+hopping conflict [22]; uTLS is not a substitute for server-side stealth; QUIC 1200-byte Initials/fragmentation/PMTU blackholes and captive portals break UDP tunnels. | Implement only via external Xray/Hysteria2 configs (P1/P2); tests must probe large UDP/QUIC and TCP fallback. |
 
@@ -131,15 +131,14 @@ leaving toward that endpoint.
    out of scope. Security testing must not probe third-party infrastructure; use only your
    own endpoints and traffic.
 
-## 6. SNUC evaluation matrix and test plan
+## 6. Filtered-network evaluation matrix and test plan
 
-SNUC is FortiGate-protected Wi-Fi (`10.59.x` in earlier observations), but its policy is
-not static: earlier probes blocked Google/Quad9 DoH and several DoT endpoints while
-Cloudflare DoH/DoT worked; a later snapshot reached more endpoints and exposed Quad9's
-HTTP/1.1 505. Baseline checks also showed no FortiGate CA installed, HTTP/2-only Quad9
-working via curl, and blocked TCP 22/1194/51820 with most web ports open. Therefore the
-test plan must record time, SSID, gateway and results, and must not hard-code a provider
-ordering solely from past runs.
+Filtered Wi-Fi policy is not static: earlier probes blocked some DoH/DoT endpoints while
+others worked; a later snapshot reached more endpoints and exposed a resolver's HTTP/1.1
+505. Baseline checks also showed no FortiGate CA installed, an HTTP/2-only resolver
+working via curl, and some non-web ports blocked with most web ports open. Therefore the
+test plan must record time, network, gateway and results, and must not hard-code a
+provider ordering solely from past runs.
 
 ### 6.1 Probe matrix (run from the authorized laptop; use short timeouts)
 
@@ -193,82 +192,72 @@ Rule: **Bahurupa owns policy, DNS, firewall, profiles, health/failover, diagnost
 - **Xray-core adapter**: import/generate client JSON for VLESS + REALITY + XTLS Vision on TCP/443 (RAW; optional XHTTP/gRPC); validate server/target/shortId/publicKey parameters; generate a loopback-only SOCKS/HTTP inbound on an ephemeral port; start external user-installed Xray (MPL-2.0), health-check, never edit the user's original config. Explain REALITY is active-probe resistant, not unblockable [13][16].
 - **Hysteria2 adapter**: import/generate user Hysteria2 YAML (MIT) with obfs/port-hopping options; run UDP reachability + throughput/latency probe before offering; warn that Mimic and port hopping are mutually exclusive and all-UDP blocking defeats both [21][22]; keep TCP fallback; never mark viable on DoH-only evidence.
 - **WireGuard/wireproxy and AmneziaWG**: attach wireproxy (ISC, no root, local SOCKS5/HTTP; document UDP caveat). Detect/import AmneziaWG config/version externally only (warn on kernel/DKMS maintenance and 2.0→3.1 drift); never bundle GPL kernel/client code [25][26].
-- **TLS proxy/custom DNS + UX**: validate custom DoH/DoT URLs/certs, per-profile bootstrap overrides, show latency/status/error and optional TLS-wrapped proxy endpoint test; keep `https`/`socks5s` documented TCP-only. Select tunnel/DNS ordering per SSID+gateway (SNUC profile), with clear active-profile label; Tunnel page with import/test/activate, public-IP refresh/rotation and leak-test controls; no debug text, placeholder domains or secrets.
-- **P1 tests**: parser/generator validation (Xray/Hysteria2/wireproxy), mock UDP/TCP probes, fake binary lifecycle, UI snapshot/selftest fields, and a bounded live authorized-SNUC matrix with state restore.
+- **TLS proxy/custom DNS + UX**: validate custom DoH/DoT URLs/certs, per-profile bootstrap overrides, show latency/status/error and optional TLS-wrapped proxy endpoint test; keep `https`/`socks5s` documented TCP-only. Select tunnel/DNS ordering per network profile, with clear active-profile label; Tunnel page with import/test/activate, public-IP refresh/rotation and leak-test controls; no debug text, placeholder domains or secrets.
+- **P1 tests**: parser/generator validation (Xray/Hysteria2/wireproxy), mock UDP/TCP probes, fake binary lifecycle, UI snapshot/selftest fields, and a bounded live authorized filtered-network matrix with state restore.
 
 ### P2 — optional transports, packaging, platform limits
 
 - **Additional external-only imports**: Tor bridge config/user Tor SOCKS (obfs4/Snowflake/WebTunnel; explain 2025 blocks [30][31]); `dnstt`/Slipstream DNS tunnels as explicit last resort [32][46][47]; `tailscale` status/DERP detection [33][34]; WARP local-proxy attach (proprietary client, ToS, MASQUE/UDP requirement [36][37][38]); sing-box only as optional external adapter (GPLv3 + name clause [42]). `cloudflared` is a reverse connector, not client egress; document only.
 - **Transport work in core**: DoQ/DoH3/QUIC-aware probes; UDP relay/TProxy or external sing-box adapter only if true UDP/QUIC app proxying is required; optional external TCP desync helper (zapret/GoodbyeDPI/SpoofDPI) as diagnostic, off by default, no shell-based auto-install [39][40][41].
-- **Packaging/platform/tests**: `.deb`/tarball/Flatpak docs list optional external tools as not installed/not required, with licence/source/capability notes; Flatpak may prevent spawning host binaries so attach-to-existing-local-proxy must work unprivileged. Windows/macOS remain attach-only (no fake transparent/firewall capability). Add root/unprivileged daemon tests, process containment, cross-platform cfg checks, live transparent-proxy/kill-switch test, timestamped SNUC re-runs, and RSS/performance guardrails.
+- **Packaging/platform/tests**: `.deb`/tarball/Flatpak docs list optional external tools as not installed/not required, with licence/source/capability notes; Flatpak may prevent spawning host binaries so attach-to-existing-local-proxy must work unprivileged. Windows/macOS remain attach-only (no fake transparent/firewall capability). Add root/unprivileged daemon tests, process containment, cross-platform cfg checks, live transparent-proxy/kill-switch test, timestamped filtered-network re-runs, and RSS/performance guardrails.
 
 **Suggested names (illustrative):** `rethink-core::tunnel`; `config::{TunnelConfig, TunnelProfile, NetworkProfile}`; `/api/tunnel/*`; `rethinkctl tunnel ...`; native `page_tunnel`/Bypass diagnostics. Preserve invariants: validation→400, missing→404, dry-run never spawns iptables or externals, loopback-only listeners, secrets redacted.
 
-## 8. Live SNUC verification (2026-12-24, v0.3.0)
+## 8. Live filtered-network verification (2026-12-24, v0.3.0)
 
 **Outcome: working TCP web bypass with real timed public-IP rotation, within honest
-scope.** Tested on SNUC (`10.59.93.238/16`, gateway `10.59.0.1`) with installed
-`rethinkd 0.3.0`, protection ON, DNS hijack ON, transparent proxy ON.
+scope.** Tested on a filtered Wi-Fi network with installed `rethinkd 0.3.0`, protection
+ON, DNS hijack ON and transparent proxy ON.
 
 ### What failed or did not help
 
-- **Direct traffic (root-exempt baseline):** Netflix, Instagram, Twitch and Pornhub
-  timed out (3.1–6.0 s); Wikipedia (301), Reddit (200) and YouTube (200) were reachable.
-  So SNUC is doing category/SNI-level blocking, not a blanket internet outage.
-- **TLS ClientHello fragmentation:** `split5`, `half`, `chunk3` and `record`-boundary
-  splitting all timed out/reset against Netflix, same as direct. FortiGate reassembled
-  or matched on more than the first packet.
-- **Decoy-SNI TLS:** appeared to work for some domains but CDN SNI-dependent single
-  certificates produced mismatches (e.g. bet365 returned a different cert); not a
-  general solution.
-- **Tor on SNUC:** default Tor could not maintain circuits (resets); Tor bridges/
-  Snowflake broker and `bridges.torproject.org` were blocked. Two Tor exits had worked
-  earlier on network `001` (204.8.96.x / 185.220.x) and proved rotation logic there.
-- **Public SOCKS5/HTTP proxies:** sample scans found very few usable exits, and those
-  were slow/flaky on blocked sites; not reliable enough for production rotation.
-- **WARP WireGuard:** handshake succeeded on UDP/500 (`162.159.192.1:500`), but full
-  tunnel data via `wg-quick` did not pass traffic to the internet; not used.
+- **Direct traffic (root-exempt baseline):** requests to categorised/sample test hosts
+  timed out, while several other HTTPS test hosts were reachable — category/SNI-level
+  filtering rather than a total outage.
+- **TLS ClientHello fragmentation:** split variants timed out or reset like direct
+  traffic; the network reassembled or matched beyond the first packet.
+- **Decoy-SNI TLS:** some domains appeared to work, but SNI-dependent CDN certificates
+  produced mismatches; not a general solution.
+- **Tor directly:** default Tor could not maintain circuits (resets); Tor bridges and
+  bridge distribution endpoints were blocked.
+- **Public SOCKS5/HTTP proxies:** few usable exits and unreliable/slow on blocked hosts.
+- **WARP WireGuard (UDP):** handshake succeeded, but tunnel data via `wg-quick` did not
+  carry traffic.
 
 ### What worked
 
 - **Cloudflare WARP via MASQUE over HTTP/2 (TCP/443)** using `usque 5.0.0` (MIT).
   Two user services were registered and attached as Bahurupa SOCKS5 profiles
-  (`127.0.0.1:18081`, `127.0.0.1:18082`). Endpoints `162.159.198.2` and
-  `162.159.199.2` yielded distinct public exits `104.28.225.172` and
-  `104.28.225.171` (`api.ipify.org`).
-- **Plain user traffic through `RETHINK_PROXY`/`RETHINK_DNS` (no proxy flags):**
-  every tested host opened — Netflix 302, Instagram 200, Twitch 200, bet365 403 (site's
-  own WAF, reachable), Pornhub 302, Wikipedia 301, Reddit 200, YouTube 200, GitHub 200,
-  OpenAI 200, ChatGPT 200, Claude.ai 403 (site WAF), X 200, Discord 200, Disney+ 302,
-  Prime Video 200, Spotify 200, BBC 200, Hacker News 200. Times were ~0.6–3.1 s
-  (Prime Video up to ~10.6 s), vs. timeouts directly.
+  (`127.0.0.1:18081`, `127.0.0.1:18082`). Public endpoints yielded distinct exit IPs
+  (addresses omitted).
+- **Plain user traffic through `RETHINK_PROXY`/`RETHINK_DNS` (no proxy flags):** all
+  sampled HTTPS test hosts opened through the tunnel while direct baseline requests to
+  categorised hosts timed out. Responses included normal 2xx/3xx statuses and expected
+  site-WAF 403/429 decisions; not tunnel failures.
 - **Rotation:** `rethinkctl proxy-rotate` switched exits and verified the new public IP;
-  plain `curl` confirmed the changed IP and Netflix stayed reachable. Timed
-  auto-rotation tested with a 20 s interval fired after ~18 s
-  (`104.28.225.171 → 104.28.225.172`); restored to 300 s (5 min) and verified again.
+  plain `curl` confirmed the changed IP and HTTPS stayed reachable. Timed auto-rotation
+  tested with a 20 s interval fired after ~18 s; restored to 300 s (5 min) and verified.
 - **Loop fix (important):** initially, `RETHINK_PROXY` redirected the helper's own
-  TCP/443 to `162.159.x` back into our proxy, causing loops and preventing new helpers
-  from connecting. v0.3.0 adds `proxy.exempt_cidrs` with default WARP ranges
-  (`162.159.192.0/20`, `188.114.96.0/22`, `2606:4700:103::/48`) emitted as `RETURN`
-  rules before `REDIRECT`; IPv4/IPv6 CIDRs are validated and split by family.
+  TCP/443 to WARP endpoints back into our proxy, causing loops. v0.3.0 adds
+  `proxy.exempt_cidrs` with default WARP ranges (`162.159.192.0/20`,
+  `188.114.96.0/22`, `2606:4700:103::/48`) emitted as `RETURN` rules before `REDIRECT`;
+  IPv4/IPv6 CIDRs are validated and split by family.
 - **Packaging/reproducibility:** `rethink-warp-helper` installs pinned `usque`
-  (SHA-256 verified), enrolls two devices, sets distinct endpoints, creates two
-  `systemd --user` services with auto-restart, and prints the exact rethinkctl setup
-  commands. User lingering was enabled for boot-time startup.
+  (SHA-256 verified), enrolls devices, sets distinct endpoints, creates per-user
+  systemd services with auto-restart, and prints the exact rethinkctl setup commands.
 
 ### Current honest limits after this work
 
 - The helper is an external MIT-licensed Go binary (Linux x86_64) downloaded on
   demand; it is not embedded in `rethinkd`, and Windows/macOS builds do not include it.
-- Transparent redirect proxies **TCP only**; UDP/QUIC is not relayed (tests here still
-  worked because HTTPS falls back over blocked/rejected UDP).
+- Transparent redirect proxies **TCP only**; UDP/QUIC is not relayed (HTTPS falls back
+  over blocked/rejected UDP in practice).
 - WARP endpoints must remain reachable; a network blocking Cloudflare WARP,
   default-deny egress, full TLS deep inspection with a trusted CA, ECH stripping, or
   active WARP/IP blocklists will still defeat this. HTTP 403/429 from a website's own
   WAF/CAPTCHA is not a tunnel failure.
-- Port probes on the earlier SNUC subnet showed many ports open; on the later SNUC
-  subnet all tested ports to 1.1.1.1 appeared open. Only TCP/443 WARP was relied on,
-  so this does not change the implementation.
+- Port availability varied across networks; only TCP/443 WARP was relied on, so this
+  does not change the implementation.
 
 ## Sources
 

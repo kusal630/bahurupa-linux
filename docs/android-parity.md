@@ -18,7 +18,7 @@ Legend: **impl** = implemented, **part** = partial, **miss** = missing.
 | Encrypted DNS | DoH, DoT, **DNSCrypt**, **ODoH**, custom endpoints, WireGuard DNS | **part** — DoH (POST, rustls, bootstrap IPs) + DoT, plain/system (`dns/upstream.rs`, `/api/dns/upstream`) | DNSCrypt and ODoH missing; DoH is HTTP/1.1 only (Quad9 505 bug) |
 | Proxy / VPN / transparent proxy | TCP+UDP over SOCKS5, HTTP CONNECT, WireGuard; split tunnel | **part** — TCP-only transparent proxy (`SO_ORIGINAL_DST`), http/socks5/https/socks5s, profiles import, WireGuard `.conf` import via wireproxy helper, optional QUIC/UDP-443 block so browsers fall back to TCP (`firewall.block_quic`) | No UDP/QUIC relay, no per-app routing |
 | Public-IP rotation / proxy profiles | Multi-hop upstreams, per-app tunnel selection, RPN exit network | **impl** — profiles import/use/test; strict verified manual + timed rotation across saved profiles with real exit-IP checks (never silently reuses an IP; per-profile observed public IPs + duplicate warnings), API/CLI/UI/tests; `exempt_cidrs` for local tunnel helpers | No per-app tunnel selection or multi-hop chaining; needs ≥2 working exit profiles with distinct public IPs |
-| Filtered-network bypass | Not a product feature (encrypted DNS is default) | **impl** — DoH/DoT/plain probing, provider auto-select, activate/disable (`bypass.rs`, `/api/bypass*`, UI page), plus optional `rethink-warp-helper` WARP MASQUE HTTP/2 exits verified on SNUC | Linux-only extra; honest DPI/ECH limits documented |
+| Filtered-network bypass | Not a product feature (encrypted DNS is default) | **impl** — DoH/DoT/plain probing, provider auto-select, activate/disable (`bypass.rs`, `/api/bypass*`, UI page), plus optional `rethink-warp-helper` WARP MASQUE HTTP/2 exits verified on filtered Wi-Fi | Linux-only extra; honest DPI/ECH limits documented |
 | Logs & activity | DNS log with latency, per-app filter, search; connection log | **part** — DNS ring log (no latency) + activity events, search/filter/tabs (`activity.rs`, `/api/activity`, `page_logs`) | No per-query latency, no per-app DNS attribution, no export |
 | Statistics / GeoIP / network monitor | Per-app connection report card, data usage, charts | **impl (v0.7.1)** — query series/hourly, top blocked, types, GeoIP country/ASN (`geo.rs`, `/api/stats*`, `page_stats`) with a single contacted-country heat world map and explicit legend, plus per-app connection/process monitor with 10-minute ring and live UI panel (`GET /api/apps/usage`, Firewall page) | Historical per-app bytes timeline beyond iptables counters; charts on Stats page |
 | Firewall custom rules | IP + domain denylists, app categories | **part (v0.4.0)** — IPv4/IPv6 address/CIDR denylist dropped in family-appropriate iptables/ip6tables chain before app policy (`firewall.ip_denylist`, `POST /api/firewall`, Firewall UI) | Automatic domain→resolved-IP feeding and nftables sets; app categories |
@@ -39,7 +39,7 @@ Legend: **impl** = implemented, **part** = partial, **miss** = missing.
 
 1. ~~**Finish proxy public-IP rotation.**~~ **Done in v0.3.0** (API routes, scheduler,
    CLI `proxy-ip|proxy-rotate|proxy-auto`, Proxy UI, tests, docs; live-verified on
-   SNUC with distinct WARP exits).
+   filtered Wi-Fi with distinct WARP exits).
 2. ~~**Resolver capability handling (Quad9 505).**~~ **Fixed in v0.3.0** — known DoH
    providers fall back once to their DoT endpoint when DoH returns HTTP 505, cached and
    reset on config change (`dns/upstream.rs`, `tests/upstream_resilience.rs`).
@@ -128,7 +128,7 @@ Legend: **impl** = implemented, **part** = partial, **miss** = missing.
 ## 4. In-progress work to align with (do not duplicate)
 
 - **Proxy public-IP rotation — completed in v0.3.0:** API routes, scheduler tick,
-  Proxy UI with interval/public-IP controls, CLI, tests, live verification on SNUC
+  Proxy UI with interval/public-IP controls, CLI, tests, live verification on filtered Wi-Fi
   (`rethink-warp-helper` WARP exits). Rotation also adds `proxy.exempt_cidrs` for
   local tunnel helpers. No WIP remains here.
 - **Full modern/materialistic UI redesign — completed in v0.3.0:** theme/surface
