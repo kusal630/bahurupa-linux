@@ -3,11 +3,13 @@
 use crate::icons::{self, Icon};
 use crate::state::{handle_shortcut, Snapshot, UiCommand, WorkerMsg};
 use crate::theme::{self, Palette, THEMES};
+use crate::worldmap;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, Response,
     RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -121,6 +123,11 @@ pub struct RethinkApp {
     ctx: egui::Context,
     brand_tex: egui::TextureHandle,
     countries_requested_at: Option<Instant>,
+    map_tex: Option<egui::TextureHandle>,
+    map_key: String,
+    classic_map_tex: Option<egui::TextureHandle>,
+    classic_map_key: String,
+    proxy_pool_requested_at: Option<Instant>,
     started_at: Instant,
     offline_ticks: u32,
     auto_started: bool,
@@ -234,6 +241,11 @@ impl RethinkApp {
                 egui::TextureOptions::LINEAR,
             ),
             countries_requested_at: None,
+            map_tex: None,
+            map_key: String::new(),
+            classic_map_tex: None,
+            classic_map_key: String::new(),
+            proxy_pool_requested_at: None,
             started_at: Instant::now(),
             offline_ticks: 0,
             auto_started: false,
@@ -373,7 +385,7 @@ impl RethinkApp {
                     }
                     if !ok {
                         self.toast(message, false);
-                    } else if message != "Done" {
+                    } else if message != "Done" && !matches!(tag, Some("profiles")) {
                         self.toast(message, true);
                     }
                 }
@@ -2567,6 +2579,7 @@ impl eframe::App for RethinkApp {
                 }
 
                 ScrollArea::vertical()
+                    .id_salt("main_content_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.add_space(2.0);
@@ -3080,7 +3093,7 @@ impl RethinkApp {
             if u_apps.is_empty() {
                 ui.label(RichText::new("No active applications sampled yet.").size(12.0).color(p.dim));
             } else {
-                ScrollArea::vertical().max_height(230.0).auto_shrink([false, true]).show(ui, |ui| {
+                ScrollArea::vertical().id_salt("app_usage_scroll").max_height(230.0).auto_shrink([false, true]).show(ui, |ui| {
                     for app in u_apps.iter().take(24) {
                         Frame::new()
                             .fill(p.card2)
@@ -3131,7 +3144,7 @@ impl RethinkApp {
             });
             ui.add_space(6.0);
             let needle = self.app_filter.trim().to_ascii_lowercase();
-            ScrollArea::vertical().max_height(480.0).auto_shrink([false, true]).show(ui, |ui| {
+            ScrollArea::vertical().id_salt("apps_list_scroll").max_height(480.0).auto_shrink([false, true]).show(ui, |ui| {
                 let mut shown = 0;
                 for app in &apps_all {
                     let uid = app["uid"].as_u64().unwrap_or(0);
@@ -4094,6 +4107,24 @@ impl RethinkApp {
         let px = self.snapshot.proxy.clone();
         let profiles = px["profiles"].as_array().cloned().unwrap_or_default();
         let enabled = px["enabled"].as_bool().unwrap_or(false);
+        let probe_busy = px["profile_probe"]["busy"].as_bool().unwrap_or(false);
+        // Refresh the per-profile exit IP cache when the Proxy page opens (and
+        // at most once a minute) so duplicates in a WARP pool are visible.
+        if !profiles.is_empty()
+            && !probe_busy
+            && self
+                .proxy_pool_requested_at
+                .map_or(true, |t| t.elapsed() >= Duration::from_secs(60))
+        {
+            self.proxy_pool_requested_at = Some(Instant::now());
+            self.send_tagged(
+                "POST",
+                "/api/proxy/profiles/refresh",
+                Some(json!({})),
+                "profiles",
+                Some(30),
+            );
+        }
         metric_grid(ui, 4, |ui, i| match i {
             0 => metric_card(ui, "Proxy state", if enabled { "Enabled" } else { "Disabled" }, px["endpoint"].as_str().unwrap_or("no upstream configured"), if enabled { p.good } else { p.dim }, None),
             1 => metric_card(ui, "Active connections", &px["active"].as_u64().unwrap_or(0).to_string(), "live relays", p.accent, None),
@@ -4416,7 +4447,7 @@ impl RethinkApp {
                                         "Rotating and verifying the new exit IP…".to_string()
                                     } else {
                                         format!(
-                                            "Switch to the next of {profile_count} saved profiles."
+                                            "Switch to a saved profile with a fresh public IP, never reusing an IP in cooldown (of {profile_count})."
                                         )
                                     })
                                     .size(11.5)
@@ -4491,7 +4522,7 @@ impl RethinkApp {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Each exit is used for one interval and held out for one full pass through the pool. Rotation prefers a fresh exit and a different public IP; once every reachable distinct IP is in cooldown it reuses the least-recently-used different IP. Release any entry below to make that public IP available again, or switch to its profile immediately.",
+                                    "Each exit is used for one interval and held out for one full pass through the pool. Rotation is strict: it only switches to an exit whose public IP is different from the current IP and not in cooldown. If no fresh public IP is available it fails honestly instead of reusing a previous IP. Release a cooldown below only if you explicitly accept reusing that public IP.",
                                 )
                                 .size(11.0)
                                 .color(p.mute),
@@ -5164,9 +5195,115 @@ impl RethinkApp {
         });
 
         // Saved profiles
-        section_sub(ui, &format!("Saved profiles ({})", profiles.len()), Some("Click Use to activate a profile, Test to verify its tunnel, or Remove to delete it"), |ui| {
+        section_sub(ui, &format!("Saved profiles ({})", profiles.len()), Some("Each row shows the exit's observed public IP; click Use to activate a profile, Test to verify its tunnel, or Remove to delete it"), |ui| {
+            let exit_ips = px["exit_ips"].clone();
+            let mut ip_counts: HashMap<String, usize> = HashMap::new();
+            for prof in &profiles {
+                let ip = prof["public_ip"].as_str().unwrap_or("");
+                if !ip.is_empty() {
+                    *ip_counts.entry(ip.to_string()).or_insert(0) += 1;
+                }
+            }
             if profiles.is_empty() {
                 ui.label(RichText::new("No imported profiles yet. Paste a proxy list above to get started.").color(p.dim).size(12.5));
+            } else {
+                let checked = exit_ips["checked"].as_u64().unwrap_or(0);
+                let total_profiles = exit_ips["profiles"].as_u64().unwrap_or(profiles.len() as u64);
+                let unique_ips = exit_ips["unique"].as_u64().unwrap_or(0);
+                let dup_profiles = exit_ips["duplicate_profiles"].as_u64().unwrap_or(0);
+                let failed = exit_ips["failed"].as_u64().unwrap_or(0);
+                let all_unique = exit_ips["all_unique"].as_bool().unwrap_or(false);
+                let (status_text, status_color) = if probe_busy {
+                    ("probing exit IPs…".to_string(), p.accent)
+                } else if all_unique {
+                    (format!("all {total_profiles} exits have distinct public IPs"), p.good)
+                } else if dup_profiles > 0 {
+                    (
+                        format!(
+                            "{unique_ips} distinct IPs across {total_profiles} profiles · {dup_profiles} share a duplicate IP"
+                        ),
+                        p.warn,
+                    )
+                } else if checked > 0 {
+                    (
+                        format!("{checked} of {total_profiles} exit IPs checked · {unique_ips} distinct"),
+                        p.accent,
+                    )
+                } else {
+                    (format!("{} exit IPs not checked yet", total_profiles), p.mute)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    pill_dot(ui, &status_text, status_color);
+                    if failed > 0 {
+                        pill(ui, &format!("{failed} probe failed"), p.warn);
+                    }
+                    let btn = ui.add_enabled(
+                        !probe_busy,
+                        secondary_button(if probe_busy { "Checking…" } else { "Check exit IPs" }),
+                    );
+                    if btn
+                        .on_hover_text("Probe every saved profile now and report its public IP and any duplicates")
+                        .clicked()
+                    {
+                        self.proxy_pool_requested_at = Some(Instant::now());
+                        self.send_tagged(
+                            "POST",
+                            "/api/proxy/profiles/refresh",
+                            Some(json!({})),
+                            "profiles",
+                            Some(30),
+                        );
+                    }
+                });
+                if dup_profiles > 0 {
+                    let groups = exit_ips["duplicate_groups"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    ui.add_space(4.0);
+                    quote_box(ui, p.warn, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Duplicate public IPs detected — NetFence does not hide shared exits; rotation treats each IP only once until its cooldown expires.",
+                                )
+                                .size(11.0)
+                                .color(p.warn),
+                            )
+                            .wrap(),
+                        );
+                        for g in groups.iter().take(4) {
+                            let ip = g["ip"].as_str().unwrap_or("?");
+                            let names: Vec<&str> = g["profiles"]
+                                .as_array()
+                                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                                .unwrap_or_default();
+                            let shown = if names.len() > 5 {
+                                format!("{}, … (+{})", names[..5].join(", "), names.len() - 5)
+                            } else {
+                                names.join(", ")
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{ip} shared by {} exits: {shown}", names.len()))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(p.dim),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if groups.len() > 4 {
+                            ui.label(
+                                RichText::new(format!("+ {} more duplicate IP group(s)", groups.len() - 4))
+                                    .size(10.5)
+                                    .color(p.mute),
+                            );
+                        }
+                    });
+                }
+                ui.add_space(6.0);
             }
             for prof in &profiles {
                 let index = prof["index"].as_u64().unwrap_or(0);
@@ -5179,6 +5316,15 @@ impl RethinkApp {
                 let selected = prof["selected"].as_bool().unwrap_or(false);
                 let is_wg = prof["wireguard"].as_bool().unwrap_or(false);
                 let country = prof["country"].as_str().unwrap_or("").to_string();
+                let prof_ip = prof["public_ip"].as_str().unwrap_or("").to_string();
+                let ip_probe_ok = prof["ip_probe"]["ok"].as_bool().unwrap_or(false);
+                let ip_probe_err = prof["ip_probe"]["error"].as_str().unwrap_or("").to_string();
+                let ip_probe_at = prof["ip_probe"]["at"].as_i64().unwrap_or(0);
+                let shared = if prof_ip.is_empty() {
+                    0
+                } else {
+                    ip_counts.get(&prof_ip).copied().unwrap_or(0)
+                };
                 let color = if active { p.good } else if selected { p.accent } else { p.mute };
                 Frame::new()
                     .fill(if active { alpha(p.good, 12) } else { p.card2 })
@@ -5228,6 +5374,58 @@ impl RethinkApp {
                                         )
                                         .wrap(),
                                     );
+                                    ui.add_space(2.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        if !prof_ip.is_empty() {
+                                            pill_dot(
+                                                ui,
+                                                &format!("public IP {prof_ip}"),
+                                                if ip_probe_ok { p.accent } else { p.warn },
+                                            );
+                                            if ip_probe_ok && shared > 1 {
+                                                pill(
+                                                    ui,
+                                                    &format!("duplicate · shared by {shared} exits"),
+                                                    p.warn,
+                                                );
+                                            } else if ip_probe_ok && shared == 1 {
+                                                pill_dot(ui, "unique public IP", p.good);
+                                            }
+                                            if !ip_probe_ok && !ip_probe_err.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!("last probe failed: {ip_probe_err}"))
+                                                            .size(10.5)
+                                                            .color(p.warn),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                            if ip_probe_at > 0 {
+                                                ui.label(
+                                                    RichText::new(format!("checked {}", fmt_ago(now_secs(), ip_probe_at)))
+                                                        .size(10.5)
+                                                        .color(p.mute),
+                                                );
+                                            }
+                                        } else if !ip_probe_err.is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("public IP probe failed: {ip_probe_err}"))
+                                                        .size(10.5)
+                                                        .color(p.bad),
+                                                )
+                                                .wrap(),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new("public IP not checked yet")
+                                                    .size(10.5)
+                                                    .color(p.mute),
+                                            );
+                                        }
+                                    });
                                 });
                             });
                         };
@@ -5505,21 +5703,101 @@ fn hourly_chart(ui: &mut Ui, hourly: &[Value]) {
     }
 }
 
+/// Paint a cached world-map texture into a rounded card, preserving the
+/// 1000×395 equirectangular aspect on narrow tiled windows.
+fn draw_world_texture(ui: &mut Ui, tex: &egui::TextureHandle, p: Palette) {
+    let width = ui.available_width().max(140.0);
+    let inner_w = (width - 16.0).max(120.0);
+    let inner_h = inner_w * worldmap::MAP_HEIGHT as f32 / worldmap::MAP_WIDTH as f32;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, inner_h + 16.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let radius = CornerRadius::same(theme::RADIUS_MD);
+    painter.rect_filled(rect, radius, p.card2);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, p.border),
+        StrokeKind::Inside,
+    );
+    let img_rect = Rect::from_center_size(rect.center(), egui::vec2(inner_w, inner_h));
+    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    painter.image(tex.id(), img_rect, uv, Color32::WHITE);
+}
+
 impl RethinkApp {
     // ---- Logs ---------------------------------------------------------------
     fn page_logs(&mut self, ui: &mut Ui) {
         let p = pal();
         let events = self.snapshot.activity.clone();
+        let blocked_events = self.snapshot.blocked_activity.clone();
         let dns_log = self.snapshot.dns["log"].as_array().cloned().unwrap_or_default();
-        let blocked_n = dns_log.iter().filter(|e| e["blocked"].as_bool().unwrap_or(false)).count();
-        let allowed_n = dns_log.len() - blocked_n;
+        let dns_blocked_log = self
+            .snapshot
+            .dns["blocked_log"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        // Use the same daemon-wide counters as Home/Statistics so the Logs
+        // page can never disagree with the dashboard block totals.
+        let stats = self.snapshot.stats.clone();
+        let total = stats["queries"].as_u64().unwrap_or(0);
+        let blocked_total = stats["blocked"].as_u64().unwrap_or(0);
+        let allowed_total = total.saturating_sub(blocked_total);
+        let block_rate = stats["block_rate"].as_f64().unwrap_or(0.0);
         metric_grid(ui, 4, |ui, i| match i {
-            0 => metric_card(ui, "Activity events", &events.len().to_string(), "recent ring buffer", p.accent, None),
-            1 => metric_card(ui, "DNS log entries", &dns_log.len().to_string(), "current log window", p.accent2, None),
-            2 => metric_card(ui, "Blocked queries", &blocked_n.to_string(), "in DNS log", p.bad, None),
-            _ => metric_card(ui, "Allowed queries", &allowed_n.to_string(), "in DNS log", p.good, None),
+            0 => metric_card(ui, "DNS queries", &total.to_string(), "since daemon start", p.accent, None),
+            1 => metric_card(
+                ui,
+                "Blocked queries",
+                &blocked_total.to_string(),
+                &format!("{block_rate:.1}% of all queries · matches Home"),
+                p.bad,
+                None,
+            ),
+            2 => metric_card(ui, "Allowed queries", &allowed_total.to_string(), "not blocked", p.good, None),
+            _ => metric_card(
+                ui,
+                "Recent buffers",
+                &format!("{} / {}", dns_log.len(), events.len()),
+                "DNS log entries / activity events",
+                p.accent2,
+                None,
+            ),
         });
         ui.add_space(12.0);
+
+        // Mode banner with its own selector: switching mode visibly changes
+        // what Logs & Activity can record (DNS logs pause in firewall-only
+        // mode; firewall drop events only exist while the firewall is armed).
+        let mode = self.snapshot.mode().to_string();
+        let mode_note = match mode.as_str() {
+            "both" => "DNS filtering and logging are active, and per-app firewall rules apply. DNS blocks appear in the query log and activity feed; firewall drops appear as activity events.",
+            "dns" => "DNS filtering and logging are active. The per-app firewall is off, so firewall drop events will not appear.",
+            "firewall" => "DNS filtering is off: DNS queries are no longer intercepted or logged, so the DNS log will not grow. Only per-app firewall drops appear as activity events.",
+            _ => "Both DNS filtering and the firewall are off; no new DNS or firewall events are generated.",
+        };
+        let mut picked_mode: Option<String> = None;
+        section(ui, &format!("Filtering mode — {}", mode_label(&mode)), |ui| {
+            let w = ui.available_width();
+            if w >= 620.0 {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(m) = mode_segmented(ui, &mode) {
+                        picked_mode = Some(m);
+                    }
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(RichText::new(mode_note).size(12.0).color(p.dim)).wrap());
+                });
+            } else {
+                if let Some(m) = mode_segmented(ui, &mode) {
+                    picked_mode = Some(m);
+                }
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(mode_note).size(12.0).color(p.dim)).wrap());
+            }
+        });
+        if let Some(m) = picked_mode {
+            self.send("POST", "/api/mode", Some(json!({"mode": m})));
+        }
 
         section(ui, "Filter", |ui| {
             let w = ui.available_width();
@@ -5599,7 +5877,14 @@ impl RethinkApp {
         let show_dns = self.logs_tab == "both" || self.logs_tab == "dns";
 
         if show_activity {
-            let filtered: Vec<&Value> = events
+            // Blocked events get a retained ring so they remain visible even
+            // after hundreds of allowed DNS queries or proxy relays.
+            let source: &[Value] = if blocked_only && !blocked_events.is_empty() {
+                &blocked_events
+            } else {
+                &events
+            };
+            let filtered: Vec<&Value> = source
                 .iter()
                 .filter(|ev| {
                     let action = ev["action"].as_str().unwrap_or("");
@@ -5623,11 +5908,25 @@ impl RethinkApp {
                     hay.contains(&needle)
                 })
                 .collect();
-            section_sub(ui, &format!("Activity feed ({})", filtered.len()), Some("Firewall, DNS and system events"), |ui| {
+            let activity_sub = if blocked_only {
+                "Recent blocked DNS and firewall events (retained separately from the rolling feed)"
+            } else {
+                "Firewall, DNS and system events"
+            };
+            section_sub(ui, &format!("Activity feed ({})", filtered.len()), Some(activity_sub), |ui| {
                 if filtered.is_empty() {
-                    ui.label(RichText::new("No matching activity yet.").color(p.dim).size(12.5));
+                    let msg = if blocked_only {
+                        "No blocked events recorded yet."
+                    } else {
+                        "No matching activity yet."
+                    };
+                    ui.label(RichText::new(msg).color(p.dim).size(12.5));
                 }
-                ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("logs_activity_scroll")
+                    .max_height(300.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     for (i, ev) in filtered.iter().enumerate() {
                         let action = ev["action"].as_str().unwrap_or("?");
                         let color = match action {
@@ -5658,7 +5957,14 @@ impl RethinkApp {
         }
 
         if show_dns {
-            let filtered: Vec<&Value> = dns_log
+            // When filtering Blocked, search the retained blocked-query ring
+            // so blocks older than the latest rolling log window still show.
+            let source: &[Value] = if blocked_only && !dns_blocked_log.is_empty() {
+                &dns_blocked_log
+            } else {
+                &dns_log
+            };
+            let filtered: Vec<&Value> = source
                 .iter()
                 .filter(|entry| {
                     let blocked = entry["blocked"].as_bool().unwrap_or(false);
@@ -5682,11 +5988,25 @@ impl RethinkApp {
                     hay.contains(&needle)
                 })
                 .collect();
-            section_sub(ui, &format!("DNS query log ({})", filtered.len()), Some("Newest queries first; search and filters apply above"), |ui| {
+            let dns_sub = if blocked_only {
+                "Blocked DNS queries retained beyond the latest query window; newest first"
+            } else {
+                "Newest queries first; search and filters apply above"
+            };
+            section_sub(ui, &format!("DNS query log ({})", filtered.len()), Some(dns_sub), |ui| {
                 if filtered.is_empty() {
-                    ui.label(RichText::new("No matching DNS queries recorded yet.").color(p.dim).size(12.5));
+                    let msg = if blocked_only {
+                        "No blocked DNS queries recorded yet."
+                    } else {
+                        "No matching DNS queries recorded yet."
+                    };
+                    ui.label(RichText::new(msg).color(p.dim).size(12.5));
                 }
-                ScrollArea::vertical().max_height(420.0).auto_shrink([false, true]).show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("logs_dns_scroll")
+                    .max_height(420.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     for (i, entry) in filtered.iter().enumerate() {
                         let blocked = entry["blocked"].as_bool().unwrap_or(false);
                         Frame::new()
@@ -5713,6 +6033,63 @@ impl RethinkApp {
     }
 
     // ---- Stats --------------------------------------------------------------
+    /// Rasterize and cache the heat-colored modern world map and the classic
+    /// map below it, keyed by palette + contacted-country counts so scrolling
+    /// or unrelated refreshes do not rerender 395k pixels every frame.
+    fn ensure_world_maps(
+        &mut self,
+        countries: &Value,
+        p: &Palette,
+    ) -> (egui::TextureHandle, egui::TextureHandle) {
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        let mut items: Vec<(String, u64)> = Vec::new();
+        if let Some(rows) = countries["countries"].as_array() {
+            for row in rows {
+                let cc = row["cc"].as_str().unwrap_or("").to_ascii_uppercase();
+                let count = row["count"].as_u64().unwrap_or(0);
+                if !cc.is_empty() && count > 0 {
+                    counts.insert(cc.clone(), count);
+                    items.push((cc, count));
+                }
+            }
+        }
+        items.sort();
+        let key = format!(
+            "{}|{}",
+            p.name,
+            items
+                .iter()
+                .map(|(cc, n)| format!("{cc}:{n}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let ctx = self.ctx.clone();
+        if self.map_key != key || self.map_tex.is_none() {
+            let (w, h, rgba) = worldmap::render(&counts, p, worldmap::MapStyle::Modern);
+            let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+            self.map_tex = Some(ctx.load_texture(
+                "netfence-world-heat",
+                image,
+                egui::TextureOptions::LINEAR,
+            ));
+            self.map_key = key.clone();
+        }
+        if self.classic_map_key != key || self.classic_map_tex.is_none() {
+            let (w, h, rgba) = worldmap::render(&counts, p, worldmap::MapStyle::Classic);
+            let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+            self.classic_map_tex = Some(ctx.load_texture(
+                "netfence-world-classic",
+                image,
+                egui::TextureOptions::LINEAR,
+            ));
+            self.classic_map_key = key;
+        }
+        (
+            self.map_tex.clone().expect("modern map texture"),
+            self.classic_map_tex.clone().expect("classic map texture"),
+        )
+    }
+
     fn page_stats(&mut self, ui: &mut Ui) {
         let p = pal();
         if self
@@ -5724,6 +6101,7 @@ impl RethinkApp {
         }
         let stats = self.snapshot.stats.clone();
         let countries = self.snapshot.countries.clone();
+        let (world_heat, world_classic) = self.ensure_world_maps(&countries, &p);
         let total = stats["queries"].as_u64().unwrap_or(0);
         let blocked = stats["blocked"].as_u64().unwrap_or(0);
         let allowed = total.saturating_sub(blocked);
@@ -5951,6 +6329,63 @@ impl RethinkApp {
                     );
                 }
             }
+
+            // Modern world heat map: contacted countries are colored from
+            // teal through amber to coral by contact count; all other land
+            // stays a neutral muted tone.
+            ui.add_space(14.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new("World map · contacted countries")
+                        .size(12.0)
+                        .strong()
+                        .color(p.text),
+                );
+                let (bar_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(96.0, 9.0), Sense::hover());
+                let painter = ui.painter_at(bar_rect);
+                let steps = 24;
+                for k in 0..steps {
+                    let t = k as f32 / (steps - 1) as f32;
+                    let color = if t < 0.5 {
+                        Palette::mix(p.accent, p.warn, t * 2.0)
+                    } else {
+                        Palette::mix(p.warn, p.bad, (t - 0.5) * 2.0)
+                    };
+                    let x0 = bar_rect.left() + bar_rect.width() * k as f32 / steps as f32;
+                    let x1 = bar_rect.left() + bar_rect.width() * (k + 1) as f32 / steps as f32;
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            egui::pos2(x0, bar_rect.top()),
+                            egui::pos2(x1 + 0.5, bar_rect.bottom()),
+                        ),
+                        CornerRadius::same(if k == 0 || k + 1 == steps { 2 } else { 0 }),
+                        color,
+                    );
+                }
+                ui.label(RichText::new("fewer").size(10.5).color(p.mute));
+                ui.label(RichText::new("more contacts").size(10.5).color(p.mute));
+                let (swatch_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 9.0), Sense::hover());
+                let land = Palette::mix(p.card2, p.dim, if p.light { 0.30 } else { 0.24 });
+                ui.painter()
+                    .rect_filled(swatch_rect, CornerRadius::same(2), land);
+                ui.label(RichText::new("no contacts").size(10.5).color(p.mute));
+            });
+            ui.add_space(6.0);
+            draw_world_texture(ui, &world_heat, p);
+
+            // Classic monochrome-accent map below all of the above.
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("Classic world map")
+                    .size(12.0)
+                    .strong()
+                    .color(p.text),
+            );
+            ui.add_space(4.0);
+            draw_world_texture(ui, &world_classic, p);
         });
     }
 
@@ -6207,7 +6642,7 @@ impl RethinkApp {
                 }
             });
             ui.add_space(6.0);
-            ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+            ScrollArea::vertical().id_salt("config_import_scroll").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
                 ui.add(
                     TextEdit::multiline(&mut self.import_text)
                         .font(egui::TextStyle::Monospace)

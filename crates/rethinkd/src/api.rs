@@ -272,7 +272,7 @@ fn bool_field(payload: &Map<String, Value>, key: &str) -> Option<bool> {
 }
 
 fn dispatch(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     method: &str,
     path: &str,
     query: &str,
@@ -319,7 +319,7 @@ fn bad(msg: impl Into<String>) -> (u16, String) {
 }
 
 fn route(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     method: &str,
     path: &str,
     query: &str,
@@ -506,6 +506,8 @@ fn route(
             daemon.remove_proxy_profile(index as usize).map_err(bad)
         }
         ("POST", ["api", "proxy", "test"]) => daemon.test_proxy(payload).map_err(bad),
+        ("POST", ["api", "proxy", "profiles", "refresh"])
+        | ("POST", ["api", "proxy", "profiles", "probe"]) => Ok(daemon.refresh_profile_ips()),
         ("GET", ["api", "proxy", "public-ip"]) => Ok(daemon.check_public_ip(payload)),
         ("POST", ["api", "proxy", "public-ip"]) => Ok(daemon.check_public_ip(payload)),
         ("POST", ["api", "proxy", "rotate"]) => Ok(daemon.rotate_proxy_now()),
@@ -534,7 +536,10 @@ fn route(
                 .get("limit")
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(200);
-            Ok(json!({"events": daemon.activity.events(limit)}))
+            Ok(json!({
+                "events": daemon.activity.events(limit),
+                "blocked_events": daemon.activity.blocked_events(limit)
+            }))
         }
         ("GET", ["api", "bypass"]) => Ok(daemon.bypass_status()),
         ("POST", ["api", "bypass"]) => daemon.bypass_update(payload).map_err(bad),

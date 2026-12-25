@@ -4,7 +4,7 @@ use rethink_core::client::{call, call_timeout, config_path, ui_url};
 use rethink_core::config::random_token;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn usage() {
     println!(
@@ -14,7 +14,7 @@ fn usage() {
   setup [--standard] [--dry-run]  install + enable at boot with admin prompt (falls back to limited standard mode)
   autostart on|off|status         per-user login autostart for standard mode
   root-autostart on|off|status    root system service boot autostart (asks admin once if needed)
-  on | off                        enable/disable protection\n  block <domain>                  block a domain\n  allow <domain>                  allow a domain (overrides lists)\n  unblock <domain>                remove a per-domain rule\n  app list                        list apps\n  app block|allow|reset <uid>     per-app firewall rule\n  set-policy allow|block          default app policy\n  list                            show blocklists\n  refresh                         re-download enabled lists\n  test <domain>                   check a domain against the rules\n  dns                             show DNS settings\n  upstream <type> [url]           set upstream (system|doh|dot|plain)\n  blockmode [mode]                show/set blocked reply (sinkhole|nxdomain|servfail|refused)\n  mode [both|dns|firewall]        show/set filtering modules\n  proxy                           show proxy settings + imported profiles\n  proxy-set <type> <host> <port> [user]\n  proxy-on | proxy-off\n  proxy-import <file|-> [--activate] [--replace]\n  proxy-import --url <url> [--activate] [--replace]\n  proxy-import-wg <file|-> [--name N] [--country CC] [--activate]  import a WireGuard .conf\n  proxy-use <index>               activate an imported profile\n  proxy-remove <index>            delete an imported profile\n  proxy-test [host:port] [--index N]  test CONNECT/SOCKS5 tunnel\n  proxy-ip [--direct]             show the current public IP (through the proxy unless --direct)\n  proxy-rotate                    rotate to the next saved proxy and verify its public IP\n  proxy-release <ip|profile> [--use] | --all  release a public IP/profile from cooldown (optionally switch now)\n  proxy-auto on|off|status [--every-min N | --every-sec N]  automatic public-IP rotation\n  log [-n N]                      tail the DNS query log\n  bypass                          show Fortinet bypass status\n  bypass on|off                   enable/disable bypass profile\n  bypass probe [--full] [--apply] probe DoH/DoT endpoints\n  bypass activate                 probe (if needed) and apply bypass\n  bypass set <key> <value>        update a bypass setting\n  ui [--open]                     print (and optionally open) the web UI URL\n  token [--rotate]                show or rotate the API token\n"
+  on | off                        enable/disable protection\n  block <domain>                  block a domain\n  allow <domain>                  allow a domain (overrides lists)\n  unblock <domain>                remove a per-domain rule\n  app list                        list apps\n  app block|allow|reset <uid>     per-app firewall rule\n  set-policy allow|block          default app policy\n  list                            show blocklists\n  refresh                         re-download enabled lists\n  test <domain>                   check a domain against the rules\n  dns                             show DNS settings\n  upstream <type> [url]           set upstream (system|doh|dot|plain)\n  blockmode [mode]                show/set blocked reply (sinkhole|nxdomain|servfail|refused)\n  mode [both|dns|firewall]        show/set filtering modules\n  proxy                           show proxy settings + imported profiles\n  proxy-check-ips                 probe every saved profile and list its public IP + duplicates\n  proxy-set <type> <host> <port> [user]\n  proxy-on | proxy-off\n  proxy-import <file|-> [--activate] [--replace]\n  proxy-import --url <url> [--activate] [--replace]\n  proxy-import-wg <file|-> [--name N] [--country CC] [--activate]  import a WireGuard .conf\n  proxy-use <index>               activate an imported profile\n  proxy-remove <index>            delete an imported profile\n  proxy-test [host:port] [--index N]  test CONNECT/SOCKS5 tunnel\n  proxy-ip [--direct]             show the current public IP (through the proxy unless --direct)\n  proxy-rotate                    rotate to the next saved proxy and verify its public IP\n  proxy-release <ip|profile> [--use] | --all  release a public IP/profile from cooldown (optionally switch now)\n  proxy-auto on|off|status [--every-min N | --every-sec N]  automatic public-IP rotation\n  log [-n N]                      tail the DNS query log\n  bypass                          show Fortinet bypass status\n  bypass on|off                   enable/disable bypass profile\n  bypass probe [--full] [--apply] probe DoH/DoT endpoints\n  bypass activate                 probe (if needed) and apply bypass\n  bypass set <key> <value>        update a bypass setting\n  ui [--open]                     print (and optionally open) the web UI URL\n  token [--rotate]                show or rotate the API token\n"
     );
 }
 
@@ -581,6 +581,80 @@ fn run(args: &[String]) -> Result<i32, String> {
             let data = call("GET", "/api/proxy", None)?;
             println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
             Ok(0)
+        }
+        "proxy-check-ips" | "proxy-ips" => {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            let _ = call_timeout(
+                "POST",
+                "/api/proxy/profiles/refresh",
+                Some(&json!({})),
+                Duration::from_secs(10),
+            )?;
+            loop {
+                let data = call("GET", "/api/proxy", None)?;
+                let busy = data["profile_probe"]["busy"].as_bool().unwrap_or(false);
+                if !busy || Instant::now() >= deadline {
+                    let exit_ips = &data["exit_ips"];
+                    let profiles = data["profiles"].as_array().cloned().unwrap_or_default();
+                    let checked = exit_ips["checked"].as_u64().unwrap_or(0);
+                    let total = exit_ips["profiles"].as_u64().unwrap_or(profiles.len() as u64);
+                    let unique = exit_ips["unique"].as_u64().unwrap_or(0);
+                    let failed = exit_ips["failed"].as_u64().unwrap_or(0);
+                    if busy {
+                        println!("exit IP probe still running after 45s (showing partial results)");
+                    }
+                    println!(
+                        "exit IPs: {checked} checked, {unique} distinct, {failed} failed of {total} saved profile(s)"
+                    );
+                    for p in &profiles {
+                        let idx = p["index"].as_u64().unwrap_or(0);
+                        let name = p["name"].as_str().unwrap_or("?");
+                        let endpoint = format!(
+                            "{}://{}:{}",
+                            p["type"].as_str().unwrap_or("?"),
+                            p["host"].as_str().unwrap_or("?"),
+                            p["port"].as_u64().unwrap_or(0)
+                        );
+                        let probe = &p["ip_probe"];
+                        let ok = probe["ok"].as_bool().unwrap_or(false);
+                        let ip = p["public_ip"].as_str().unwrap_or("");
+                        if !ip.is_empty() {
+                            println!(
+                                "  [{idx}] {name}  {endpoint}  public IP {ip}{}",
+                                if ok { "" } else { " (last known; probe failed)" }
+                            );
+                        } else {
+                            println!("  [{idx}] {name}  {endpoint}  public IP not checked");
+                        }
+                        if !ok {
+                            if let Some(err) = probe["error"].as_str().filter(|s| !s.is_empty()) {
+                                println!("        probe error: {err}");
+                            }
+                        }
+                    }
+                    for g in exit_ips["duplicate_groups"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                    {
+                        let ip = g["ip"].as_str().unwrap_or("?");
+                        let names: Vec<&str> = g["profiles"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                            .unwrap_or_default();
+                        println!(
+                            "duplicate public IP {ip} shared by {} exit(s): {}",
+                            names.len(),
+                            names.join(", ")
+                        );
+                    }
+                    return Ok(0);
+                }
+                if Instant::now() >= deadline {
+                    return Err("exit IP probe timed out".into());
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
         }
         "proxy-set" => {
             let kind = get(args, 1)?;

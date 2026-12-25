@@ -695,3 +695,14 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
   SHA256SUMS, preserving all older releases. Legacy Python edits under `src/`,
   `tests/`, `bin/` remain untouched/uncommitted. Local folder path still
   `spectra-linux` (historical name; GitHub remote is `netfence-linux`).
+
+
+## 21. v0.6.1 Logs/DNS consistency, strict rotation, per-profile IPs, maps/icons, 50 WARP slots (2026-12-25)
+
+- Logs/Activity: `activity.rs` `blocked_log`/`blocked_events`/`system_event`, proxy SNI/Host and firewall blocked events; `/api/activity` returns `{events, blocked_events}`, `/api/dns` exposes `blocked_log`; Logs page uses `/api/stats` + retained rings + inline mode selector/banner and separate scroll areas.
+- DoH/QUIC bypass: proxy checks TLS SNI and HTTP `Host` against blocklists; firewall drops UDP/443 when proxy enabled; verified live with `curl --doh-url https://cloudflare-dns.com/dns-query https://pornhub.com`.
+- Strict rotation: `rotate_proxy_inner` rejects current IP, cooldown IPs/profiles; removes fallback/reuse; honest `no fresh public IP available`; release controls remain.
+- Per-profile IPs: daemon `profile_ips` cache, background parallel probe `POST /api/proxy/profiles/refresh|probe`, `GET /api/proxy` exposes per-profile `public_ip`/`ip_probe` and `exit_ips` duplicate summary; Proxy UI auto-probe, per-row IP and duplicate badges; CLI `rethinkctl proxy-check-ips`; API/CLI tests added.
+- UI: `worldmap.rs` rasterizes cached Modern heat + Classic 1000x395 world maps rendered in Stats below/above preserved GeoIP pills, counts, country and ASN lists; `icons.rs` redesigned all nav icons with soft duotone fills. Headless `--selftest` still passes.
+- Live WARP pool: 50 slots `rethink-warp-01..50` on ports 18081..18130 via helper; 50 profiles imported into root config, auto-rotation 30 min; SNUC exposes 5 distinct public IPs (duplicates reported honestly; strict rotation exhausts after fresh IPs used). Tor blocked on SNUC. Root `rethinkd 0.6.1` service active/enabled, protection ON, strict rotation success + honest no-fresh failure verified; `make smoke`/`make deb` passed, `.deb` installed live, selftest 0.6.1 errors=0.
+- Legacy Python edits under `src/`/`tests/`/`bin/` remain untouched/uncommitted; release `v0.6.1` assets published preserving older releases.

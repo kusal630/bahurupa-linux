@@ -6,6 +6,7 @@
 //! bypass domains go direct.
 
 use crate::activity::Activity;
+use crate::blocklists::BlocklistManager;
 use crate::config::{ConfigStore, ProxyProfile};
 use crate::firewall::is_lan_ip;
 use crate::http_client;
@@ -1105,15 +1106,21 @@ struct Shared {
 pub struct TransparentProxy {
     cfg: Arc<ConfigStore>,
     activity: Arc<Activity>,
+    blocklists: Arc<BlocklistManager>,
     shared: Arc<Shared>,
     listener: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl TransparentProxy {
-    pub fn new(cfg: Arc<ConfigStore>, activity: Arc<Activity>) -> Self {
+    pub fn new(
+        cfg: Arc<ConfigStore>,
+        activity: Arc<Activity>,
+        blocklists: Arc<BlocklistManager>,
+    ) -> Self {
         Self {
             cfg,
             activity,
+            blocklists,
             shared: Arc::new(Shared {
                 stop: AtomicBool::new(false),
                 active: AtomicU64::new(0),
@@ -1137,6 +1144,7 @@ impl TransparentProxy {
         self.shared.stop.store(false, Ordering::SeqCst);
         let cfg = self.cfg.clone();
         let activity = self.activity.clone();
+        let blocklists = self.blocklists.clone();
         let shared = self.shared.clone();
         let handle = thread::spawn(move || {
             while !shared.stop.load(Ordering::SeqCst) {
@@ -1144,8 +1152,9 @@ impl TransparentProxy {
                     Ok((stream, _)) => {
                         let cfg = cfg.clone();
                         let activity = activity.clone();
+                        let blocklists = blocklists.clone();
                         let shared = shared.clone();
-                        thread::spawn(move || serve(stream, cfg, activity, shared));
+                        thread::spawn(move || serve(stream, cfg, activity, blocklists, shared));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => {
@@ -1229,7 +1238,47 @@ fn peek_head(stream: &TcpStream) -> Vec<u8> {
     }
 }
 
-fn serve(client: TcpStream, cfg: Arc<ConfigStore>, activity: Arc<Activity>, shared: Arc<Shared>) {
+/// Best-effort Host header from a plain HTTP request head (for blocklist
+/// enforcement on cleartext HTTP when DNS was bypassed by an app).
+pub fn peek_http_host(head: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(head).ok()?;
+    let mut lines = text.split("\r\n");
+    let first = lines.next()?;
+    if !(first.starts_with("GET ")
+        || first.starts_with("POST ")
+        || first.starts_with("HEAD ")
+        || first.starts_with("PUT ")
+        || first.starts_with("DELETE ")
+        || first.starts_with("OPTIONS ")
+        || first.starts_with("PATCH "))
+    {
+        return None;
+    }
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("host") {
+                let host = v.trim();
+                let host = host.strip_prefix('[').and_then(|h| h.split(']').next()).unwrap_or(host);
+                let host = host.split(':').next().unwrap_or(host).trim_end_matches('.').to_ascii_lowercase();
+                if !host.is_empty() {
+                    return Some(host);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn serve(
+    client: TcpStream,
+    cfg: Arc<ConfigStore>,
+    activity: Arc<Activity>,
+    blocklists: Arc<BlocklistManager>,
+    shared: Arc<Shared>,
+) {
     let generation = shared.generation.load(Ordering::SeqCst);
     let _ = client.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(20)));
@@ -1238,6 +1287,17 @@ fn serve(client: TcpStream, cfg: Arc<ConfigStore>, activity: Arc<Activity>, shar
         let head = peek_head(&client);
         let sni = peek_sni(&head);
         let conf = cfg.snapshot();
+        // Enforce the enabled DNS blocklists against the TLS SNI / HTTP Host as
+        // well, so apps using their own DoH resolver (or hard-coded IPs) cannot
+        // fetch blocklisted adult/ads/malware domains while bypass/proxy is on.
+        if conf.protected {
+            if let Some(host) = sni.clone().or_else(|| peek_http_host(&head)) {
+                if let Some(reason) = blocklists.check(&host) {
+                    activity.proxy_event(&format!("{host} ({reason})"), "blocked");
+                    return Err(format!("blocked by DNS-list policy: {host} ({reason})"));
+                }
+            }
+        }
         let proxy = conf.proxy;
         let direct = (proxy.bypass_lan && is_lan_ip(&dst_ip))
             || sni

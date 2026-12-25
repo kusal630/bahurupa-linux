@@ -68,6 +68,20 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.6.1" date="2026-12-25">
+      <description>
+        <p>Consistent Logs &amp; Activity metrics and filtering-mode feedback, strict fresh-IP rotation, honest per-profile exit IP checks, world heat/classic maps and modern navigation icons.</p>
+        <ul>
+          <li>Logs &amp; Activity totals now use the same daemon-wide DNS query and block counters as Home and Statistics; blocked DNS queries and blocked activity events are retained in separate rings so they stay visible after bursts of allowed traffic.</li>
+          <li>Activity feed and DNS query log scroll independently.</li>
+          <li>The Logs page shows the active filtering mode with an inline selector and explains what is logged; mode changes appear as system events, and per-app firewall drops generate activity events in firewall-only mode.</li>
+          <li>Public-IP rotation is strict: it only switches to a genuinely fresh public IP that differs from the current IP and is not in cooldown, failing honestly when no fresh exit exists instead of silently reusing a previous IP; cooldowns remain explicitly releasable.</li>
+          <li>Saved proxy profiles show their observed public IP and duplicate/shared-IP warnings (API background probe and `rethinkctl proxy-check-ips`), without implying unique IPs where Cloudflare shares them.</li>
+          <li>Statistics adds a contacted-country heat world map plus the classic map below the unchanged country and autonomous-system lists.</li>
+          <li>Browser DoH/QUIC bypass hardening checks TLS SNI/HTTP Host against blocklists and blocks UDP/443 when the transparent proxy is active; navigation icons redesigned.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.6.0" date="2026-12-25">
       <description>
         <p>NetFence identity focused on the app's network-fencing purpose, a new glossy shield-and-fence app icon, clearer refresh and rotation symbols, and public-IP rotation ready for imported exit pools.</p>

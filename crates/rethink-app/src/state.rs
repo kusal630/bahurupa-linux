@@ -22,6 +22,7 @@ pub struct Snapshot {
     pub bypass: Value,
     pub settings: Value,
     pub activity: Vec<Value>,
+    pub blocked_activity: Vec<Value>,
     pub countries: Value,
 }
 
@@ -40,6 +41,7 @@ impl Default for Snapshot {
             bypass: json!({"config": {}, "probes": [], "techniques": []}),
             settings: json!({}),
             activity: Vec::new(),
+            blocked_activity: Vec::new(),
             countries: json!({}),
         }
     }
@@ -71,6 +73,11 @@ impl Snapshot {
         let activity = get("/api/activity?limit=120", &mut errors);
         snap.activity = activity
             .get("events")
+            .and_then(|e| e.as_array())
+            .cloned()
+            .unwrap_or_default();
+        snap.blocked_activity = activity
+            .get("blocked_events")
             .and_then(|e| e.as_array())
             .cloned()
             .unwrap_or_default();

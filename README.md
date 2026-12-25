@@ -24,8 +24,8 @@ NetFence runs one small daemon that can own DNS for the whole system, installs d
 | **Fortinet bypass** | Probes DoH/DoT/plain candidates, auto-selects the first working resolver, enables encrypted DNS + port-53 hijack; optional WARP/MASQUE HTTP/2 helper (`rethink-warp-helper`) supplies verified exits over TCP/443 when SNI/category filtering blocks sites | `rethinkctl bypass probe\|activate`, API and UI page; helper setup for filtered Wi-Fi; honest limitations listed in the app |
 | **Per-app firewall** | `RETHINK_APPS` chain jumped from `OUTPUT`, matched on `owner --uid-owner` | allow-list or block-list policy, per-app counters, app discovery from `/proc`, optional QUIC/UDP-443 block, IPv4/IPv6 destination denylist, per-app connection/process monitor (`/api/apps/usage`) |
 | **Transparent proxy** | `RETHINK_PROXY` chain REDIRECTs outbound TCP to a local listener which dials via your proxy | HTTP CONNECT, SOCKS5, and TLS-wrapped `https` / `socks5s` on TCP/443; LAN/domain bypass rules; configurable redirect-exempt CIDRs (defaults cover WARP endpoints so local tunnel helpers never loop) |
-| **Public-IP rotation** | Cycles round-robin through saved proxy profiles and verifies the exit public IP through each tunnel | Manual “Rotate public IP” action + timed automatic rotation (1 s–30 days); prefers a fresh exit, probes profiles even while in cooldown so changed WARP IPs are noticed, never selects the current/same IP, and falls back to the least-recently-used distinct reachable IP when every exit is in cooldown; skips dead endpoints/siblings; keeps the previous proxy if no distinct IP is reachable; shows the real observed IP and an explicit reused-exit indicator; per-exit **Use again / Clear cooldown / Clear all cooldowns** controls (API `POST /api/proxy/rotation/release`, CLI `proxy-release`) let you take a public IP out of cooldown and optionally switch to it immediately |
-| **Activity & stats** | in-memory rolling hour + 24h | queries/min series, top blocked domains, DNS/firewall/proxy event feed, GeoIP country/ASN stats |
+| **Public-IP rotation** | Cycles round-robin through saved proxy profiles and verifies the exit public IP through each tunnel | Manual “Rotate IP” action + timed automatic rotation (1 s–30 days); **strict**: rotation selects only a genuinely fresh public IP that differs from the current IP and whose profile/IP is not in the cooldown pool — it probes cooled-down profiles too (so changed WARP IPs are noticed) but never silently reuses a previous IP and fails honestly when none is fresh; skips dead endpoints/siblings; probes every saved profile to list its observed public IP and report duplicate/shared IPs honestly; per-exit **Use again / Clear cooldown / Clear all cooldowns** controls (API `POST /api/proxy/rotation/release`, CLI `proxy-release`) let you explicitly make an IP/profile available again |
+| **Activity & stats** | in-memory rolling hour + 24h | queries/min series, top blocked domains, DNS/firewall/proxy/system event feed with separately retained blocked entries, independent scroll panes, mode-aware logging (DNS queries pause in firewall-only mode; firewall drop events appear as activity), GeoIP country/ASN stats. When the transparent proxy is enabled, QUIC (UDP/443) is dropped so browsers fall back to TCP, and TLS SNI / HTTP Host is checked against the same enabled blocklists (including Adult content) so apps using their own DoH cannot bypass DNS-list blocking. |
 
 Everything is undoable: `rethinkctl off` or the UI switch removes our chains/jumps and leaves the rest of your firewall untouched, because rules only live in our own chains.
 
@@ -76,7 +76,7 @@ RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --ui          # p
 
 ```bash
 make deb
-sudo dpkg -i dist/netfence_0.6.0_amd64.deb
+sudo dpkg -i dist/netfence_0.6.1_amd64.deb
 sudo apt-get install -f        # pulls in iptables / xdg-utils if needed
 ```
 
@@ -269,25 +269,29 @@ Wi-Fi/route change and restarts stalled slots. Enable `sudo loginctl enable-ling
 "$USER"` if you want the helpers to start at boot before login.
 
 **Duplicate IPs are honest reality:** Cloudflare may give several WARP devices the same
-public IP (observed on SNUC: 19 WARP slots collapsed to 4 distinct exit IPs
-`104.28.225.171/.172` and `104.28.193.171/.172`; some slots also intermittently timed
-out). The helper reports the distinct count, does not claim unique IPs per slot, and
-`rethinkd` rotation never treats duplicate-IP slots as separate exits: it always skips the
-current IP, prefers an unused IP, and once every reachable distinct IP is in the pool
-cooldown it reuses the least-recently-used distinct IP (with `reused: true`) rather than
-failing with “no fresh exit”. If only one distinct IP is reachable, rotation still refuses
-with a same-public-IP error. Reconnecting a slot can change its exit IP over time; more
-devices increase the chance of more distinct IPs, but no client can force Cloudflare to
-assign a unique IP per connection.
+public IP (observed on SNUC: 50 WARP slots collapsed to only 5 distinct exit IPs
+`104.28.225.171/.172`, `104.28.193.171/.172` and `104.28.252.175`). The helper and `GET /api/proxy` report the distinct count, each saved profile's
+observed public IP, and duplicate/shared-IP groups (`rethinkctl proxy-check-ips` lists
+the pool from the terminal; the Proxy page probes automatically and shows per-row
+`public IP` / `duplicate` badges); they never claim unique exits when the network
+exposes fewer. `rethinkd` strict rotation never treats duplicate-IP slots as separate
+exits: it rejects the current IP, any IP in the pool cooldown and any profile in
+cooldown, and if every reachable exit is cooled down, duplicates the current IP or is
+unreachable it fails honestly with “no fresh public IP available” (`reused:false`)
+rather than silently reusing a previous IP. Clear a cooldown explicitly with
+`rethinkctl proxy-release` / the Proxy page controls only if you accept reusing that
+IP. Reconnecting a slot can change its exit IP over time; more devices increase the
+chance of more distinct IPs, but no client can force Cloudflare to assign a unique IP
+per connection.
 
 Why it works and what it does **not** do:
 
 - WARP MASQUE rides inside normal TLS/HTTP/2 to TCP/443, so it survives SNI/category
   blocking as long as Cloudflare's WARP endpoints are reachable. Multiple WARP
-  endpoints yielded distinct exits for real timed rotation; on SNUC 19 WARP slots
-  produced 4 distinct public IPs. When every reachable distinct IP is in cooldown,
-  `reused: true` reports reuse of the least-recently-used distinct exit, and any
-  cooldown entry can be released manually from the Proxy page or with
+  endpoints yielded distinct exits for real timed rotation; on SNUC 50 WARP slots
+  produced 5 distinct public IPs, so strict rotation can make only four fresh
+  changes before no fresh exit remains (it then refuses instead of reusing an IP).
+  Any cooldown entry can be released explicitly from the Proxy page or with
   `rethinkctl proxy-release`.
 - The local helper dials public WARP endpoints. `proxy.exempt_cidrs` defaults to
   `162.159.192.0/20`, `188.114.96.0/22`, `2606:4700:103::/48`; their traffic RETURNs before
@@ -307,12 +311,12 @@ Why it works and what it does **not** do:
 
 ## API & web UI
 
-The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.5). All `/api/*` routes except `/api/session` require `X-Auth-Token` or the `rethink_token` cookie. Bypass routes: `GET/POST /api/bypass`, `POST /api/bypass/probe`, `POST /api/bypass/activate`, `POST /api/bypass/disable`. Proxy rotation routes: `GET/POST /api/proxy/public-ip`, `POST /api/proxy/rotate`, `POST /api/proxy/rotation`, `POST /api/proxy/rotation/release` (release one/more cooldown entries and optionally switch now); `POST /api/proxy` also validates `exempt_cidrs`. Blocklist routes return category descriptions and preset catalog (`GET /api/blocklists`), support `POST /api/blocklists/refresh?background=1`, and WireGuard routes include `POST /api/proxy/import-wireguard` and `POST /api/proxy/wireguard/helper` (auto-install). v0.4 added `GET /api/apps/usage`, `POST /api/firewall` (QUIC block + IP denylist), `POST/DELETE /api/dns/rewrite[/<domain>]`, `GET /api/service`, and `POST /api/service/autostart`. Static web UI assets are embedded in the daemon binary.
+The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.5). All `/api/*` routes except `/api/session` require `X-Auth-Token` or the `rethink_token` cookie. Bypass routes: `GET/POST /api/bypass`, `POST /api/bypass/probe`, `POST /api/bypass/activate`, `POST /api/bypass/disable`. Proxy rotation routes: `GET/POST /api/proxy/public-ip`, `POST /api/proxy/rotate`, `POST /api/proxy/rotation`, `POST /api/proxy/rotation/release` (release one/more cooldown entries and optionally switch now), `POST /api/proxy/profiles/refresh` (probe all saved profiles and return per-profile `public_ip` + `exit_ips` duplicate summary), `GET/POST /api/proxy` profile `public_ip`/`ip_probe` fields; `POST /api/proxy` also validates `exempt_cidrs`. Blocklist routes return category descriptions and preset catalog (`GET /api/blocklists`), support `POST /api/blocklists/refresh?background=1`, and WireGuard routes include `POST /api/proxy/import-wireguard` and `POST /api/proxy/wireguard/helper` (auto-install). v0.4 added `GET /api/apps/usage`, `POST /api/firewall` (QUIC block + IP denylist), `POST/DELETE /api/dns/rewrite[/<domain>]`, `GET /api/service`, and `POST /api/service/autostart`. Static web UI assets are embedded in the daemon binary.
 
 ## Repository layout
 
 ```text
-Cargo.toml                  Rust workspace (version 0.6.0)
+Cargo.toml                  Rust workspace (version 0.6.1)
 crates/rethink-core/        library: config, activity, dns (wire/upstream/server),
                             blocklists, http_client (rustls), firewall, proxy, geo,
                             bypass, client, util

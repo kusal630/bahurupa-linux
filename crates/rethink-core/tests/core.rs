@@ -19,7 +19,7 @@ use rethink_core::firewall::{
 };
 use rethink_core::proxy::{
     domain_matches, fetch_public_ip_via_proxy, is_public_ip, is_transport_proxy_error,
-    parse_proxies, parse_public_ip, peek_sni, verify_tunnel,
+    parse_proxies, parse_public_ip, peek_http_host, peek_sni, verify_tunnel,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -135,12 +135,35 @@ fn activity_log_caps_and_counts() {
         );
     }
     assert_eq!(act.log(10).len(), 3);
+    // Blocked queries keep their own retained ring even after allowed queries
+    // evict them from the rolling query log.
+    let blocked_log = act.blocked_log(10);
+    assert_eq!(blocked_log.len(), 3);
+    assert!(blocked_log.iter().all(|e| e["blocked"] == true));
+    assert!(blocked_log.iter().any(|e| e["name"] == "domain0.test"));
+    let blocked_events = act.blocked_events(10);
+    assert_eq!(blocked_events.len(), 3);
+    assert!(blocked_events.iter().all(|e| e["action"] == "blocked"));
     let stats = act.dns_stats();
     assert_eq!(stats["queries"], 5);
     assert_eq!(stats["blocked"], 3);
     assert!((stats["block_rate"].as_f64().unwrap() - 60.0).abs() < 0.001);
     assert_eq!(stats["series"].as_array().unwrap().len(), 60);
     assert_eq!(stats["hourly"].as_array().unwrap().len(), 24);
+    // Firewall drops and mode changes show up in the activity feed.
+    act.firewall_event(1000, "demo-app", 4);
+    assert!(act.events(1)[0]["kind"] == "firewall");
+    assert!(act.blocked_events(1)[0]["kind"] == "firewall");
+    act.system_event("Filtering mode set to Firewall only");
+    assert!(act.events(1)[0]["kind"] == "system");
+    act.proxy_event("adult.test (category:adult)", "blocked");
+    assert!(act.events(1)[0]["kind"] == "proxy");
+    assert!(act.blocked_events(1)[0]["name"] == "adult.test (category:adult)");
+    // Clearing the query log also clears the retained blocked query log.
+    act.clear_log();
+    assert!(act.log(10).is_empty());
+    assert!(act.blocked_log(10).is_empty());
+    assert_eq!(act.dns_stats()["blocked"], 3);
 }
 
 #[test]
@@ -322,6 +345,17 @@ fn firewall_rule_generation_separates_families_and_dry_run() {
     assert!(!proxy6.iter().any(|r| r.contains(&"192.168.".to_string())));
     assert!(!proxy6.iter().any(|r| r.contains(&"162.159.192.0/20".to_string())));
 
+    // A configured transparent proxy forces QUIC drops so browsers fall back
+    // to TCP through the proxy even when firewall.block_quic is off.
+    let dir=temp_dir("fw-quic");
+    let store_q = std::sync::Arc::new(ConfigStore::new(dir.join("config.json"), None));
+    store_q.update(|c| c.proxy.enabled = true).unwrap();
+    let fw_q = Firewall::new(store_q, true);
+    fw_q.set_listener_ready(true, true);
+    let rules_q = fw_q.apply().unwrap();
+    assert!(rules_q.iter().any(|r| r.iter().any(|x| x == "rethink-quic")));
+    std::fs::remove_dir_all(dir).ok();
+
     // Dry-run firewall never executes iptables yet reports success.
     let dir = temp_dir("fw");
     let store = std::sync::Arc::new(ConfigStore::new(dir.join("config.json"), None));
@@ -380,6 +414,35 @@ fn proxy_sni_and_domain_matching() {
     assert_eq!(peek_sni(&hello("Example.COM")).as_deref(), Some("example.com"));
     assert_eq!(peek_sni(&[0u8; 3]), None);
     assert_eq!(peek_sni(b"GET / HTTP/1.1\r\n"), None);
+    assert_eq!(
+        peek_http_host(b"GET /video HTTP/1.1\r\nHost: Example.COM:8080\r\n\r\n").as_deref(),
+        Some("example.com")
+    );
+    assert_eq!(
+        peek_http_host(b"POST / HTTP/1.0\r\nhost: ads.test\r\n").as_deref(),
+        Some("ads.test")
+    );
+    assert_eq!(peek_http_host(b"GET / HTTP/1.1\r\n"), None);
+
+    // SNI/Host enforcement uses the exact same configured blocklist manager as
+    // DNS filtering (allow rules win, wildcard/regex rules work).
+    let dir = temp_dir("proxy-block");
+    let mgr = BlocklistManager::new(dir.join("cache"));
+    let mut cats = BTreeMap::new();
+    for cat in CATEGORIES {
+        cats.insert(cat.id.to_string(), false);
+    }
+    mgr.configure(
+        &cats,
+        &[],
+        &["pornhub.com".to_string(), "*.adult.test".to_string()],
+        &["ok.pornhub.com".to_string()],
+        &BTreeMap::new(),
+    );
+    assert_eq!(mgr.check("pornhub.com").as_deref(), Some("domain:block"));
+    assert_eq!(mgr.check("video.adult.test").as_deref(), Some("domain:block"));
+    assert_eq!(mgr.check("ok.pornhub.com"), None);
+    std::fs::remove_dir_all(dir).ok();
 
     let patterns = vec!["*.local".to_string(), "bank.example".to_string(), ".internal".to_string()];
     assert!(domain_matches("printer.local", &patterns));

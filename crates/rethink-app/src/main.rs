@@ -4,6 +4,7 @@ mod app;
 mod icons;
 mod state;
 mod theme;
+mod worldmap;
 
 use app::RethinkApp;
 use state::run_selftest;

@@ -45,8 +45,16 @@ pub struct Daemon {
     pub dns: Mutex<Option<DnsServer>>,
     pub last_proxy_test: Mutex<Option<Value>>,
     pub public_ip: Mutex<Option<Value>>,
+    /// Last observed public IP / probe error for every saved profile, keyed by
+    /// the stable profile key so duplicate exits can be detected and shown.
+    profile_ips: Mutex<HashMap<String, Value>>,
+    profile_probe_busy: AtomicBool,
+    profile_probe_at: Mutex<i64>,
     rotation_busy: AtomicBool,
     usage: Mutex<AppUsageMonitor>,
+    /// Last observed packet counter per firewall-blocked UID so the daemon can
+    /// emit firewall drop events for the Activity feed.
+    fw_blocked_seen: Mutex<HashMap<u32, u64>>,
     pub started: i64,
     pub dry_run: bool,
     pub verbose: bool,
@@ -82,7 +90,7 @@ impl Daemon {
         let upstream = Arc::new(Upstream::new());
         let firewall = Arc::new(Firewall::new(cfg.clone(), dry_run));
         firewall.set_listener_ready(false, false);
-        let proxy = Arc::new(TransparentProxy::new(cfg.clone(), activity.clone()));
+        let proxy = Arc::new(TransparentProxy::new(cfg.clone(), activity.clone(), blocklists.clone()));
         let bypass = Arc::new(BypassManager::new());
 
         let daemon = Arc::new(Self {
@@ -99,8 +107,12 @@ impl Daemon {
             dns: Mutex::new(None),
             last_proxy_test: Mutex::new(None),
             public_ip: Mutex::new(None),
+            profile_ips: Mutex::new(HashMap::new()),
+            profile_probe_busy: AtomicBool::new(false),
+            profile_probe_at: Mutex::new(0),
             rotation_busy: AtomicBool::new(false),
             usage: Mutex::new(AppUsageMonitor::default()),
+            fw_blocked_seen: Mutex::new(HashMap::new()),
             started: now_secs(),
             dry_run,
             verbose,
@@ -423,6 +435,7 @@ impl Daemon {
         if !MODES.contains(&mode.as_str()) {
             return Err(format!("mode must be one of {}", MODES.join(", ")));
         }
+        let previous = self.mode();
         let dns_on = mode == "both" || mode == "dns";
         let fw_on = mode == "both" || mode == "firewall";
         self.cfg.update(|c| {
@@ -441,6 +454,16 @@ impl Daemon {
             self.stop_dns();
         }
         let _ = self.firewall.apply();
+        if previous != mode {
+            let label = match mode.as_str() {
+                "both" => "DNS + firewall",
+                "dns" => "DNS only",
+                "firewall" => "Firewall only",
+                other => other,
+            };
+            self.activity
+                .system_event(&format!("Filtering mode set to {label}"));
+        }
         match dns_error {
             Some(err) => Err(format!("DNS listener could not start: {err}")),
             None => Ok(()),
@@ -649,6 +672,31 @@ impl Daemon {
         }
         let current = self.apps();
         let all = current["apps"].as_array().cloned().unwrap_or_default();
+        // Turn rising packet counters on blocked app rules into Activity
+        // events so firewall-only mode is visible in Logs & Activity too.
+        {
+            let mut seen = self.fw_blocked_seen.lock().unwrap();
+            let mut present = Vec::new();
+            for app in &all {
+                if app["action"].as_str() != Some("block") {
+                    continue;
+                }
+                let uid = app["uid"].as_u64().unwrap_or(0) as u32;
+                let packets = app["packets"].as_u64().unwrap_or(0);
+                let prev = seen.get(&uid).copied().unwrap_or(0);
+                if packets > prev {
+                    let name = app["name"].as_str().unwrap_or("");
+                    self.activity.firewall_event(uid, name, packets - prev);
+                }
+                present.push(uid);
+                if packets == 0 {
+                    seen.remove(&uid);
+                } else {
+                    seen.insert(uid, packets);
+                }
+            }
+            seen.retain(|uid, _| present.contains(uid));
+        }
         let apps: Vec<Value> = all
             .iter()
             .take(24)
@@ -871,6 +919,7 @@ impl Daemon {
             "queries": stats.get("queries").cloned().unwrap_or(json!(0)),
             "blocked": stats.get("blocked").cloned().unwrap_or(json!(0)),
             "log": self.activity.log(conf.dns.log_size),
+            "blocked_log": self.activity.blocked_log(conf.dns.log_size),
             "allow": conf.domains.allow,
             "block": conf.domains.block,
             "rewrites": conf.domains.rewrites
@@ -891,14 +940,23 @@ impl Daemon {
         } else {
             None
         };
+        let probed = self.profile_ips.lock().unwrap().clone();
         let profiles: Vec<Value> = proxy
             .profiles
             .iter()
             .enumerate()
             .map(|(index, p)| {
                 let current = profile_matches_active(&proxy, p);
+                let key = profile_key(p);
+                let observed = probed.get(&key).cloned().unwrap_or(Value::Null);
+                let observed_ip = observed
+                    .get("ip")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 json!({
                     "index": index,
+                    "key": key,
                     "name": p.name,
                     "type": p.kind,
                     "host": p.host,
@@ -910,9 +968,63 @@ impl Daemon {
                     "country": p.country,
                     "active": current && proxy.enabled,
                     "selected": current,
+                    "public_ip": observed_ip,
+                    "ip_probe": observed,
                 })
             })
             .collect();
+        // Summarize distinct vs duplicate public IPs across all saved exits.
+        let mut ip_groups: HashMap<String, Vec<String>> = HashMap::new();
+        let mut checked = 0usize;
+        let mut failed = 0usize;
+        let mut unchecked = 0usize;
+        for p in &proxy.profiles {
+            let key = profile_key(p);
+            match probed.get(&key) {
+                Some(v)
+                    if v.get("ok").and_then(|o| o.as_bool()).unwrap_or(false)
+                        && !v.get("ip").and_then(|i| i.as_str()).unwrap_or("").is_empty() =>
+                {
+                    checked += 1;
+                    let ip = v["ip"].as_str().unwrap_or("").to_string();
+                    ip_groups.entry(ip).or_default().push(
+                        if p.name.is_empty() { key.clone() } else { p.name.clone() },
+                    );
+                }
+                Some(_) => failed += 1,
+                None => unchecked += 1,
+            }
+        }
+        let mut groups: Vec<Value> = ip_groups
+            .iter()
+            .filter(|(_, names)| names.len() > 1)
+            .map(|(ip, names)| {
+                let mut names = names.clone();
+                names.sort();
+                json!({"ip": ip, "count": names.len(), "profiles": names})
+            })
+            .collect();
+        groups.sort_by(|a, b| {
+            b["count"].as_u64().unwrap_or(0).cmp(&a["count"].as_u64().unwrap_or(0))
+        });
+        let duplicate_profiles: usize = ip_groups
+            .values()
+            .filter(|names| names.len() > 1)
+            .map(|names| names.len())
+            .sum();
+        let unique_ips = ip_groups.len();
+        let all_checked = checked + failed == proxy.profiles.len();
+        let exit_ips = json!({
+            "profiles": proxy.profiles.len(),
+            "checked": checked,
+            "failed": failed,
+            "unchecked": unchecked,
+            "all_checked": all_checked && !proxy.profiles.is_empty(),
+            "unique": unique_ips,
+            "duplicate_profiles": duplicate_profiles,
+            "all_unique": all_checked && failed == 0 && !proxy.profiles.is_empty() && duplicate_profiles == 0,
+            "duplicate_groups": groups,
+        });
         let public_ip = self.public_ip.lock().unwrap().clone().unwrap_or_else(|| {
             let cached = proxy.rotation.last_ip.clone();
             let via = !cached.is_empty() && proxy.enabled;
@@ -971,6 +1083,11 @@ impl Daemon {
             "listening_port": stats.get("port").cloned().unwrap_or(json!(0)),
             "profiles": profiles,
             "profile_count": proxy.profiles.len(),
+            "profile_probe": {
+                "busy": self.profile_probe_busy.load(Ordering::SeqCst),
+                "last_at": *self.profile_probe_at.lock().unwrap(),
+            },
+            "exit_ips": exit_ips,
             "last_test": self.last_proxy_test.lock().unwrap().clone(),
             "public_ip": public_ip,
             "rotation": {
@@ -1082,6 +1199,136 @@ impl Daemon {
         };
         if let Some(o) = out.as_object_mut() {
             o.insert("public_ip".into(), obj);
+        }
+        out
+    }
+
+    fn record_profile_ip(
+        &self,
+        profile: &ProxyProfile,
+        result: &Result<String, String>,
+        elapsed_ms: u64,
+        at: i64,
+    ) {
+        let key = profile_key(profile);
+        let mut map = self.profile_ips.lock().unwrap();
+        let previous_ip = map
+            .get(&key)
+            .and_then(|v| v.get("ip"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let (ip, ok, error) = match result {
+            Ok(ip) => (ip.clone(), true, Value::Null),
+            Err(err) => (previous_ip, false, json!(err)),
+        };
+        map.insert(
+            key,
+            json!({
+                "ip": ip,
+                "ok": ok,
+                "error": error,
+                "at": at,
+                "elapsed_ms": elapsed_ms,
+                "name": profile.name,
+                "endpoint": format!("{}://{}:{}", profile.kind, profile.host, profile.port),
+            }),
+        );
+    }
+
+    /// Probe every saved profile in the background and cache its public exit
+    /// IP. Individual profiles are bounded and probed in small parallel batches
+    /// so a large WARP pool stays responsive and dead exits cannot stall the
+    /// API for long. Returns immediately; poll `GET /api/proxy` for results.
+    pub fn refresh_profile_ips(self: &Arc<Self>) -> Value {
+        if self
+            .profile_probe_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            let mut out = self.proxy_status();
+            if let Some(o) = out.as_object_mut() {
+                o.insert("ok".into(), json!(true));
+                o.insert("started".into(), json!(false));
+                o.insert("message".into(), json!("Exit IP probe is already running"));
+            }
+            return out;
+        }
+        let daemon = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("exit-ip-probe".into())
+            .spawn(move || {
+                let profiles = daemon.cfg.snapshot().proxy.profiles;
+                for chunk in profiles.chunks(6) {
+                    let results: Vec<(ProxyProfile, Result<String, String>, u64)> =
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = chunk
+                                .iter()
+                                .cloned()
+                                .map(|p| {
+                                    let d = &*daemon;
+                                    scope.spawn(move || {
+                                        let started = Instant::now();
+                                        let result = (|| {
+                                            d.ensure_wireguard_profile(&p)?;
+                                            fetch_public_ip_via_proxy(
+                                                &p.kind,
+                                                &p.host,
+                                                p.port,
+                                                &p.username,
+                                                &p.password,
+                                                Duration::from_secs(4),
+                                            )
+                                        })();
+                                        (p, result, started.elapsed().as_millis() as u64)
+                                    })
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .filter_map(|h| h.join().ok())
+                                .collect()
+                        });
+                    let at = now_secs();
+                    for (p, result, elapsed_ms) in results {
+                        daemon.record_profile_ip(&p, &result, elapsed_ms, at);
+                    }
+                }
+                // Reap helpers that do not belong to the active profile.
+                let conf = daemon.cfg.snapshot();
+                let active_wg = conf
+                    .proxy
+                    .profiles
+                    .iter()
+                    .find(|p| p.wireguard && profile_matches_active(&conf.proxy, p))
+                    .map(|p| p.wg_id.clone());
+                if conf.proxy.enabled {
+                    daemon.wireguard.stop_except(active_wg.as_deref());
+                }
+                *daemon.profile_probe_at.lock().unwrap() = now_secs();
+                daemon.profile_probe_busy.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            self.profile_probe_busy.store(false, Ordering::SeqCst);
+            let mut out = self.proxy_status();
+            if let Some(o) = out.as_object_mut() {
+                o.insert("ok".into(), json!(false));
+                o.insert("started".into(), json!(false));
+                o.insert("error".into(), json!("could not start exit IP probe"));
+            }
+            return out;
+        }
+        let mut out = self.proxy_status();
+        if let Some(o) = out.as_object_mut() {
+            o.insert("ok".into(), json!(true));
+            o.insert("started".into(), json!(true));
+            o.insert(
+                "message".into(),
+                json!(format!(
+                    "Checking public IPs for {} saved profile(s)…",
+                    self.cfg.snapshot().proxy.profiles.len()
+                )),
+            );
         }
         out
     }
@@ -1492,39 +1739,52 @@ impl Daemon {
                     if let Err(err) = self.ensure_wireguard_profile(anchor_p) {
                         eprintln!("wireguard: {err}");
                     }
-                }
-                match fetch_public_ip_via_proxy(
-                    &conf.proxy.kind,
-                    &conf.proxy.host,
-                    conf.proxy.port,
-                    &conf.proxy.username,
-                    &conf.proxy.password,
-                    Duration::from_secs(4),
-                ) {
-                    Ok(ip) => {
-                        *self.public_ip.lock().unwrap() = Some(json!({
-                            "ip": ip,
-                            "via_proxy": true,
-                            "endpoint": active_endpoint,
-                            "at": now,
-                            "elapsed_ms": started.elapsed().as_millis() as u64,
-                            "error": Value::Null
-                        }));
-                        previous_ip = Some(ip);
-                    }
-                    Err(err) => {
-                        if is_transport_proxy_error(&err) {
-                            failed_endpoints.insert(
-                                endpoint_key_for(
-                                    &conf.proxy.kind,
-                                    &conf.proxy.host,
-                                    conf.proxy.port,
-                                ),
-                                err,
-                            );
+                    // Use the active profile's recently observed public IP as
+                    // the strict "must change" anchor before a live probe.
+                    let key = profile_key(anchor_p);
+                    if let Some(v) = self.profile_ips.lock().unwrap().get(&key).cloned() {
+                        let ip = v.get("ip").and_then(|i| i.as_str()).unwrap_or("").to_string();
+                        let at = v.get("at").and_then(|i| i.as_i64()).unwrap_or(0);
+                        let ok = v.get("ok").and_then(|o| o.as_bool()).unwrap_or(false);
+                        if ok && !ip.is_empty() && at >= now - 600 {
+                            previous_ip = Some(ip);
                         }
-                        if !conf.proxy.rotation.last_ip.is_empty() {
-                            previous_ip = Some(conf.proxy.rotation.last_ip.clone());
+                    }
+                }
+                if previous_ip.is_none() {
+                    match fetch_public_ip_via_proxy(
+                        &conf.proxy.kind,
+                        &conf.proxy.host,
+                        conf.proxy.port,
+                        &conf.proxy.username,
+                        &conf.proxy.password,
+                        Duration::from_secs(4),
+                    ) {
+                        Ok(ip) => {
+                            *self.public_ip.lock().unwrap() = Some(json!({
+                                "ip": ip,
+                                "via_proxy": true,
+                                "endpoint": active_endpoint,
+                                "at": now,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                                "error": Value::Null
+                            }));
+                            previous_ip = Some(ip);
+                        }
+                        Err(err) => {
+                            if is_transport_proxy_error(&err) {
+                                failed_endpoints.insert(
+                                    endpoint_key_for(
+                                        &conf.proxy.kind,
+                                        &conf.proxy.host,
+                                        conf.proxy.port,
+                                    ),
+                                    err,
+                                );
+                            }
+                            if !conf.proxy.rotation.last_ip.is_empty() {
+                                previous_ip = Some(conf.proxy.rotation.last_ip.clone());
+                            }
                         }
                     }
                 }
@@ -1539,12 +1799,6 @@ impl Daemon {
         let rotation_deadline = started + Duration::from_secs(20);
         let mut attempts: Vec<Value> = Vec::new();
         let mut chosen: Option<(usize, ProxyProfile, String)> = None;
-        let mut chosen_reused = false;
-        // When every reachable distinct exit is inside the pool reuse
-        // cooldown (common on filtered networks where WARP only hands out a
-        // handful of public IPs), remember the least-recently-used reachable
-        // exit with a different IP and fall back to it instead of failing.
-        let mut fallback: Option<(usize, ProxyProfile, String, i64, usize)> = None;
         let mut last_err = String::new();
         for step in 1..=candidate_count {
             if self.is_stopping() {
@@ -1563,10 +1817,11 @@ impl Daemon {
             let p = &profiles[idx];
             let endpoint = format!("{}://{}:{}", p.kind, p.host, p.port);
             let endpoint_key = profile_endpoint_key(p);
-            // Profiles in the pool reuse cooldown are still probed: on
-            // filtered Wi-Fi a WARP tunnel's public IP can change at any
-            // time, so an old profile may now be a fresh exit. If nothing
-            // fresh exists it can still be selected as a fallback later.
+            // Profiles in the pool reuse cooldown are probed: on filtered Wi-Fi
+            // a WARP tunnel's public IP can change at any time, so an old
+            // profile may now expose a fresh exit. If it still returns a
+            // cooldown IP/profile it is skipped — rotation is strict and never
+            // falls back to reusing a previous public IP.
             // Many saved profiles can share one local/upstream endpoint (for
             // example 20 Tor credentials on 127.0.0.1:9050, or several WARP
             // slots behind one port). Once that endpoint fails at the transport
@@ -1622,6 +1877,7 @@ impl Daemon {
                 remaining.min(Duration::from_secs(4)),
             );
             let elapsed_ms = probe_started.elapsed().as_millis() as u64;
+            self.record_profile_ip(p, &result, elapsed_ms, now);
             match result {
                 Ok(ip) => {
                     let same = previous_ip.as_deref() == Some(ip.as_str());
@@ -1651,7 +1907,6 @@ impl Daemon {
                             ip,
                             fmt_cooldown(until.saturating_sub(now))
                         );
-                        let attempt_idx = attempts.len();
                         attempts.push(json!({
                             "index": idx,
                             "profile": p.name,
@@ -1664,21 +1919,6 @@ impl Daemon {
                             "elapsed_ms": elapsed_ms,
                             "error": msg
                         }));
-                        // Determine how long ago this profile or IP was last
-                        // used; lower means older/less recently used.
-                        let last_used = history
-                            .iter()
-                            .filter(|r| (r.profile_key == profile_key && !profile_key.is_empty()) || r.ip == ip)
-                            .map(|r| r.at)
-                            .max()
-                            .unwrap_or(0);
-                        if fallback
-                            .as_ref()
-                            .map(|f| last_used < f.3)
-                            .unwrap_or(true)
-                        {
-                            fallback = Some((idx, p.clone(), ip, last_used, attempt_idx));
-                        }
                         last_err = msg;
                         continue;
                     }
@@ -1719,17 +1959,6 @@ impl Daemon {
                 }
             }
         }
-        if chosen.is_none() {
-            if let Some((idx, p, ip, _last_used, attempt_idx)) = fallback.take() {
-                if let Some(a) = attempts.get_mut(attempt_idx).and_then(|v| v.as_object_mut()) {
-                    a.insert("error".into(), Value::Null);
-                    a.insert("reused".into(), json!(true));
-                    a.insert("selected".into(), json!(true));
-                }
-                chosen = Some((idx, p, ip));
-                chosen_reused = true;
-            }
-        }
         if let Some((idx, p, ip)) = chosen {
             let endpoint = format!("{}://{}:{}", p.kind, p.host, p.port);
             let changed = previous_ip.as_ref().map(|prev| prev != &ip).unwrap_or(true);
@@ -1747,8 +1976,9 @@ impl Daemon {
                 }
             }
             let chosen_key = profile_key(&p);
-            // Replace older records for this profile/IP (if any) so fallback
-            // least-recently-used selection advances to the next oldest exit.
+            // Strict rotation never selects an IP/profile that was in
+            // cooldown, so replace any stale records for the chosen key/IP
+            // before recording it.
             history.retain(|r| {
                 r.profile_key != chosen_key && (ip.is_empty() || r.ip != ip)
             });
@@ -1816,18 +2046,12 @@ impl Daemon {
                 o.insert(
                     "message".into(),
                     json!(format!(
-                        "Rotated to {} · public IP {}{}{}",
+                        "Rotated to {} · new public IP {}",
                         if p.name.is_empty() { endpoint.clone() } else { p.name.clone() },
-                        ip,
-                        if changed { "" } else { " (unchanged)" },
-                        if chosen_reused {
-                            " (reused exit: no fresh public IP available within the cooldown)"
-                        } else {
-                            ""
-                        }
+                        ip
                     )),
                 );
-                o.insert("reused".into(), json!(chosen_reused));
+                o.insert("reused".into(), json!(false));
                 o.insert("attempts".into(), json!(attempts));
                 o.insert("previous_ip".into(), json!(previous_ip));
                 o.insert("new_ip".into(), json!(ip));
@@ -1853,7 +2077,11 @@ impl Daemon {
                         && !a["endpoint_failed"].as_bool().unwrap_or(false))
             })
             .count();
-        let msg = if !attempts.is_empty() && same_count + cooldown_count == attempts.len() {
+        let fresh_blocked_count = same_count + cooldown_count;
+        let msg = if !attempts.is_empty()
+            && fresh_blocked_count > 0
+            && fresh_blocked_count == attempts.len()
+        {
             let mut parts: Vec<String> = Vec::new();
             if cooldown_count > 0 {
                 parts.push(format!(
@@ -1867,7 +2095,26 @@ impl Daemon {
                 ));
             }
             format!(
-                "no fresh exit available ({}); add more proxy/WireGuard exits or wait for the cooldown to expire",
+                "no fresh public IP available ({}); add/connect an exit with a distinct public IP, or wait for the cooldown to expire — clear cooldowns only if you explicitly accept reusing an IP",
+                parts.join("; ")
+            )
+        } else if !attempts.is_empty() && fresh_blocked_count > 0 {
+            let mut parts: Vec<String> = Vec::new();
+            if cooldown_count > 0 {
+                parts.push(format!(
+                    "{cooldown_count} exit(s) are in the pool reuse cooldown"
+                ));
+            }
+            if same_count > 0 {
+                parts.push(format!(
+                    "{same_count} exit(s) returned the same public IP {}",
+                    previous_ip.clone().unwrap_or_default()
+                ));
+            }
+            let unavailable = attempts.len() - fresh_blocked_count;
+            parts.push(format!("{unavailable} exit(s) were unreachable"));
+            format!(
+                "no fresh public IP available ({}); add/connect an exit with a distinct public IP, or wait for the cooldown to expire — clear cooldowns only if you explicitly accept reusing an IP",
                 parts.join("; ")
             )
         } else if !attempts.is_empty() && same_count == attempts.len() {
@@ -1908,6 +2155,7 @@ impl Daemon {
             o.insert("previous_ip".into(), json!(previous_ip));
             o.insert("new_ip".into(), Value::Null);
             o.insert("changed".into(), json!(false));
+            o.insert("reused".into(), json!(false));
             o.insert("profile".into(), Value::Null);
             o.insert("elapsed_ms".into(), json!(started.elapsed().as_millis() as u64));
         }

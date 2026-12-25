@@ -7,11 +7,16 @@ use std::sync::Mutex;
 
 pub const BUCKETS: usize = 60;
 pub const HOURS: usize = 24;
+/// Blocked events are retained separately so a burst of allowed queries or
+/// proxy relays can never hide recent blocks from the Logs & Activity page.
+pub const BLOCKED_EVENTS: usize = 300;
 
 #[derive(Default)]
 struct Inner {
     log: VecDeque<Value>,
+    blocked_log: VecDeque<Value>,
     events: VecDeque<Value>,
+    blocked_events: VecDeque<Value>,
     buckets: VecDeque<(i64, u64, u64)>,
     hours: BTreeMap<i64, (u64, u64)>,
     by_type: BTreeMap<String, u64>,
@@ -80,18 +85,32 @@ impl Activity {
         if blocked {
             entry.1 += 1;
         }
-        g.log.push_front(json!({
+        let entry = json!({
             "t": now, "name": name, "type": qtype, "blocked": blocked,
             "reason": reason, "client": client
-        }));
+        });
+        g.log.push_front(entry.clone());
         while g.log.len() > self.log_size {
             g.log.pop_back();
         }
-        g.events.push_front(json!({
+        if blocked {
+            g.blocked_log.push_front(entry);
+            while g.blocked_log.len() > self.log_size {
+                g.blocked_log.pop_back();
+            }
+        }
+        let event = json!({
             "t": now, "kind": "dns", "name": name,
             "action": if blocked { "blocked" } else { "allowed" },
             "reason": reason, "uid": Value::Null, "app": Value::Null
-        }));
+        });
+        if blocked {
+            g.blocked_events.push_front(event.clone());
+            while g.blocked_events.len() > BLOCKED_EVENTS {
+                g.blocked_events.pop_back();
+            }
+        }
+        g.events.push_front(event);
         while g.events.len() > 600 {
             g.events.pop_back();
         }
@@ -104,12 +123,17 @@ impl Activity {
         let now = now_secs();
         let mut g = self.inner.lock().unwrap();
         g.dropped_packets += packets;
-        g.events.push_front(json!({
+        let event = json!({
             "t": now, "kind": "firewall", "name": if app.is_empty() { format!("uid {uid}") } else { app.to_string() },
             "action": "blocked", "reason": format!("{packets} packets dropped"), "uid": uid, "app": app
-        }));
+        });
+        g.events.push_front(event.clone());
         while g.events.len() > 600 {
             g.events.pop_back();
+        }
+        g.blocked_events.push_front(event);
+        while g.blocked_events.len() > BLOCKED_EVENTS {
+            g.blocked_events.pop_back();
         }
     }
 
@@ -119,8 +143,30 @@ impl Activity {
         if action == "relayed" {
             g.relayed += 1;
         }
-        g.events.push_front(json!({
+        let event = json!({
             "t": now, "kind": "proxy", "name": endpoint, "action": action,
+            "reason": if action == "blocked" { Some("blocklist") } else { None },
+            "uid": Value::Null, "app": Value::Null
+        });
+        if action == "blocked" {
+            g.blocked_events.push_front(event.clone());
+            while g.blocked_events.len() > BLOCKED_EVENTS {
+                g.blocked_events.pop_back();
+            }
+        }
+        g.events.push_front(event);
+        while g.events.len() > 600 {
+            g.events.pop_back();
+        }
+    }
+
+    /// Record a configuration/lifecycle event (for example a mode change) so
+    /// the activity feed visibly reflects administrative actions.
+    pub fn system_event(&self, message: &str) {
+        let now = now_secs();
+        let mut g = self.inner.lock().unwrap();
+        g.events.push_front(json!({
+            "t": now, "kind": "system", "name": message, "action": "changed",
             "reason": Value::Null, "uid": Value::Null, "app": Value::Null
         }));
         while g.events.len() > 600 {
@@ -129,7 +175,9 @@ impl Activity {
     }
 
     pub fn clear_log(&self) {
-        self.inner.lock().unwrap().log.clear();
+        let mut g = self.inner.lock().unwrap();
+        g.log.clear();
+        g.blocked_log.clear();
     }
 
     pub fn log(&self, limit: usize) -> Vec<Value> {
@@ -137,9 +185,19 @@ impl Activity {
         g.log.iter().take(limit).cloned().collect()
     }
 
+    pub fn blocked_log(&self, limit: usize) -> Vec<Value> {
+        let g = self.inner.lock().unwrap();
+        g.blocked_log.iter().take(limit).cloned().collect()
+    }
+
     pub fn events(&self, limit: usize) -> Vec<Value> {
         let g = self.inner.lock().unwrap();
         g.events.iter().take(limit).cloned().collect()
+    }
+
+    pub fn blocked_events(&self, limit: usize) -> Vec<Value> {
+        let g = self.inner.lock().unwrap();
+        g.blocked_events.iter().take(limit).cloned().collect()
     }
 
     pub fn counters(&self) -> Value {

@@ -234,7 +234,7 @@ fn cli_commands_against_live_daemon() {
     let out = fx.ctl(&[]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("protection : ON"));
-    assert!(fx.ctl_ok(&["status"]).contains("rethinkd 0.6.0"));
+    assert!(fx.ctl_ok(&["status"]).contains("rethinkd 0.6.1"));
 
     // on/off
     assert!(fx.ctl_ok(&["off"]).contains("protection disabled"));
@@ -452,6 +452,7 @@ fn cli_setup_and_autostart_help_do_not_run_commands() {
     let help = Command::new(CTL).arg("--help").output().unwrap();
     let help_text = String::from_utf8_lossy(&help.stdout);
     assert!(help_text.contains("proxy-ip"), "{help_text}");
+    assert!(help_text.contains("proxy-check-ips"), "{help_text}");
     assert!(help_text.contains("proxy-rotate"), "{help_text}");
     assert!(help_text.contains("proxy-auto"), "{help_text}");
     assert!(help_text.contains("proxy-release"), "{help_text}");
@@ -487,6 +488,12 @@ fn cli_proxy_ip_rotate_and_auto_commands() {
     assert!(out.contains("1.2.3.4"), "{out}");
     assert!(out.contains("via       : proxy"), "{out}");
     assert!(out.contains(&format!("http://127.0.0.1:{port_a}")), "{out}");
+
+    // proxy-check-ips lists each saved profile's observed public IP.
+    let out = fx.ctl_ok(&["proxy-check-ips"]);
+    assert!(out.contains("2 checked, 2 distinct, 0 failed"), "{out}");
+    assert!(out.contains("public IP 1.2.3.4"), "{out}");
+    assert!(out.contains("public IP 5.6.7.8"), "{out}");
 
     // proxy-auto status shows the default schedule.
     let out = fx.ctl_ok(&["proxy-auto", "status"]);

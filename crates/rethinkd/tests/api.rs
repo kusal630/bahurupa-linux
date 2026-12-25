@@ -455,7 +455,7 @@ fn daemon_api_end_to_end() {
     let (status, s) = api(p, &d.token, "GET", "/api/status", None);
     assert_eq!(status, 200);
     assert_eq!(s["authed"], true);
-    assert_eq!(s["version"], "0.6.0");
+    assert_eq!(s["version"], "0.6.1");
     assert_eq!(s["protected"], true);
     assert_eq!(s["mode"], "both");
     assert_eq!(s["firewall"]["dry_run"], true);
@@ -554,13 +554,27 @@ fn daemon_api_end_to_end() {
     let (_, dns) = api(p, &d.token, "GET", "/api/dns", None);
     assert_eq!(dns["block_mode"], "sinkhole");
     assert!(dns["log"].as_array().unwrap().iter().any(|e| e["name"] == "blocked.test" && e["blocked"] == true));
+    assert!(dns["blocked_log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["name"] == "blocked.test" && e["blocked"] == true && e["reason"] == "domain:block"));
     let (_, stats) = api(p, &d.token, "GET", "/api/stats", None);
     assert!(stats["queries"].as_u64().unwrap() >= 4);
+    assert!(stats["blocked"].as_u64().unwrap() >= 1);
     assert_eq!(stats["series"].as_array().unwrap().len(), 60);
     assert_eq!(stats["hourly"].as_array().unwrap().len(), 24);
     let (_, act) = api(p, &d.token, "GET", "/api/activity?limit=5", None);
     assert!(!act["events"].as_array().unwrap().is_empty());
+    assert!(act["blocked_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["name"] == "blocked.test" && e["action"] == "blocked"));
     assert_eq!(api(p, &d.token, "POST", "/api/dns/clearlog", Some(&json!({}))).0, 200);
+    let (_, dns) = api(p, &d.token, "GET", "/api/dns", None);
+    assert!(dns["log"].as_array().unwrap().is_empty());
+    assert!(dns["blocked_log"].as_array().unwrap().is_empty());
 
     // --- upstream validation ---
     assert_eq!(api(p, &d.token, "POST", "/api/dns/upstream", Some(&json!({"type": "voodoo"}))).0, 400);
@@ -616,8 +630,28 @@ fn daemon_api_end_to_end() {
     let (_, dns) = api(p, &d.token, "GET", "/api/dns", None);
     assert_eq!(dns["enabled"], false);
     assert!(dns["listening"].as_array().unwrap().is_empty());
+    let (_, act) = api(p, &d.token, "GET", "/api/activity?limit=20", None);
+    assert!(act["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "system" && e["name"] == "Filtering mode set to Firewall only"));
     let (_, body) = api(p, &d.token, "POST", "/api/mode", Some(&json!({"mode": "both"})));
     assert_eq!(body["mode"], "both");
+    let (_, s) = api(p, &d.token, "GET", "/api/status", None);
+    assert_eq!(s["mode"], "both");
+    assert_eq!(s["dns"]["enabled"], true);
+    assert_eq!(s["firewall"]["enabled"], true);
+    // DNS listener is back and still blocks domains after returning to Both.
+    let reply = dns_query(d.dns_port, "blocked.test", 1);
+    assert_eq!(reply[3] & 0x0f, 0);
+    assert_eq!(&reply[reply.len() - 4..], &[0, 0, 0, 0]);
+    let (_, act) = api(p, &d.token, "GET", "/api/activity?limit=20", None);
+    assert!(act["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "system" && e["name"] == "Filtering mode set to DNS + firewall"));
 
     // --- proxy ---
     let (_, px) = api(p, &d.token, "GET", "/api/proxy", None);
@@ -686,7 +720,7 @@ fn daemon_api_end_to_end() {
 
     // --- settings ---
     let (_, settings) = api(p, &d.token, "GET", "/api/settings", None);
-    assert_eq!(settings["version"], "0.6.0");
+    assert_eq!(settings["version"], "0.6.1");
     assert_eq!(settings["dry_run"], true);
     assert_eq!(settings["token_hint"].as_str().unwrap().len(), 8);
     assert_eq!(api(p, &d.token, "POST", "/api/settings", Some(&json!({"listen": "127.0.0.1:9"}))).0, 400);
@@ -1094,43 +1128,41 @@ fn daemon_proxy_public_ip_and_rotation_api() {
     assert_eq!(disk["proxy"]["rotation"]["history"].as_array().unwrap().len(), 3);
 
     // Once every reachable distinct exit is inside the pool-cycle reuse
-    // cooldown (together with a dead profile), rotation probes them anyway
-    // and falls back to the least-recently-used exit with a different IP
-    // instead of failing while duplicate-IP WARP slots are the only options.
+    // cooldown (together with a dead profile), rotation is strict: it fails
+    // honestly with a fresh-IP error instead of falling back to a reused IP.
     let (status, held) = api(p, &d.token, "POST", "/api/proxy/rotate", Some(&json!({})));
     assert_eq!(status, 200, "{held}");
-    assert_eq!(held["ok"], true, "{held}");
-    assert_eq!(held["changed"], true, "{held}");
-    assert_eq!(held["reused"], true, "{held}");
-    assert_eq!(held["new_ip"], "1.2.3.4", "{held}");
-    assert_eq!(held["previous_ip"], "9.9.9.9", "{held}");
-    assert_eq!(held["profile"]["name"], "Alpha", "{held}");
+    assert_eq!(held["ok"], false, "{held}");
+    assert_eq!(held["changed"], false, "{held}");
+    assert_eq!(held["reused"], false, "{held}");
+    assert!(held["new_ip"].is_null(), "{held}");
+    let err = held["error"].as_str().unwrap_or("");
+    assert!(err.contains("no fresh public IP available"), "{held}");
     let attempts = held["attempts"].as_array().unwrap();
-    assert_eq!(attempts.len(), 3, "{held}");
     assert!(attempts.iter().any(|a| a["profile"] == "Dead" && a["ok"] == false));
     assert!(attempts.iter().any(|a| a["profile"] == "Alpha"
         && a["ok"] == true
         && a["cooldown"] == true
-        && a["reused"] == true
-        && a["selected"] == true));
+        && a["selected"].is_null()));
     assert!(attempts.iter().any(|a| a["profile"] == "Beta"
         && a["ok"] == true
         && a["cooldown"] == true));
     let (_, held_px) = api(p, &d.token, "GET", "/api/proxy", None);
-    assert_eq!(held_px["port"], json!(port_a));
-    assert_eq!(held_px["rotation"]["last_ip"], "1.2.3.4");
-    assert_eq!(held_px["profiles"][0]["active"], true);
-    // A second fallback rotation picks the next oldest exit (Beta), never the
-    // current IP again.
+    assert_eq!(held_px["port"], json!(port_c));
+    assert_eq!(held_px["rotation"]["last_ip"], "9.9.9.9");
+    assert_eq!(held_px["profiles"][2]["active"], true);
+    // A second strict rotation also fails without changing exit or reusing IPs.
     let (status, held2) = api(p, &d.token, "POST", "/api/proxy/rotate", Some(&json!({})));
     assert_eq!(status, 200, "{held2}");
-    assert_eq!(held2["ok"], true, "{held2}");
-    assert_eq!(held2["reused"], true, "{held2}");
-    assert_eq!(held2["profile"]["name"], "Beta", "{held2}");
-    assert_eq!(held2["new_ip"], "5.6.7.8", "{held2}");
+    assert_eq!(held2["ok"], false, "{held2}");
+    assert_eq!(held2["reused"], false, "{held2}");
+    assert!(held2["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("no fresh public IP available"), "{held2}");
     let (_, held2_px) = api(p, &d.token, "GET", "/api/proxy", None);
-    assert_eq!(held2_px["port"], json!(port_b));
-    assert_eq!(held2_px["rotation"]["last_ip"], "5.6.7.8");
+    assert_eq!(held2_px["port"], json!(port_c));
+    assert_eq!(held2_px["rotation"]["last_ip"], "9.9.9.9");
 
     // A fresh fourth exit becomes available and the scheduler rotates to it.
     let port_d = spawn_ip_proxy("8.8.8.8");
@@ -1318,6 +1350,96 @@ fn daemon_proxy_rotation_release_cooldown_api() {
         .as_array()
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn daemon_proxy_profile_ip_probe_reports_duplicates() {
+    let d = start_daemon("proxy-profile-ips");
+    let p = d.port;
+    let local_listen = free_port();
+    assert_eq!(
+        api(
+            p,
+            &d.token,
+            "POST",
+            "/api/proxy",
+            Some(&json!({"local_port": local_listen, "enabled": false}))
+        )
+        .0,
+        200
+    );
+    let port_a = spawn_ip_proxy("1.2.3.4");
+    let port_b = spawn_ip_proxy("1.2.3.4");
+    let port_c = spawn_ip_proxy("5.6.7.8");
+    let dead_port = free_port();
+    let text = format!(
+        "http://127.0.0.1:{port_a}#Alpha\nhttp://127.0.0.1:{port_b}#Beta\nhttp://127.0.0.1:{port_c}#Gamma\nhttp://127.0.0.1:{dead_port}#Dead\n"
+    );
+    let (status, imported) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/import",
+        Some(&json!({"text": text})),
+    );
+    assert_eq!(status, 200, "{imported}");
+    assert_eq!(imported["profile_count"], 4);
+    let (_, before) = api(p, &d.token, "GET", "/api/proxy", None);
+    assert_eq!(before["profiles"][0]["public_ip"], "");
+    assert_eq!(before["exit_ips"]["checked"], 0);
+    assert_eq!(before["exit_ips"]["unchecked"], 4);
+
+    let (status, started) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/profiles/refresh",
+        Some(&json!({})),
+    );
+    assert_eq!(status, 200, "{started}");
+    assert_eq!(started["ok"], true, "{started}");
+    assert_eq!(started["exit_ips"]["profiles"], 4);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let px = loop {
+        let (_, px) = api(p, &d.token, "GET", "/api/proxy", None);
+        if !px["profile_probe"]["busy"].as_bool().unwrap_or(false) {
+            break px;
+        }
+        assert!(Instant::now() < deadline, "profile probe timed out: {px}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(px["profiles"][0]["public_ip"], "1.2.3.4", "{px}");
+    assert_eq!(px["profiles"][1]["public_ip"], "1.2.3.4", "{px}");
+    assert_eq!(px["profiles"][2]["public_ip"], "5.6.7.8", "{px}");
+    assert_eq!(px["profiles"][3]["public_ip"], "", "{px}");
+    assert_eq!(px["profiles"][0]["ip_probe"]["ok"], true, "{px}");
+    assert_eq!(px["profiles"][3]["ip_probe"]["ok"], false, "{px}");
+    assert!(px["profiles"][3]["ip_probe"]["error"].is_string(), "{px}");
+    let summary = &px["exit_ips"];
+    assert_eq!(summary["profiles"], 4, "{summary}");
+    assert_eq!(summary["checked"], 3, "{summary}");
+    assert_eq!(summary["failed"], 1, "{summary}");
+    assert_eq!(summary["unchecked"], 0, "{summary}");
+    assert_eq!(summary["all_checked"], true, "{summary}");
+    assert_eq!(summary["unique"], 2, "{summary}");
+    assert_eq!(summary["duplicate_profiles"], 2, "{summary}");
+    assert_eq!(summary["all_unique"], false, "{summary}");
+    let groups = summary["duplicate_groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{summary}");
+    assert_eq!(groups[0]["ip"], "1.2.3.4", "{summary}");
+    assert_eq!(groups[0]["count"], 2, "{summary}");
+    assert_eq!(groups[0]["profiles"], json!(["Alpha", "Beta"]), "{summary}");
+    // The alias route starts the same probe without error.
+    let (status, alias) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/profiles/probe",
+        Some(&json!({})),
+    );
+    assert_eq!(status, 200, "{alias}");
+    assert_eq!(alias["ok"], true, "{alias}");
 }
 
 #[test]

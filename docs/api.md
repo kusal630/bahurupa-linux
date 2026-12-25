@@ -17,13 +17,13 @@ Errors everywhere else: `{"error": "<message>"}` with 4xx/5xx.
 ## Endpoints
 
 ### GET /api/session
-`{"authed": true|false, "version": "0.6.0"}` — no auth required; lets the UI decide
+`{"authed": true|false, "version": "0.6.1"}` — no auth required; lets the UI decide
 whether to show the token screen.
 
 ### GET /api/status
 ```json
 {
-  "authed": true, "version": "0.6.0", "uptime_s": 1234,
+  "authed": true, "version": "0.6.1", "uptime_s": 1234,
   "protected": true, "mode": "both",
   "privileged": false, "limited": true, "admin_available": false,
   "dry_run": true, "platform": "linux",
@@ -179,6 +179,8 @@ synchronously.
  "queries": 12345, "blocked": 678,
  "log": [{"t":1690000000,"name":"example.com","type":"A","blocked":false,
           "reason":null,"client":"127.0.0.1"}],
+ "blocked_log": [{"t":1690000000,"name":"ads.example.com","type":"A","blocked":true,
+                  "reason":"domain:block","client":"127.0.0.1"}],
  "allow": [], "block": ["bad.example.com", "*.ads.example", "re:^track\\d+\\."],
  "rewrites": {"printer.lan": "192.168.1.20", "*.home.test": "fd00::10"}}
 ```
@@ -208,14 +210,17 @@ rules and upstream resolution and return A/AAAA records matching the target fami
   `{"ok":true,"block_mode":"nxdomain"}` — the reply sent for every blocked domain
   (`sinkhole` answers 0.0.0.0, `nxdomain` NXDOMAIN, `servfail`/`refused` hide the block).
   Invalid mode → `400`.
-* `POST /api/dns/clearlog` → `{"ok":true}`
+* `POST /api/dns/clearlog` → `{"ok":true}` — clears the rolling `log` and retained
+  `blocked_log` entries (daemon-wide counters and `top_blocked` are unchanged).
 
 ### Filtering mode
 `POST /api/mode` `{"mode":"both"|"dns"|"firewall"}` → `{"ok":true,"mode":"both"}`
 
 Selects which protection modules run: `dns` starts/stops the resolver, `firewall`
 arms/disarms the per-app filter jump, and the port-53 hijack follows **dns enabled**.
-Unknown mode → `400`.
+Unknown mode → `400`. In `firewall` mode DNS queries are not intercepted or logged;
+per-app firewall drops still appear as blocked activity events. A successful change
+records a `system` event (“Filtering mode set to …”) in `/api/activity`.
 
 ### Config export / import
 * `GET /api/config` → the full persisted configuration as JSON (the API token is
@@ -235,7 +240,12 @@ Unknown mode → `400`.
  "exempt_cidrs": ["162.159.192.0/20", "188.114.96.0/22", "2606:4700:103::/48"],
  "active": 0, "relayed": 0, "last_error": null,
  "endpoint": null, "listening_port": 0,
- "profiles": [], "profile_count": 0, "last_test": null,
+ "profiles": [], "profile_count": 0,
+ "profile_probe": {"busy": false, "last_at": 0},
+ "exit_ips": {"profiles": 0, "checked": 0, "failed": 0, "unchecked": 0,
+              "all_checked": false, "unique": 0, "duplicate_profiles": 0,
+              "all_unique": false, "duplicate_groups": []},
+ "last_test": null,
  "public_ip": {"ip": "", "via_proxy": false, "endpoint": "", "at": 0,
                "elapsed_ms": 0, "error": null},
  "rotation": {"enabled": false, "interval_secs": 300, "interval_minutes": 5,
@@ -259,6 +269,16 @@ Unknown mode → `400`.
 * `POST /api/proxy/toggle` `{"enabled":true}` → `{"ok":true}` (requires host+port set)
 * `POST /api/proxy/import`, `POST /api/proxy/use`, `DELETE /api/proxy/profile/<index>`,
   `POST /api/proxy/test` manage and test saved proxy profiles (`http|socks5|https|socks5s`).
+* Each saved profile in `GET /api/proxy` includes `key`, `public_ip` (last observed
+  public exit IP, empty until checked) and `ip_probe` `{ip, ok, error, at, elapsed_ms,
+  name, endpoint}`. `exit_ips` summarizes the pool: `profiles`, `checked`, `failed`,
+  `unchecked`, `all_checked`, `unique` distinct public IPs, `duplicate_profiles`,
+  `all_unique`, and `duplicate_groups` (`[{ip, count, profiles}]`) so shared/duplicate
+  WARP exits are reported honestly instead of implying unique exits. `GET /api/proxy`
+  itself does not probe; call `POST /api/proxy/profiles/refresh` (alias
+  `POST /api/proxy/profiles/probe`) to start a bounded background probe of every saved
+  profile in parallel batches. It returns immediately (`started`, `message`, plus
+  `profile_probe.busy`); poll `GET /api/proxy` until `profile_probe.busy` is false.
 
 ### Public-IP check and rotation
 * `GET /api/proxy/public-ip` or `POST /api/proxy/public-ip` with optional
@@ -281,18 +301,20 @@ Unknown mode → `400`.
   `public_ip` (plus `profile_index`/`profile_name` for release-only when matched).
   Empty selectors → `400`; an unmatched selector succeeds with `released:0`.
 * `POST /api/proxy/rotate` → manually rotate to the next saved profile (round-robin),
-  verifying the exit public IP through the proxy tunnel before applying. Profiles in
-  pool-reuse cooldown are still probed so a WARP tunnel whose public IP changed is
-  noticed as fresh. It never selects the current/same public IP, skips failed endpoints
-  (and sibling profiles sharing an endpoint that failed at transport level), and prefers
-  a fresh exit. When every reachable distinct IP is in cooldown, it selects the
-  least-recently-used reachable distinct IP and marks it reused instead of failing; if no
-  different IP is reachable the previous proxy is retained and the error says so.
-  Response is proxy status plus `ok`, `message`, `error` (on failure), `reused`, `attempts`
-  (index, profile, endpoint, ok, ip, same_ip, cooldown, reused, selected, skipped,
-  endpoint_failed, elapsed_ms, error), `previous_ip`, `new_ip`, `changed`, `profile`,
-  `elapsed_ms`. Requires at least two saved profiles; action failures return HTTP 200
-  with `ok:false` and `error`.
+  verifying the exit public IP through the proxy tunnel before applying. Rotation is
+  strict: it must select a genuinely fresh public IP that differs from the current IP,
+  was not used within the cooldown window, and whose profile is not in cooldown.
+  Profiles in cooldown are still probed because a WARP tunnel's public IP can change,
+  but a profile/IP still in cooldown is skipped. Failed endpoints (and sibling profiles
+  sharing an endpoint that failed at transport level) are skipped. When every
+  reachable exit is in cooldown, returns the same IP, or is unreachable, rotation fails
+  honestly (`ok:false`, HTTP 200, error says no fresh public IP available); it never
+  silently falls back to reusing a previous IP/profile. Response is proxy status plus
+  `ok`, `message`, `error` (on failure), `reused` (always false), `attempts` (index,
+  profile, endpoint, ok, ip, same_ip, cooldown, skipped, endpoint_failed, elapsed_ms,
+  error), `previous_ip`, `new_ip`, `changed`, `profile`, `elapsed_ms`. Requires at
+  least two saved profiles; use `POST /api/proxy/rotation/release` explicitly to make
+  a cooled-down IP/profile available again.
 * `POST /api/proxy/rotation` `{"enabled":true,"interval_secs":300}` or
   `{"enabled":true,"interval_minutes":5}` → update the timed rotation schedule.
   Interval must be 1 second–30 days; enabling requires at least two saved profiles and
@@ -327,16 +349,27 @@ Unknown mode → `400`.
 ```json
 {"theme":"dark","start_protected":true,"log_level":"info",
  "listen":"127.0.0.1:8777","token_hint":"a1b2c3d4",
- "version":"0.6.0","uptime_s":120,"dry_run":false}
+ "version":"0.6.1","uptime_s":120,"dry_run":false}
 ```
 * `POST /api/settings` → `{"ok":true}`
+
+Blocklist enforcement beyond DNS: while the transparent proxy is enabled, the daemon
+drops QUIC (UDP/443) so browsers fall back to TCP through the proxy and checks the
+TLS SNI / HTTP Host against the same enabled DNS blocklists (including `adult`).
+Blocked connections are recorded as `proxy` `blocked` activity events and appear in
+`blocked_events`.
 
 ### GET /api/activity?limit=200
 ```json
 {"events":[{"t":1690000000,"kind":"dns","name":"ads.x.com","action":"blocked",
-            "reason":"category:ads","uid":null,"app":null}]}
+            "reason":"category:ads","uid":null,"app":null}],
+ "blocked_events":[{"t":1690000000,"kind":"dns","name":"ads.x.com","action":"blocked",
+                    "reason":"category:ads","uid":null,"app":null}]}
 ```
-`kind`: `dns` | `firewall` | `proxy`. `app` is a best-effort process name.
+`kind`: `dns` | `firewall` | `proxy` | `system`. `app` is a best-effort process name.
+`blocked_events` is a retained ring (newest first) of blocked DNS and firewall events
+so blocks remain discoverable even after many allowed queries or proxy relays fill
+`events`.
 
 ### Fortinet / filtered-network bypass
 * `GET /api/bypass` →

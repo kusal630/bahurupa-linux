@@ -512,12 +512,15 @@ impl Firewall {
 
         if conf.firewall.enabled {
             for binary in [&self.iptables, &self.ip6tables] {
+                // When the transparent TCP proxy is armed, drop QUIC (UDP/443)
+                // so browsers fall back to TCP and pass through the proxy,
+                // where SNI blocklist enforcement and the exit apply.
                 let rules = app_rules_full(
                     &conf.firewall.policy,
                     &conf.firewall.apps,
                     own_uid,
                     &conf.firewall.ip_denylist,
-                    conf.firewall.block_quic,
+                    conf.firewall.block_quic || conf.proxy.enabled,
                     family_of(binary),
                 );
                 for rule in &rules {
