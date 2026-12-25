@@ -650,7 +650,16 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
   `Package:` stays `rethinkd` for seamless upgrade). README gained a startup/cleanup
   safety section. `make smoke`, `make deb`, desktop-file-validate, appstreamcli validate
   pass. Legacy Python edits under `src/`/`tests/`/`bin/` remain uncommitted.
-- **Laptop install**: old package purged, no `/etc/rethinkd`; installing v0.5.0 `.deb`
-  needs admin auth (no polkit agent in session). WARP user units 01..19 still present
-  in auto-restart from old helper; Tor running; internet works directly.
+- **Laptop install verified**: `rethinkd 0.5.0` installed from `dist/spectra_0.5.0_amd64.deb`;
+  root `rethinkd.service` active + enabled, protection ON, firewall active and port-53
+  hijack bound on `127.0.0.42:53`/`127.0.0.1:5300`, API `127.0.0.1:8777`.
+  `rethink-app --selftest 5` connected=true version=0.5.0 protected=true errors=0;
+  DNS resolution through `127.0.0.42` works and HTTPS (example.com, Cloudflare DoH)
+  works. New `io.github.kusal630.Spectra` desktop/metainfo/icon installed, no old
+  `RethinkRoot` files remain. Old `rethink-warp-01..19.service` user units keep their
+  old description and auto-restart/failed state (untouched).
+- **Repo/release**: GitHub repo renamed `kusal630/spectra-linux`, local folder renamed
+  `spectra-linux`, commit `370948d` pushed, tag `v0.5.0` and GitHub release published
+  with `spectra_0.5.0_amd64.deb`, `spectra_0.5.0_linux_amd64.tar.gz`, `SHA256SUMS.txt`
+  preserving v0.4.0 and older releases.
 
