@@ -68,6 +68,17 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.6.2" date="2026-12-25">
+      <description>
+        <p>UI readability and privacy clarity update.</p>
+        <ul>
+          <li>Statistics now shows a single contacted-country heat world map with an explicit legend (no contacts, fewer contacts → more contacts, and the numeric address range), removing the duplicate classic map.</li>
+          <li>Logs &amp; Activity rows are more compact and both feeds reserve a taller scroll viewport so at least three to four entries are visible at once.</li>
+          <li>Refined the Home icon and brand mark, enabled the adult blocklist live so adult domains are blocked again, and verified DNS hijack, blocklists and transparent proxy end-to-end.</li>
+          <li>README documents the honest privacy model and remaining leak vectors (root/daemon DoH, UDP, Tor exit visibility, Cloudflare WARP provider).</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.6.1" date="2026-12-25">
       <description>
         <p>Consistent Logs &amp; Activity metrics and filtering-mode feedback, strict fresh-IP rotation, honest per-profile exit IP checks, world heat/classic maps and modern navigation icons.</p>

@@ -125,8 +125,6 @@ pub struct RethinkApp {
     countries_requested_at: Option<Instant>,
     map_tex: Option<egui::TextureHandle>,
     map_key: String,
-    classic_map_tex: Option<egui::TextureHandle>,
-    classic_map_key: String,
     proxy_pool_requested_at: Option<Instant>,
     started_at: Instant,
     offline_ticks: u32,
@@ -243,8 +241,6 @@ impl RethinkApp {
             countries_requested_at: None,
             map_tex: None,
             map_key: String::new(),
-            classic_map_tex: None,
-            classic_map_key: String::new(),
             proxy_pool_requested_at: None,
             started_at: Instant::now(),
             offline_ticks: 0,
@@ -5925,7 +5921,8 @@ impl RethinkApp {
                 ScrollArea::vertical()
                     .id_salt("logs_activity_scroll")
                     .max_height(300.0)
-                    .auto_shrink([false, true])
+                    .min_scrolled_height(220.0)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                     for (i, ev) in filtered.iter().enumerate() {
                         let action = ev["action"].as_str().unwrap_or("?");
@@ -5937,11 +5934,12 @@ impl RethinkApp {
                         Frame::new()
                             .fill(if i % 2 == 0 { p.card2 } else { Color32::TRANSPARENT })
                             .corner_radius(theme::RADIUS_SM)
-                            .inner_margin(Margin::symmetric(10, 5))
+                            .inner_margin(Margin::symmetric(8, 3))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 1.0;
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(fmt_time(ev["t"].as_i64().unwrap_or(0))).monospace().size(11.5).color(p.mute));
+                                    ui.label(RichText::new(fmt_time(ev["t"].as_i64().unwrap_or(0))).monospace().size(11.0).color(p.mute));
                                     pill(ui, action, color);
                                     ui.label(RichText::new(ev["kind"].as_str().unwrap_or("?")).monospace().size(11.5).color(p.dim));
                                     ui.add(egui::Label::new(RichText::new(ev["name"].as_str().unwrap_or("?")).size(12.5).color(p.text)).wrap());
@@ -5950,7 +5948,7 @@ impl RethinkApp {
                                     }
                                 });
                             });
-                        ui.add_space(3.0);
+                        ui.add_space(1.5);
                     }
                 });
             });
@@ -6004,15 +6002,16 @@ impl RethinkApp {
                 }
                 ScrollArea::vertical()
                     .id_salt("logs_dns_scroll")
-                    .max_height(420.0)
-                    .auto_shrink([false, true])
+                    .max_height(360.0)
+                    .min_scrolled_height(240.0)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                     for (i, entry) in filtered.iter().enumerate() {
                         let blocked = entry["blocked"].as_bool().unwrap_or(false);
                         Frame::new()
                             .fill(if i % 2 == 0 { p.card2 } else { Color32::TRANSPARENT })
                             .corner_radius(theme::RADIUS_SM)
-                            .inner_margin(Margin::symmetric(10, 5))
+                            .inner_margin(Margin::symmetric(8, 3))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
@@ -6025,7 +6024,7 @@ impl RethinkApp {
                                     }
                                 });
                             });
-                        ui.add_space(3.0);
+                        ui.add_space(1.5);
                     }
                 });
             });
@@ -6033,14 +6032,14 @@ impl RethinkApp {
     }
 
     // ---- Stats --------------------------------------------------------------
-    /// Rasterize and cache the heat-colored modern world map and the classic
-    /// map below it, keyed by palette + contacted-country counts so scrolling
-    /// or unrelated refreshes do not rerender 395k pixels every frame.
-    fn ensure_world_maps(
+    /// Rasterize and cache the single heat-colored world map, keyed by palette
+    /// + contacted-country counts so scrolling or unrelated refreshes do not
+    /// rerender 395k pixels every frame.
+    fn ensure_world_map(
         &mut self,
         countries: &Value,
         p: &Palette,
-    ) -> (egui::TextureHandle, egui::TextureHandle) {
+    ) -> egui::TextureHandle {
         let mut counts: HashMap<String, u64> = HashMap::new();
         let mut items: Vec<(String, u64)> = Vec::new();
         if let Some(rows) = countries["countries"].as_array() {
@@ -6072,22 +6071,9 @@ impl RethinkApp {
                 image,
                 egui::TextureOptions::LINEAR,
             ));
-            self.map_key = key.clone();
+            self.map_key = key;
         }
-        if self.classic_map_key != key || self.classic_map_tex.is_none() {
-            let (w, h, rgba) = worldmap::render(&counts, p, worldmap::MapStyle::Classic);
-            let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-            self.classic_map_tex = Some(ctx.load_texture(
-                "netfence-world-classic",
-                image,
-                egui::TextureOptions::LINEAR,
-            ));
-            self.classic_map_key = key;
-        }
-        (
-            self.map_tex.clone().expect("modern map texture"),
-            self.classic_map_tex.clone().expect("classic map texture"),
-        )
+        self.map_tex.clone().expect("heat map texture")
     }
 
     fn page_stats(&mut self, ui: &mut Ui) {
@@ -6101,7 +6087,12 @@ impl RethinkApp {
         }
         let stats = self.snapshot.stats.clone();
         let countries = self.snapshot.countries.clone();
-        let (world_heat, world_classic) = self.ensure_world_maps(&countries, &p);
+        let world_heat = self.ensure_world_map(&countries, &p);
+        let max_contact = countries["countries"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|r| r["count"].as_u64()).max().unwrap_or(0))
+            .unwrap_or(0)
+            .max(1);
         let total = stats["queries"].as_u64().unwrap_or(0);
         let blocked = stats["blocked"].as_u64().unwrap_or(0);
         let allowed = total.saturating_sub(blocked);
@@ -6330,22 +6321,35 @@ impl RethinkApp {
                 }
             }
 
-            // Modern world heat map: contacted countries are colored from
-            // teal through amber to coral by contact count; all other land
-            // stays a neutral muted tone.
+            // Single contacted-country heat map with an explicit, readable
+            // count legend (fewer -> more contacts) and neutral no-contact land.
             ui.add_space(14.0);
+            ui.label(
+                RichText::new("World map · contacted countries")
+                    .size(12.0)
+                    .strong()
+                    .color(p.text),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Shading shows how many DNS answer addresses were seen per country (1 = fewer, {max_contact} = most contacts)."
+                ))
+                .size(11.0)
+                .color(p.dim),
+            );
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(
-                    RichText::new("World map · contacted countries")
-                        .size(12.0)
-                        .strong()
-                        .color(p.text),
-                );
-                let (bar_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(96.0, 9.0), Sense::hover());
+                let land = Palette::mix(p.card2, p.dim, if p.light { 0.30 } else { 0.24 });
+                let (swatch_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 12.0), Sense::hover());
+                ui.painter().rect_filled(swatch_rect, CornerRadius::same(3), land);
+                ui.label(RichText::new("No contacts").size(11.0).color(p.dim));
+                ui.add_space(10.0);
+                ui.label(RichText::new("Fewer contacts").size(11.0).color(p.dim));
+                let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(130.0, 12.0), Sense::hover());
                 let painter = ui.painter_at(bar_rect);
-                let steps = 24;
+                let steps = 32;
                 for k in 0..steps {
                     let t = k as f32 / (steps - 1) as f32;
                     let color = if t < 0.5 {
@@ -6360,32 +6364,15 @@ impl RethinkApp {
                             egui::pos2(x0, bar_rect.top()),
                             egui::pos2(x1 + 0.5, bar_rect.bottom()),
                         ),
-                        CornerRadius::same(if k == 0 || k + 1 == steps { 2 } else { 0 }),
+                        CornerRadius::same(if k == 0 || k + 1 == steps { 3 } else { 0 }),
                         color,
                     );
                 }
-                ui.label(RichText::new("fewer").size(10.5).color(p.mute));
-                ui.label(RichText::new("more contacts").size(10.5).color(p.mute));
-                let (swatch_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(12.0, 9.0), Sense::hover());
-                let land = Palette::mix(p.card2, p.dim, if p.light { 0.30 } else { 0.24 });
-                ui.painter()
-                    .rect_filled(swatch_rect, CornerRadius::same(2), land);
-                ui.label(RichText::new("no contacts").size(10.5).color(p.mute));
+                ui.label(RichText::new("More contacts").size(11.0).color(p.dim));
+                ui.label(RichText::new(format!("(1 → {max_contact} addresses)")).size(10.5).color(p.mute));
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             draw_world_texture(ui, &world_heat, p);
-
-            // Classic monochrome-accent map below all of the above.
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("Classic world map")
-                    .size(12.0)
-                    .strong()
-                    .color(p.text),
-            );
-            ui.add_space(4.0);
-            draw_world_texture(ui, &world_classic, p);
         });
     }
 

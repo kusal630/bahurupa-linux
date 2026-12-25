@@ -76,7 +76,7 @@ RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --ui          # p
 
 ```bash
 make deb
-sudo dpkg -i dist/netfence_0.6.1_amd64.deb
+sudo dpkg -i dist/netfence_0.6.2_amd64.deb
 sudo apt-get install -f        # pulls in iptables / xdg-utils if needed
 ```
 
@@ -315,7 +315,7 @@ The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.5). All 
 ## Repository layout
 
 ```text
-Cargo.toml                  Rust workspace (version 0.6.1)
+Cargo.toml                  Rust workspace (version 0.6.2)
 crates/rethink-core/        library: config, activity, dns (wire/upstream/server),
                             blocklists, http_client (rustls), firewall, proxy, geo,
                             bypass, client, util
@@ -337,3 +337,13 @@ PROJECT_STATUS.md           living status tracker: done / in-progress / bugs / b
 
 * Root/CAP_NET_ADMIN is required for real `iptables`/`ip6tables` and binding port 53; without it the daemon still filters on high ports and reports firewall errors honestly.
 * `rethink-app --selftest [N]` runs headless against a running daemon, prints `rethink-selftest: connected=... pages=... trunc=0 keys=... errors=0`, and exits without opening a window — used by `make smoke` and CI.
+
+
+## Privacy model — what NetFence does and does not hide
+
+When protection and the transparent proxy are ON with Cloudflare DoH upstream:
+
+- **DNS content is encrypted** between the daemon and Cloudflare (`https://cloudflare-dns.com/dns-query`). Your local Wi-Fi/Fortinet network cannot read DNS names or inject plain DNS answers; it sees TLS to Cloudflare's DoH endpoint (or WARP endpoints when the tunnel carries traffic).
+- **Most TCP web traffic is transparently proxied** through the selected WARP/Tor profile, so websites see the exit public IP (not your Wi-Fi public IP) and the local network sees encrypted tunnel traffic to the proxy/WARP endpoint. QUIC/UDP 443 is blocked while the proxy is active so browsers fall back to proxied TCP/TLS.
+- **DNS blocklists and adult category** drop matching lookups and the proxy also rejects matching TLS SNI/HTTP Host names (including browser DoH endpoints when the requested site itself is blocklisted).
+- **Not a complete anonymity guarantee.** Your Wi-Fi/ISP still sees that you connect to Cloudflare/WARP endpoints, traffic volumes/timing, and any non-proxied UDP or root-owned traffic. Cloudflare (DoH/WARP) and Tor exit nodes are trusted parties with their own logging/abuse policies; Tor exits see unencrypted HTTP and destination metadata. Root-owned daemon DNS lookups may go directly to Cloudflare DoH and reveal your real IP to Cloudflare DNS. WebRTC, non-443 UDP, IPv6 edge cases, browser fingerprints and logged-in accounts can still identify you. NetFence cannot defeat full TLS interception with a trusted CA or default-deny egress. Toggle protection ON and verify the active proxy/exit IP before relying on it; use Tor for stronger anonymity where it is reachable.

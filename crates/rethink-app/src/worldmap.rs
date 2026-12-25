@@ -18,6 +18,7 @@ pub const MAP_HEIGHT: usize = 395;
 const QUANT_SCALE: f32 = 2.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
 pub enum MapStyle {
     /// Modern heat gradient: teal -> amber -> coral on neutral land.
     Modern,

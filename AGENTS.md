@@ -712,3 +712,10 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
 
 - Tor (installed `tor.service`, SOCKS 127.0.0.1:9050) works on SNUC when its TCP egress traverses the transparent proxy/WARP bypass; verified proxy-check-ips on Tor profiles.
 - Live pool: 30 WARP profiles (18081..18110) + 20 Tor profiles using SOCKS credential isolation (`socks5://torN:isolate@127.0.0.1:9050#Tor-N`) = 50 profiles, **24 distinct public IPs** observed (`rethinkctl proxy-check-ips`), 0 failed; 20 extra WARP user units 31..50 disabled to reduce overhead, one Tor daemon shared. Auto-rotation 30 min, strict rotation, profile IP checks all active; docs updated and pushed on main; release v0.6.1 assets unchanged/published.
+
+
+## 22. v0.6.2 single heat map legend, compact Logs rows, blocking restore, privacy docs (2026-12-25)
+
+- Root live config had `adult` false after earlier restore; enabled it and verified real UDP DNS blocking (pornhub/xvideos/doubleclick/googleadservices -> 0.0.0.0, logged; example.com normal). Daemon restart resets counters (explains previous 43 count disappearing); counters are since-start, retained buffers retain recent events.
+- Statistics now renders only the Modern heat world map with explicit legend (No contacts / Fewer → More contacts / 1 → max addresses); removed Classic map texture/rendering. Logs rows compacted with min scroll heights (220–300px activity, 240–360px DNS) showing multiple rows at once.
+- Home icon redesigned; privacy/leak model documented in README (DoH hides DNS content from local network, proxy hides website destination IP behind WARP/Tor exit, but Cloudflare/WARP/Tor endpoints, volumes/timing, UDP/root daemon traffic, browser fingerprints remain; not full anonymity). Version 0.6.2 released/installed; legacy edits untouched.

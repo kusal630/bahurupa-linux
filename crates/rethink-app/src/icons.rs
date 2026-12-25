@@ -98,12 +98,17 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
 
     match icon {
         Icon::Home => {
-            // Modern gabled house: soft-filled roof and body with a solid door.
-            poly_fill(vec![(2.4, 11.8), (12.0, 3.0), (21.6, 11.8)], soft);
-            closed(vec![(2.4, 11.8), (12.0, 3.0), (21.6, 11.8)]);
-            fill_rect(5.0, 10.9, 19.0, 20.8, 2, soft);
-            rrect(5.0, 10.9, 19.0, 20.8, 2, false);
-            rrect(9.7, 14.4, 14.3, 20.8, 1, true);
+            // Home dashboard: friendly rounded roof, warm body, window and door.
+            poly_fill(vec![(2.2, 11.6), (12.0, 2.8), (21.8, 11.6)], soft);
+            closed(vec![(2.2, 11.6), (12.0, 2.8), (21.8, 11.6)]);
+            fill_rect(4.8, 10.6, 19.2, 21.0, 3, soft);
+            rrect(4.8, 10.6, 19.2, 21.0, 3, false);
+            // window pane
+            fill_rect(7.4, 13.4, 10.6, 16.4, 1, tint);
+            rrect(7.4, 13.4, 10.6, 16.4, 1, false);
+            // door
+            rrect(12.8, 13.8, 16.4, 21.0, 1, true);
+            line(vec![(2.0, 21.2), (22.0, 21.2)]);
         }
         Icon::Firewall => {
             // Rounded brick wall with staggered joints and tinted bricks.

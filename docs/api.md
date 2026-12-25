@@ -17,13 +17,13 @@ Errors everywhere else: `{"error": "<message>"}` with 4xx/5xx.
 ## Endpoints
 
 ### GET /api/session
-`{"authed": true|false, "version": "0.6.1"}` — no auth required; lets the UI decide
+`{"authed": true|false, "version": "0.6.2"}` — no auth required; lets the UI decide
 whether to show the token screen.
 
 ### GET /api/status
 ```json
 {
-  "authed": true, "version": "0.6.1", "uptime_s": 1234,
+  "authed": true, "version": "0.6.2", "uptime_s": 1234,
   "protected": true, "mode": "both",
   "privileged": false, "limited": true, "admin_available": false,
   "dry_run": true, "platform": "linux",
@@ -349,7 +349,7 @@ records a `system` event (“Filtering mode set to …”) in `/api/activity`.
 ```json
 {"theme":"dark","start_protected":true,"log_level":"info",
  "listen":"127.0.0.1:8777","token_hint":"a1b2c3d4",
- "version":"0.6.1","uptime_s":120,"dry_run":false}
+ "version":"0.6.2","uptime_s":120,"dry_run":false}
 ```
 * `POST /api/settings` → `{"ok":true}`
 

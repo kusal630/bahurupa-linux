@@ -1,10 +1,10 @@
 # NetFence (Linux) — Project Status & Handoff
 
 > **Single source of truth for what is done, what is in progress, what is broken, and what remains.**
-> Update this file at the end of every work session. Last updated: **2026-12-25 (v0.6.1)**.
+> Update this file at the end of every work session. Last updated: **2026-12-25 (v0.6.2)**.
 > Repo (local): `/home/kusal/Documents/Code_Projects/projects_opencode/spectra-linux`
 > Remote: `https://github.com/kusal630/netfence-linux` · branch `main`
-> Package: **`v0.6.1`** built locally (`dist/netfence_0.6.1_amd64.deb`, Debian package name kept as `rethinkd` for seamless upgrades); GitHub releases `v0.1.0`–`v0.1.4`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.3.2`, `v0.4.0`, `v0.5.0`, `v0.6.0` preserved, never delete. Installed on the laptop: `rethinkd 0.6.1` active and enabled as a root systemd service with public-IP rotation ON (50 WARP exit profiles, 30 min interval; 5 distinct public IPs observed on SNUC, duplicates honestly reported).
+> Package: **`v0.6.2`** built locally (`dist/netfence_0.6.2_amd64.deb`, Debian package name kept as `rethinkd` for seamless upgrades); GitHub releases `v0.1.0`–`v0.1.4`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.3.2`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.6.1` preserved, never delete. Installed on the laptop: `rethinkd 0.6.2` active and enabled as a root systemd service with public-IP rotation ON (50 profiles = 30 WARP + 20 Tor credential-isolated, 24 distinct public IPs observed on SNUC, 30 min interval, duplicates honestly reported).
 
 ---
 
@@ -263,3 +263,11 @@ README.md, AGENTS.md, PROJECT_STATUS.md (this file)
 
 - On SNUC, Tor is reachable when its outbound TCP is carried by the existing transparent proxy/Fortinet-bypass path (root daemon proxy + WARP): `curl --socks5-hostname 127.0.0.1:9050 https://api.ipify.org` returns Tor exit IPs. Tor's `IsolateSOCKSAuth` lets each saved SOCKS profile use distinct credentials (`socks5://torN:isolate@127.0.0.1:9050#Tor-N`) to obtain a distinct exit concurrently.
 - Live pool with max 50 profiles: 30 WARP slots (`WARP-01..30`, ports 18081..18110; 20 extra WARP user units 31..50 disabled) + 20 Tor credential-isolated profiles (`Tor-01..20`, sharing the single low-RAM Tor daemon) => **50 saved profiles, 24 distinct public IPs, 0 failed** (`rethinkctl proxy-check-ips`), imported into root `/etc/rethinkd/config.json`, protection ON, proxy ON, auto-rotation every 30 min. WARP slots still share Cloudflare IPs and are reported as duplicates honestly.
+
+
+- **2026-12-25 (v0.6.2)** — UI readability, single map, blocking restore & privacy docs:
+  - **Blocking restored/verified:** the adult category had become disabled in root config (previous config restore), so only ads/malware/tracking were active and background lookups produced 0 blocks; enabled `adult` live (`POST /api/blocklists`), verified UDP DNS blocks for `pornhub.com`/`xvideos.com` (adult) and `doubleclick.net`/`googleadservices.com` (ads) returning 0.0.0.0 and logged as blocked; `example.com` resolves normally. Daemon counters reset on restart (explains lost prior 43 count).
+  - **Statistics:** removed duplicate Classic map; kept the single Modern heat map with explicit legend (`No contacts`, `Fewer contacts → More contacts`, numeric `1 → max` address range) and clearer caption. Removed unused classic texture fields.
+  - **Logs:** compact row margins/spacing and taller minimum scroll viewports (activity 220–300px, DNS 240–360px) so 3–4+ rows are visible at once while feeds stay independently scrollable.
+  - **Icons/logo:** redesigned Home nav icon (rounded roof, window, door, baseline) and refreshed release notes/metainfo; docs describe the honest privacy model and leak vectors.
+  - Version 0.6.2 across VERSION/Cargo/lock/tests/docs/metainfo; `make deb`, install live, selftest, push/tag and GitHub release preserving older releases; legacy Python edits untouched.
