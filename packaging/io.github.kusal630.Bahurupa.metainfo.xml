@@ -68,6 +68,18 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.7.2" date="2026-12-25">
+      <description>
+        <p>Bypass state accuracy fix and official Windows x86_64 release.</p>
+        <ul>
+          <li>Fortinet bypass now reports “armed” only when it is truly active: its saved flag is on, protection and the DNS module are enabled, its selected resolver matches the live DNS upstream, and the DNS listener is running.</li>
+          <li>Turning protection or the DNS module off, switching to a different DNS upstream, or a failed activation now disarms the bypass profile instead of leaving a stale “BYPASS ARMED” indicator.</li>
+          <li>Activation is transactional: if restarting DNS or the proxy fails, the previous config and runtime are restored so the UI never claims an inactive bypass is armed.</li>
+          <li>Fixed a proxy profile-probe status race where a poll could briefly report a partial result snapshot with the probe marked idle; the CI flaky test is resolved.</li>
+          <li>Added Windows x86_64 release asset alongside Linux and macOS builds.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.7.1" date="2026-12-25">
       <description>
         <p>Bahurupa — many forms. Renamed and rebranded from NetFence with a new logo and refreshed navigation icons.</p>

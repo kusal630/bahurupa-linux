@@ -2798,6 +2798,7 @@ impl RethinkApp {
         let upstream_url = dns["upstream_url"].as_str().unwrap_or("");
         let proxy_on = px["enabled"].as_bool().unwrap_or(false);
         let bypass_on = bp["active"].as_bool().unwrap_or(false);
+        let bypass_hijack = bp["hijack_active"].as_bool().unwrap_or(false);
         two_pane(ui, |ui, pane| match pane {
             0 => section(ui, "DNS filtering", |ui| {
                 info_grid(ui, |ui| {
@@ -2853,7 +2854,11 @@ impl RethinkApp {
                 ui.add(
                     egui::Label::new(
                         RichText::new(if bypass_on {
-                            "Bypass profile is armed — encrypted DNS + port-53 hijack active."
+                            if bypass_hijack {
+                                "Bypass profile is armed — encrypted DNS + port-53 hijack active."
+                            } else {
+                                "Bypass profile is armed — encrypted DNS active, port-53 hijack inactive."
+                            }
                         } else {
                             "Bypass is off. Probe DoH/DoT resolvers to route around port-53 filtering."
                         })
@@ -3781,6 +3786,8 @@ impl RethinkApp {
         let bp = self.snapshot.bypass.clone();
         let cfg = bp["config"].clone();
         let active = bp["active"].as_bool().unwrap_or(false);
+        let configured = bp["configured"].as_bool().unwrap_or(false);
+        let hijack_active = bp["hijack_active"].as_bool().unwrap_or(false);
         let probes = bp["probes"].as_array().cloned().unwrap_or_default();
         let ok_count = probes.iter().filter(|x| x["ok"].as_bool().unwrap_or(false)).count();
         let best_ms = probes
@@ -3832,7 +3839,7 @@ impl RethinkApp {
                     if ui.add(secondary_button("Probe only")).clicked() {
                         self.send("POST", "/api/bypass/probe", Some(json!({"apply": false, "full": self.bypass_full_probe})));
                     }
-                    if active && ui.add(danger_button("Disable bypass")).clicked() {
+                    if (active || configured) && ui.add(danger_button("Disable bypass")).clicked() {
                         self.send("POST", "/api/bypass/disable", Some(json!({})));
                     }
                 });
@@ -3843,7 +3850,19 @@ impl RethinkApp {
                 ui.add_space(6.0);
                 let selected = bp["selected"].clone();
                 info_grid(ui, |ui| {
-                    kv(ui, "Status", if active { "armed — encrypted DNS + hijack" } else { "idle" });
+                    kv(
+                        ui,
+                        "Status",
+                        if active {
+                            if hijack_active {
+                                "armed — encrypted DNS + hijack"
+                            } else {
+                                "encrypted DNS active — hijack inactive"
+                            }
+                        } else {
+                            "idle"
+                        },
+                    );
                     kv(
                         ui,
                         "DNS upstream",

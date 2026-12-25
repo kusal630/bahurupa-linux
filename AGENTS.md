@@ -734,3 +734,16 @@ Dry-run firewall records no real iptables rules; DNS/proxy still bind on high po
 - Live Tor loop fixed by `/etc/tor/torrc` `Socks5Proxy 127.0.0.1:18081`: Tor's OR traffic goes to loopback WARP helper directly (loopback exempt from RETHINK_PROXY), so selecting Tor as transparent active no longer loops Tor through itself. Verified active Tor profile HTTPS 200 + rotation Tor->Tor changes IP.
 - Timeouts: check_public_ip 12s, loopback/Tor rotation candidate 8s (WARP 4s), rotation deadline 40s, background profile probe 8s. Cooldown cap 2.5h (`MAX_COOLDOWN_SECS=9000`), `cycle_secs` mirrors cap.
 - Version 0.7.1 built/installed/pushed/tagged/released; legacy Python edits untouched.
+
+## 24. v0.7.2 bypass armed-state accuracy + Windows CI release (2026-12-25)
+
+- Root cause of "BYPASS ARMED" when bypass not really on: `/api/bypass.active` and `/api/status.bypass.enabled` used only the persisted `bypass.enabled` flag; it could remain true when protection/DNS was off, upstream changed, or activation failed. `POST /api/bypass {"enabled": true}` also just flipped the flag.
+- `crates/rethinkd/src/daemon.rs`:
+  - `bypass_effective_active` = saved flag && `protected` && `dns.enabled` && DNS listener running && `last_selected == "{kind}:{url}"` of live upstream. `bypass_status` now also exposes `configured`, `dns_listening`, `hijack_active`; `/api/status` bypass enabled uses effective active.
+  - `set_protected(false)`, `set_mode` DNS-off, and manual `set_upstream` change away from the selected resolver disarm bypass via `bypass_disable_inner` (proxy/rotation stopped or paused, WireGuard helpers stopped, wg rollback DNS restored; `force_protected` prevents re-enabling protection). `apply_selected` uses raw upstream configure to avoid self-disarm and rolls back config + DNS/proxy runtime on failure.
+  - `bypass_update`: validates `enabled` as bool; `enabled:true` persists preferences then runs `bypass_activate` (probe/apply) and restores previous bypass config on failure; `enabled:false` lets `bypass_disable` see true pre-disable state.
+  - Fixed flaky `daemon_proxy_profile_ip_probe_reports_duplicates`: `proxy_status` snapshots `profile_ips`, `profile_probe_busy`, `profile_probe_at` under the results lock, and worker clears busy under that lock after recording all results; probe worker panics are caught/logged/recorded as failed probes. This was the actual cause of the v0.7.1 release workflow Linux test failure (Windows/macOS CI jobs passed).
+- `crates/rethink-app/src/app.rs`: Bypass/Home wording distinguishes hijack active vs inactive; Disable button shows when `active || configured`.
+- Tests: new `daemon_bypass_armed_only_when_actually_active` plus updated rollback fixture; `cargo test --workspace --offline` **49 passed**, 0 warnings. `make smoke`, `make deb` (`dist/bahurupa_0.7.2_amd64.deb`, tarball, SHA256SUMS) pass; desktop/AppStream validation pass.
+- Version **0.7.2** in VERSION/Cargo workspace+lock/tests/README/docs/metainfo; `docs/api.md` documents effective `active` and transactional `/api/bypass`. Legacy Python edits under `src/`/`tests/`/`bin/` remain untouched/uncommitted.
+- Pending at write time: commit/push main, tag `v0.7.2`, confirm workflow publishes all Linux + Windows x86_64 + macOS assets (preserving older releases), install 0.7.2 `.deb` on laptop, update live verification.

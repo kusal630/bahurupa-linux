@@ -7,7 +7,7 @@ use rethink_core::blocklists::{
 };
 use rethink_core::bypass::{ProbeResult, BypassManager};
 use rethink_core::config::{
-    random_token, rotation_cooldown_secs, BypassRollback, ConfigStore, ProxyProfile,
+    random_token, rotation_cooldown_secs, BypassRollback, ConfigData, ConfigStore, ProxyProfile,
     RotationRecord, BLOCK_MODES, MODES,
 };
 use rethink_core::dns::server::{DnsHooks, DnsServer};
@@ -438,6 +438,12 @@ impl Daemon {
         let previous = self.mode();
         let dns_on = mode == "both" || mode == "dns";
         let fw_on = mode == "both" || mode == "firewall";
+        if !dns_on && self.cfg.snapshot().bypass.enabled {
+            // Turning the DNS module off disarms the bypass profile too, so it
+            // cannot silently re-arm later or keep showing as armed with no DNS.
+            let protected = self.cfg.snapshot().protected;
+            self.bypass_disable_inner(Some(protected))?;
+        }
         self.cfg.update(|c| {
             c.dns.enabled = dns_on;
             c.firewall.enabled = fw_on;
@@ -471,6 +477,13 @@ impl Daemon {
     }
 
     pub fn set_protected(&self, on: bool) -> Result<(), String> {
+        if !on && self.cfg.snapshot().bypass.enabled {
+            // Disabling protection must not leave the bypass profile claiming
+            // "armed — encrypted DNS + hijack active". Disarm it while keeping
+            // protection off (rollback's stored `protected` is overridden).
+            self.bypass_disable_inner(Some(false))?;
+            return Ok(());
+        }
         self.cfg.update(|c| c.protected = on)?;
         let _ = self.firewall.apply();
         Ok(())
@@ -488,7 +501,7 @@ impl Daemon {
         Ok(())
     }
 
-    pub fn set_upstream(&self, kind: &str, url: &str) -> Result<(), String> {
+    fn set_upstream_raw(&self, kind: &str, url: &str) -> Result<(), String> {
         self.upstream.configure(kind, url)?;
         let kind = kind.trim().to_ascii_lowercase();
         let url = url.trim().to_string();
@@ -496,6 +509,39 @@ impl Daemon {
             c.dns.upstream.kind = kind;
             c.dns.upstream.url = url;
         })
+    }
+
+    pub fn set_upstream(&self, kind: &str, url: &str) -> Result<(), String> {
+        self.set_upstream_raw(kind, url)?;
+        // If the user manually switches the DNS upstream while a bypass profile
+        // is armed, the selected bypass resolver is no longer in use. Disarm
+        // bypass (without restoring the old upstream they just replaced) so the
+        // UI stops reporting "BYPASS ARMED".
+        let conf = self.cfg.snapshot();
+        if conf.bypass.enabled {
+            let selected = conf.bypass.last_selected.trim();
+            let current = format!(
+                "{}:{}",
+                conf.dns.upstream.kind.trim(),
+                conf.dns.upstream.url.trim()
+            );
+            if selected != current {
+                let paused_rotation = conf.proxy.rotation.enabled;
+                self.cfg.update(|c| {
+                    c.bypass.enabled = false;
+                    c.bypass.paused_rotation = paused_rotation;
+                    c.bypass.rollback = None;
+                    c.proxy.rotation.enabled = false;
+                    c.proxy.rotation.next_at = 0;
+                    c.proxy.enabled = false;
+                })?;
+                self.wireguard.stop_all();
+                let _ = self.apply_proxy();
+                let _ = self.firewall.apply();
+                *self.public_ip.lock().unwrap() = None;
+            }
+        }
+        Ok(())
     }
 
     pub fn add_domain_rule(&self, domain: &str, action: &str) -> Result<(), String> {
@@ -940,7 +986,17 @@ impl Daemon {
         } else {
             None
         };
-        let probed = self.profile_ips.lock().unwrap().clone();
+        // Snapshot the per-profile probe results together with the busy flag so
+        // a poll can never observe partial results paired with `busy: false`.
+        // The probe worker takes the same map lock before clearing `busy`.
+        let (probed, probe_busy, probe_at) = {
+            let map = self.profile_ips.lock().unwrap();
+            (
+                map.clone(),
+                self.profile_probe_busy.load(Ordering::SeqCst),
+                *self.profile_probe_at.lock().unwrap(),
+            )
+        };
         let profiles: Vec<Value> = proxy
             .profiles
             .iter()
@@ -1084,8 +1140,8 @@ impl Daemon {
             "profiles": profiles,
             "profile_count": proxy.profiles.len(),
             "profile_probe": {
-                "busy": self.profile_probe_busy.load(Ordering::SeqCst),
-                "last_at": *self.profile_probe_at.lock().unwrap(),
+                "busy": probe_busy,
+                "last_at": probe_at,
             },
             "exit_ips": exit_ips,
             "last_test": self.last_proxy_test.lock().unwrap().clone(),
@@ -1269,17 +1325,42 @@ impl Daemon {
                                     let d = &*daemon;
                                     scope.spawn(move || {
                                         let started = Instant::now();
-                                        let result = (|| {
-                                            d.ensure_wireguard_profile(&p)?;
-                                            fetch_public_ip_via_proxy(
-                                                &p.kind,
-                                                &p.host,
-                                                p.port,
-                                                &p.username,
-                                                &p.password,
-                                                Duration::from_secs(8),
-                                            )
-                                        })();
+                                        // Never let a probe worker thread vanish
+                                        // silently: a panicking worker is recorded
+                                        // as a failed probe instead of being
+                                        // dropped by `join().ok()` and leaving
+                                        // profiles stuck as "unchecked".
+                                        let result = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| {
+                                                d.ensure_wireguard_profile(&p)?;
+                                                fetch_public_ip_via_proxy(
+                                                    &p.kind,
+                                                    &p.host,
+                                                    p.port,
+                                                    &p.username,
+                                                    &p.password,
+                                                    Duration::from_secs(8),
+                                                )
+                                            }),
+                                        )
+                                        .unwrap_or_else(|panic| {
+                                            let msg = panic
+                                                .downcast_ref::<&str>()
+                                                .map(|s| (*s).to_string())
+                                                .or_else(|| {
+                                                    panic
+                                                        .downcast_ref::<String>()
+                                                        .cloned()
+                                                })
+                                                .unwrap_or_else(|| {
+                                                    "unknown panic".to_string()
+                                                });
+                                            eprintln!(
+                                                "exit IP probe for profile “{}” panicked: {msg}",
+                                                p.name
+                                            );
+                                            Err(format!("probe worker panicked: {msg}"))
+                                        });
                                         (p, result, started.elapsed().as_millis() as u64)
                                     })
                                 })
@@ -1305,8 +1386,15 @@ impl Daemon {
                 if conf.proxy.enabled {
                     daemon.wireguard.stop_except(active_wg.as_deref());
                 }
-                *daemon.profile_probe_at.lock().unwrap() = now_secs();
-                daemon.profile_probe_busy.store(false, Ordering::SeqCst);
+                // Publish completion under the results lock so `proxy_status`
+                // snapshots results and `busy` atomically with respect to the
+                // end of the probe.
+                let done_at = now_secs();
+                {
+                    let _results_guard = daemon.profile_ips.lock().unwrap();
+                    *daemon.profile_probe_at.lock().unwrap() = done_at;
+                    daemon.profile_probe_busy.store(false, Ordering::SeqCst);
+                }
             });
         if spawned.is_err() {
             self.profile_probe_busy.store(false, Ordering::SeqCst);
@@ -2966,7 +3054,8 @@ impl Daemon {
                 "last_error": pstatus.get("last_error").cloned().unwrap_or(Value::Null)
             },
             "bypass": {
-                "enabled": conf.bypass.enabled,
+                "enabled": Self::bypass_effective_active(&conf, self.dns.lock().unwrap().is_some()),
+                "configured": conf.bypass.enabled,
                 "provider": conf.bypass.provider,
                 "prefer": conf.bypass.prefer,
                 "last_selected": conf.bypass.last_selected
@@ -2981,6 +3070,27 @@ impl Daemon {
     }
 
     // -- bypass ----------------------------------------------------------
+    /// A bypass profile is only truly armed when its saved flag is on, its
+    /// selected resolver is the active DNS upstream, protection + the DNS
+    /// module are enabled, and the DNS listener is actually running. This keeps
+    /// the UI/API from reporting "BYPASS ARMED" for a stale flag after toggling
+    /// protection/DNS off, changing the upstream, or a failed activation.
+    fn bypass_effective_active(conf: &ConfigData, dns_running: bool) -> bool {
+        if !conf.bypass.enabled || !conf.protected || !conf.dns.enabled || !dns_running {
+            return false;
+        }
+        let selected = conf.bypass.last_selected.trim();
+        if selected.is_empty() {
+            return false;
+        }
+        let current = format!(
+            "{}:{}",
+            conf.dns.upstream.kind.trim(),
+            conf.dns.upstream.url.trim()
+        );
+        selected == current
+    }
+
     fn apply_selected(&self, selected: &ProbeResult) -> Result<(), String> {
         let kind = selected.kind.as_str();
         let url = selected.url.as_str();
@@ -2994,9 +3104,11 @@ impl Daemon {
             protected: prev.protected,
         });
         // plain candidates are bare IPs, which the plain upstream accepts
-        self.set_upstream(kind, url)?;
+        self.upstream.configure(kind, url)?;
         let now = now_secs();
-        self.cfg.update(|c| {
+        if let Err(err) = self.cfg.update(|c| {
+            c.dns.upstream.kind = kind.trim().to_ascii_lowercase();
+            c.dns.upstream.url = url.trim().to_string();
             c.bypass.rollback = Some(rollback);
             c.bypass.last_selected = format!("{}:{}", kind, url);
             c.bypass.last_probe_at = now;
@@ -3015,8 +3127,13 @@ impl Daemon {
                 }
                 c.bypass.paused_rotation = false;
             }
-        })?;
-        // Make sure the DNS server is running with the new upstream.
+        }) {
+            self.configure_upstream_from_cfg();
+            return Err(err);
+        }
+        // Make sure the DNS server is running with the new upstream. If this
+        // fails, roll the config/runtime back instead of leaving a stuck
+        // "armed" flag on a bypass that never started.
         let running = self.dns.lock().unwrap().is_some();
         if running {
             self.stop_dns();
@@ -3024,16 +3141,43 @@ impl Daemon {
         let dns_res = self.start_dns();
         let proxy_res = self.apply_proxy();
         let _ = self.firewall.apply();
-        dns_res?;
-        proxy_res?;
+        let apply_res = match (dns_res, proxy_res) {
+            (Err(err), _) => Err(err),
+            (Ok(()), Err(err)) => Err(err),
+            (Ok(()), Ok(())) => Ok(()),
+        };
+        if let Err(err) = apply_res {
+            let _ = self.cfg.update(|c| *c = prev.clone());
+            self.configure_upstream_from_cfg();
+            if prev.dns.enabled {
+                let running = self.dns.lock().unwrap().is_some();
+                if running {
+                    self.stop_dns();
+                }
+                if let Err(restore_err) = self.start_dns() {
+                    eprintln!("bypass rollback: DNS restart failed: {restore_err}");
+                }
+            } else {
+                self.stop_dns();
+            }
+            let _ = self.apply_proxy();
+            let _ = self.firewall.apply();
+            return Err(err);
+        }
         Ok(())
     }
 
     pub fn bypass_status(&self) -> Value {
         let conf = self.cfg.snapshot();
+        let dns_running = self.dns.lock().unwrap().is_some();
+        let active = Self::bypass_effective_active(&conf, dns_running);
+        let hijack_active = conf.dns.hijack && conf.protected && conf.firewall.enabled;
         let mut value = self.bypass.status(&conf.bypass);
         if let Some(obj) = value.as_object_mut() {
-            obj.insert("active".into(), json!(conf.bypass.enabled));
+            obj.insert("active".into(), json!(active));
+            obj.insert("configured".into(), json!(conf.bypass.enabled));
+            obj.insert("dns_listening".into(), json!(dns_running));
+            obj.insert("hijack_active".into(), json!(hijack_active));
             obj.insert("dns_upstream".into(), json!(conf.dns.upstream));
             obj.insert("dns_hijack".into(), json!(conf.dns.hijack));
             obj.insert("protected".into(), json!(conf.protected));
@@ -3046,7 +3190,8 @@ impl Daemon {
     }
 
     pub fn bypass_update(&self, payload: &Map<String, Value>) -> Result<Value, String> {
-        let mut bypass = self.cfg.snapshot().bypass;
+        let original_bypass = self.cfg.snapshot().bypass;
+        let mut bypass = original_bypass.clone();
         if let Some(v) = payload.get("prefer") {
             let prefer = v.as_str().unwrap_or("").trim().to_ascii_lowercase();
             if !matches!(prefer.as_str(), "doh" | "dot" | "plain" | "system") {
@@ -3081,14 +3226,33 @@ impl Daemon {
         if let Some(v) = payload.get("probe_on_start") {
             bypass.probe_on_start = v.as_bool().unwrap_or(false);
         }
-        let disable_requested = match payload.get("enabled") {
-            Some(v) => {
-                let enabled = v.as_bool().unwrap_or(false);
-                bypass.enabled = enabled;
-                !enabled
+        let mut enable_requested = false;
+        let mut disable_requested = false;
+        if let Some(v) = payload.get("enabled") {
+            let enabled = v
+                .as_bool()
+                .ok_or_else(|| "enabled must be a boolean".to_string())?;
+            if enabled {
+                enable_requested = true;
+            } else {
+                disable_requested = true;
             }
-            None => false,
-        };
+        }
+        if enable_requested {
+            // Persist any resolver preference changes, but keep the old
+            // enabled/rollback state until activation actually succeeds so a
+            // failed probe/apply cannot leave a half-changed bypass profile.
+            self.cfg.update(|c| c.bypass = bypass)?;
+            // Follow the same probe/apply path as the Activate button so the
+            // profile cannot be "armed" without active encrypted DNS + hijack.
+            return match self.bypass_activate() {
+                Ok(value) => Ok(value),
+                Err(err) => {
+                    let _ = self.cfg.update(|c| c.bypass = original_bypass);
+                    Err(err)
+                }
+            };
+        }
         self.cfg.update(|c| c.bypass = bypass)?;
         if disable_requested {
             // Switching bypass off must actually stop bypass DNS and the
@@ -3151,6 +3315,13 @@ impl Daemon {
     }
 
     pub fn bypass_disable(&self) -> Result<Value, String> {
+        self.bypass_disable_inner(None)
+    }
+
+    /// Shared bypass teardown. `force_protected` overrides the restored
+    /// rollback's `protected` value (used by `set_protected(false)` /
+    /// firewall-only mode so disabling protection/disarming bypass stays off).
+    fn bypass_disable_inner(&self, force_protected: Option<bool>) -> Result<Value, String> {
         let before = self.cfg.snapshot();
         let was_active = before.bypass.enabled;
         let rollback = before.bypass.rollback.clone();
@@ -3174,6 +3345,9 @@ impl Daemon {
                 // the plain system resolver so bypass encrypted DNS stops.
                 c.dns.upstream.kind = "system".into();
                 c.dns.upstream.url.clear();
+            }
+            if let Some(force) = force_protected {
+                c.protected = force;
             }
         })?;
         self.configure_upstream_from_cfg();

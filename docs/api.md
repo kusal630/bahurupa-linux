@@ -17,13 +17,13 @@ Errors everywhere else: `{"error": "<message>"}` with 4xx/5xx.
 ## Endpoints
 
 ### GET /api/session
-`{"authed": true|false, "version": "0.7.1"}` — no auth required; lets the UI decide
+`{"authed": true|false, "version": "0.7.2"}` — no auth required; lets the UI decide
 whether to show the token screen.
 
 ### GET /api/status
 ```json
 {
-  "authed": true, "version": "0.7.1", "uptime_s": 1234,
+  "authed": true, "version": "0.7.2", "uptime_s": 1234,
   "protected": true, "mode": "both",
   "privileged": false, "limited": true, "admin_available": false,
   "dry_run": true, "platform": "linux",
@@ -349,7 +349,7 @@ records a `system` event (“Filtering mode set to …”) in `/api/activity`.
 ```json
 {"theme":"dark","start_protected":true,"log_level":"info",
  "listen":"127.0.0.1:8777","token_hint":"a1b2c3d4",
- "version":"0.7.1","uptime_s":120,"dry_run":false}
+ "version":"0.7.2","uptime_s":120,"dry_run":false}
 ```
 * `POST /api/settings` → `{"ok":true}`
 
@@ -373,15 +373,22 @@ so blocks remain discoverable even after many allowed queries or proxy relays fi
 
 ### Fortinet / filtered-network bypass
 * `GET /api/bypass` →
-  `{"config": {…BypassConfig…}, "active": false, "dns_upstream": {"type":"system","url":""},
+  `{"config": {…BypassConfig…}, "active": false, "configured": false, "dns_listening": true,
+  "hijack_active": true, "dns_upstream": {"type":"system","url":""},
   "dns_hijack": true, "protected": true, "providers": [{"id":"cloudflare","name":"…","doh":"…","dot":"…"}],
   "probes": [], "selected": null, "elapsed_ms": 0, "last_probe_at": 0,
   "techniques": [{"id":"doh","description":"…","implemented":true}],
-  "limitations": ["…"]}`
+  "limitations": ["…"]}`. `active` is true only when the bypass flag is enabled,
+  protection and the DNS module are enabled, the DNS listener is running, and
+  `config.last_selected` equals the live `dns.upstream` (`kind:url`). `configured`
+  reports the raw saved flag; `hijack_active` reports whether the port-53 hijack is
+  currently effective.
 * `POST /api/bypass` accepts any of `prefer` (`doh|dot|plain|system`),
   `provider` (`auto|cloudflare|google|quad9|adguard|custom`), `custom_doh` (`https://…`),
   `custom_dot` (`tls://host[:port]`), `auto_select`, `probe_on_start`, `enabled`
-  → updated bypass status. Invalid values → `400`.
+  → updated bypass status. Invalid values → `400`. `enabled: true` runs the same
+  probe/apply activation flow as `/api/bypass/activate` (it never merely flips the
+  flag); `enabled: false` runs `/api/bypass/disable`.
 * `POST /api/bypass/probe` `{"full":false,"apply":false}` → bypass status plus
   `ok`, `probes` (kind/provider/url/ok/latency_ms/error), `selected`,
   `elapsed_ms`, `applied` (and `apply_error` if applying failed). Probes run inline

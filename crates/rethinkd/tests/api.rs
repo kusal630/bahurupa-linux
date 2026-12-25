@@ -99,6 +99,11 @@ impl Drop for DaemonGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if std::thread::panicking() {
+            if let Ok(log) = std::fs::read_to_string(self.dir.join("daemon.log")) {
+                eprintln!("--- daemon.log ({}) ---\n{log}", self.dir.display());
+            }
+        }
         std::fs::remove_dir_all(&self.dir).ok();
     }
 }
@@ -455,7 +460,7 @@ fn daemon_api_end_to_end() {
     let (status, s) = api(p, &d.token, "GET", "/api/status", None);
     assert_eq!(status, 200);
     assert_eq!(s["authed"], true);
-    assert_eq!(s["version"], "0.7.1");
+    assert_eq!(s["version"], "0.7.2");
     assert_eq!(s["protected"], true);
     assert_eq!(s["mode"], "both");
     assert_eq!(s["firewall"]["dry_run"], true);
@@ -720,7 +725,7 @@ fn daemon_api_end_to_end() {
 
     // --- settings ---
     let (_, settings) = api(p, &d.token, "GET", "/api/settings", None);
-    assert_eq!(settings["version"], "0.7.1");
+    assert_eq!(settings["version"], "0.7.2");
     assert_eq!(settings["dry_run"], true);
     assert_eq!(settings["token_hint"].as_str().unwrap().len(), 8);
     assert_eq!(api(p, &d.token, "POST", "/api/settings", Some(&json!({"listen": "127.0.0.1:9"}))).0, 400);
@@ -1651,7 +1656,7 @@ fn daemon_bypass_disable_restores_dns_and_stops_transport() {
         "protected": true
     });
     cfg["bypass"]["last_selected"] = json!("doh:https://cloudflare-dns.com/dns-query");
-    cfg["dns"]["upstream"] = json!({"type": "plain", "url": "127.0.0.1:9"});
+    cfg["dns"]["upstream"] = json!({"type": "doh", "url": "https://cloudflare-dns.com/dns-query"});
     cfg["dns"]["enabled"] = json!(true);
     cfg["dns"]["hijack"] = json!(true);
     cfg["protected"] = json!(true);
@@ -1709,6 +1714,117 @@ fn daemon_bypass_disable_restores_dns_and_stops_transport() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(released, "transparent proxy still listening after bypass off");
+}
+
+#[test]
+fn daemon_bypass_armed_only_when_actually_active() {
+    let d = start_daemon("bypass-effective-state");
+    let p = d.port;
+    let (_, mut cfg) = api(p, &d.token, "GET", "/api/config", None);
+    let selected = "doh:https://cloudflare-dns.com/dns-query";
+    cfg["bypass"]["enabled"] = json!(true);
+    cfg["bypass"]["last_selected"] = json!(selected);
+    cfg["bypass"]["rollback"] = json!({
+        "dns_enabled": true,
+        "dns_upstream": {"type": "system", "url": ""},
+        "dns_hijack": true,
+        "protected": true
+    });
+    cfg["dns"]["upstream"] = json!({"type": "doh", "url": "https://cloudflare-dns.com/dns-query"});
+    cfg["dns"]["enabled"] = json!(true);
+    cfg["dns"]["hijack"] = json!(true);
+    cfg["protected"] = json!(true);
+    let (status, body) = api(p, &d.token, "POST", "/api/config", Some(&cfg));
+    assert_eq!(status, 200, "{body}");
+    let (_, bp) = api(p, &d.token, "GET", "/api/bypass", None);
+    assert_eq!(bp["active"], true, "{bp}");
+    assert_eq!(bp["configured"], true, "{bp}");
+    assert_eq!(bp["dns_listening"], true, "{bp}");
+    assert_eq!(bp["hijack_active"], true, "{bp}");
+
+    // Stale flag whose selected resolver is not the active upstream must not
+    // report as armed.
+    cfg["bypass"]["enabled"] = json!(true);
+    cfg["bypass"]["last_selected"] = json!("doh:https://dns.google/dns-query");
+    cfg["bypass"]["rollback"] = Value::Null;
+    let (status, body) = api(p, &d.token, "POST", "/api/config", Some(&cfg));
+    assert_eq!(status, 200, "{body}");
+    let (_, bp) = api(p, &d.token, "GET", "/api/bypass", None);
+    assert_eq!(bp["active"], false, "{bp}");
+    assert_eq!(bp["configured"], true, "{bp}");
+    let (_, st) = api(p, &d.token, "GET", "/api/status", None);
+    assert_eq!(st["bypass"]["enabled"], false, "{st}");
+
+    // Re-arm with a matching resolver, then turn protection off: bypass must
+    // disarm and must not silently come back when protection is re-enabled.
+    cfg["bypass"]["enabled"] = json!(true);
+    cfg["bypass"]["last_selected"] = json!(selected);
+    cfg["bypass"]["rollback"] = json!({
+        "dns_enabled": true,
+        "dns_upstream": {"type": "system", "url": ""},
+        "dns_hijack": true,
+        "protected": true
+    });
+    let (status, body) = api(p, &d.token, "POST", "/api/config", Some(&cfg));
+    assert_eq!(status, 200, "{body}");
+    let (_, bp) = api(p, &d.token, "GET", "/api/bypass", None);
+    assert_eq!(bp["active"], true, "{bp}");
+    assert_eq!(api(p, &d.token, "POST", "/api/protected", Some(&json!({"on": false}))).0, 200);
+    let (_, bp) = api(p, &d.token, "GET", "/api/bypass", None);
+    assert_eq!(bp["active"], false, "{bp}");
+    assert_eq!(bp["configured"], false, "{bp}");
+    assert_eq!(bp["protected"], false, "{bp}");
+    assert_eq!(bp["proxy_enabled"], false, "{bp}");
+    assert_eq!(api(p, &d.token, "POST", "/api/protected", Some(&json!({"on": true}))).0, 200);
+    let (_, bp) = api(p, &d.token, "GET", "/api/bypass", None);
+    assert_eq!(bp["active"], false, "{bp}");
+    assert_eq!(bp["configured"], false, "{bp}");
+
+    // Manual DNS upstream change disarms a stale armed bypass instead of
+    // continuing to claim "BYPASS ARMED".
+    cfg["bypass"]["enabled"] = json!(true);
+    cfg["bypass"]["last_selected"] = json!(selected);
+    cfg["bypass"]["rollback"] = Value::Null;
+    cfg["bypass"]["paused_rotation"] = json!(false);
+    let (status, body) = api(p, &d.token, "POST", "/api/config", Some(&cfg));
+    assert_eq!(status, 200, "{body}");
+    let (_, bp) = api(p, &d.token, "GET", "/api/bypass", None);
+    assert_eq!(bp["active"], true, "{bp}");
+    let (status, body) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/dns/upstream",
+        Some(&json!({"type": "system", "url": ""})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (_, bp) = api(p, &d.token, "GET", "/api/bypass", None);
+    assert_eq!(bp["active"], false, "{bp}");
+    assert_eq!(bp["configured"], false, "{bp}");
+    assert_eq!(bp["proxy_enabled"], false, "{bp}");
+    let (_, dns) = api(p, &d.token, "GET", "/api/dns", None);
+    assert_eq!(dns["upstream"]["type"], "system", "{dns}");
+
+    // Firewall-only mode (DNS module off) also disarms bypass.
+    let (_, mut cfg) = api(p, &d.token, "GET", "/api/config", None);
+    cfg["bypass"]["enabled"] = json!(true);
+    cfg["bypass"]["last_selected"] = json!("doh:https://cloudflare-dns.com/dns-query");
+    cfg["bypass"]["rollback"] = Value::Null;
+    cfg["bypass"]["paused_rotation"] = json!(false);
+    cfg["dns"]["upstream"] = json!({"type": "doh", "url": "https://cloudflare-dns.com/dns-query"});
+    cfg["dns"]["enabled"] = json!(true);
+    cfg["protected"] = json!(true);
+    let (status, body) = api(p, &d.token, "POST", "/api/config", Some(&cfg));
+    assert_eq!(status, 200, "{body}");
+    let (_, bp) = api(p, &d.token, "GET", "/api/bypass", None);
+    assert_eq!(bp["active"], true, "{bp}");
+    let (status, body) = api(p, &d.token, "POST", "/api/mode", Some(&json!({"mode": "firewall"})));
+    assert_eq!(status, 200, "{body}");
+    let (_, bp) = api(p, &d.token, "GET", "/api/bypass", None);
+    assert_eq!(bp["active"], false, "{bp}");
+    assert_eq!(bp["configured"], false, "{bp}");
+    let (status, _) = api(p, &d.token, "POST", "/api/bypass", Some(&json!({"enabled": "yes"})));
+    assert_eq!(status, 400);
 }
 
 // WireGuard helper tests each bind loopback ports in the 18100+ range, so

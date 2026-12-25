@@ -1,6 +1,6 @@
 # Android parity audit — Android DNS firewall reference vs Bahurupa (Linux)
 
-Status: 2026-12-25 (v0.7.1; feature parity from v0.4.0, v0.6.0 is lifecycle + Bahurupa rebrand, v0.7.1 fixes Logs/Activity consistency and mode feedback, adds strict fresh-IP rotation, per-profile public-IP probing/duplicate reporting, contacted-country heat + classic world maps, and redesigned navigation icons). Scope: feature parity tracking. Sources: this repo
+Status: 2026-12-25 (v0.7.2; feature parity from v0.4.0, v0.6.0 is lifecycle + Bahurupa rebrand, v0.7.1 fixes Logs/Activity consistency and mode feedback, adds strict fresh-IP rotation, per-profile public-IP probing/duplicate reporting, contacted-country heat + classic world maps, and redesigned navigation icons; v0.7.2 fixes Fortinet bypass armed-state accuracy, transactional activation, the profile-probe status race and adds the Windows CI release). Scope: feature parity tracking. Sources: this repo
 (`crates/`, `docs/api.md`, `PROJECT_STATUS.md`) and the Android reference project README
 (reference project README, fetched 2026-12-22). Items marked *(assumed)* are
 known app behavior not stated in that README; verify against a current build before

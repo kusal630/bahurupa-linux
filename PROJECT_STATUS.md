@@ -1,10 +1,22 @@
 # Bahurupa (Linux) — Project Status & Handoff
 
 > **Single source of truth for what is done, what is in progress, what is broken, and what remains.**
-> Update this file at the end of every work session. Last updated: **2026-12-25 (v0.7.1)**.
+> Update this file at the end of every work session. Last updated: **2026-12-25 (v0.7.2)**.
 > Repo (local): `/home/kusal/Documents/Code_Projects/projects_opencode/spectra-linux`
 > Remote: `https://github.com/kusal630/bahurupa-linux` · branch `main`
-> Package: **`v0.7.1`** built locally (`dist/bahurupa_0.7.1_amd64.deb`, Debian package name kept as `rethinkd` for seamless upgrades); GitHub releases `v0.1.0`–`v0.1.4`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.3.2`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.6.1`, `v0.6.2` preserved, never delete. Installed on the laptop: `rethinkd 0.7.1` active and enabled as a root systemd service with public-IP rotation ON (50 profiles = 30 WARP + 20 Tor credential-isolated, 24 distinct public IPs observed on SNUC, 30 min interval, duplicates honestly reported).
+> Package: **`v0.7.2`** built locally (`dist/bahurupa_0.7.2_amd64.deb`, Debian package name kept as `rethinkd` for seamless upgrades); GitHub releases `v0.1.0`–`v0.1.4`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.3.2`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.6.1`, `v0.6.2`, `v0.7.1` preserved, never delete. Installed on the laptop before v0.7.2 reinstall: `rethinkd 0.7.1` active and enabled as a root systemd service with public-IP rotation ON (50 profiles = 30 WARP + 20 Tor credential-isolated, 24 distinct public IPs observed on SNUC, 30 min interval, duplicates honestly reported).
+
+---
+
+## Latest session — v0.7.2 (2026-12-25): truthful bypass armed state + Windows CI release
+
+- **Bypass status fix**: `/api/bypass` `active` and `/api/status` `bypass.enabled` now report the effective state — saved bypass flag ON, protection ON, DNS module ON, DNS listener running, and `bypass.last_selected` matching the live `dns.upstream` (`kind:url`). New fields: `configured` (raw saved flag), `dns_listening`, `hijack_active`. The native UI labels “encrypted DNS active — hijack inactive” when firewall/hijack is not active and shows Disable whenever `configured` is true.
+- **Automatic disarming**: turning protection off, switching to firewall-only mode (DNS module off), or manually changing the DNS upstream while bypass is armed disarms bypass and stops/resumes bypass transport consistently (rotation paused for re-activation). No silent re-arm when protection is re-enabled.
+- **Transactional activation**: `POST /api/bypass {"enabled": true}` now runs the real probe/apply path instead of flipping the flag; failed activation restores the previous bypass config. `apply_selected` rolls back config + DNS/proxy runtime if restarting DNS or the proxy fails. `bypass_disable` captures pre-disable state correctly when called via `POST /api/bypass {"enabled": false}`.
+- **Flaky CI test root cause fixed**: `proxy_status()` could snapshot partial per-profile probe results while reading `profile_probe.busy = false` afterward (the v0.7.1 release workflow failed on this). Results and idle state are now published under the same lock; probe worker panics are recorded as failed probes instead of silently dropped. CI v0.7.1 Windows/macOS jobs had passed; the workflow failure was only this Linux test.
+- **Tests**: `cargo test --workspace --offline` **49 passed**, 0 warnings (new `daemon_bypass_armed_only_when_actually_active` covers stale/mismatched active state, protection-off disarm, manual upstream change, firewall-only disarm, and invalid `enabled` type). `make smoke` ok, `make deb` built 0.7.2 artifacts, desktop-file and AppStream validation pass.
+- **Legacy Python**: pre-existing uncommitted edits under `src/`, `tests/`, `bin/` remain untouched and excluded from commits.
+- **Next**: commit/push, tag `v0.7.2`, confirm GitHub release assets include Linux `.deb`/tarball/SHA256SUMS + Windows x86_64 zip + macOS tarballs; install `dist/bahurupa_0.7.2_amd64.deb` on laptop when admin approval available; verify `rethinkctl status`, bypass status honesty, and headless selftest.
 
 ---
 
@@ -112,7 +124,7 @@ Bahurupa is a production-grade **all-Rust** Linux security app for this laptop (
 4. ~~Local tunnel helper redirect loop on `RETHINK_PROXY`~~ — fixed with `proxy.exempt_cidrs` defaults + validation/tests.
 5. ~~Proxy listener/upstream port collision~~ — fixed dedicated default 18080 unless configured.
 6. Live root state drift (previously unprotected/broken upstream): currently verified protected with Cloudflare DoH; keep an eye on DNS upstream failure surfacing.
-7. `/api/bypass/disable` flips only `bypass.enabled` (documented); verify semantics match expectations.
+7. ~~`/api/bypass` reported armed from a stale flag / `disable` rescued state incorrectly~~ — fixed in v0.7.2 (effective-state `active`, automatic disarming, transactional activation, full disable path).
 8. Legacy Python edits under `src/`/`tests/` remain uncommitted user work — never include in Rust commits.
 9. Public-IP echo via proxy prefers direct HTTPS (`api.ipify.org`) through configured proxy type; rotation verification uses proxy tunnels. Documented limits.
 10. Rotation is synchronous inside maintenance loop (bounded ~20 s worst case); SIGTERM during in-flight rotation can be delayed.
