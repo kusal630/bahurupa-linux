@@ -69,6 +69,19 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.7.3" date="2026-12-26">
+      <description>
+        <p>Theme preview reliability, source-app attribution for blocked traffic, and honest bypass verification state.</p>
+        <ul>
+          <li>Configure theme previews (including true black) now stay applied across background status polls and in-flight snapshots until the daemon confirms saved settings, instead of snapping back to dark before or during save.</li>
+          <li>Statistics “Top blocked domains” and blocked Logs rows now show which application originated each blocked DNS query or blocked proxy TLS SNI/HTTP Host request using best-effort local /proc socket attribution, with an honest “Unknown app” fallback; the packaged root service grants CAP_SYS_PTRACE only for this local process lookup.</li>
+          <li>The Fortinet Bypass page no longer shows “BYPASS ARMED” with “0 / 0 reachable resolvers”: a fresh daemon session reports configured-but-unprobed status, an empty probe list shows “—” instead of zero reachability, and a failed probe no longer leaves an inactive bypass marked armed.</li>
+          <li>Local SOCKS5/Tor endpoints now receive the full loopback handshake budget (up to 12 s) during per-profile public-IP probes and rotation, avoiding false “socks5 connect reply: timed out” failures while Tor builds a fresh circuit; genuinely blocked exits still report the real error.</li>
+          <li>Public-IP rotation through a local Tor exit now automatically activates the Fortinet Bypass profile first if it is not already effective; per-profile probing and the Proxy page show a clear “Tor exit needs Fortinet Bypass active” warning when bypass is off.</li>
+          <li>Added API fields for probe-session state and per-domain application breakdowns, plus tests for theme draft persistence, blocked-domain app aggregation, socket attribution and bypass status.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.7.2" date="2026-12-25">
       <description>
         <p>Bypass state accuracy fix and official Windows x86_64 release.</p>

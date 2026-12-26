@@ -640,6 +640,11 @@ pub fn fetch_public_ip_via_proxy(
     if host.is_empty() || port == 0 {
         return Err("proxy needs host and port".into());
     }
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
     let deadline = Instant::now() + timeout;
     let mut errors = Vec::new();
     for (target, target_port, path) in PROBES {
@@ -647,7 +652,15 @@ pub fn fetch_public_ip_via_proxy(
         if remaining < Duration::from_millis(250) {
             break;
         }
-        let attempt = remaining.min(Duration::from_secs(4));
+        // A local SOCKS5 endpoint such as Tor can take several seconds to
+        // build a fresh circuit; do not cut its handshake off at the 4 s cap
+        // meant for remote/blocked WARP endpoints. Callers already bound
+        // loopback probes with a longer overall budget.
+        let attempt = if loopback {
+            remaining
+        } else {
+            remaining.min(Duration::from_secs(4))
+        };
         match http_get_via_tunnel(
             kind,
             host,
@@ -1282,6 +1295,7 @@ fn serve(
     let generation = shared.generation.load(Ordering::SeqCst);
     let _ = client.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(20)));
+    let peer = client.peer_addr().ok().map(|a| a.to_string());
     let result = (|| -> Result<(), String> {
         let (dst_ip, dst_port) = original_dst(&client)?;
         let head = peek_head(&client);
@@ -1293,7 +1307,15 @@ fn serve(
         if conf.protected {
             if let Some(host) = sni.clone().or_else(|| peek_http_host(&head)) {
                 if let Some(reason) = blocklists.check(&host) {
-                    activity.proxy_event(&format!("{host} ({reason})"), "blocked");
+                    let source = peer
+                        .as_deref()
+                        .and_then(crate::procfs::app_for_tcp_client);
+                    activity.proxy_event_with_app(
+                        &format!("{host} ({reason})"),
+                        "blocked",
+                        source.as_ref().map(|a| a.name.as_str()),
+                        source.as_ref().and_then(|a| a.uid),
+                    );
                     return Err(format!("blocked by DNS-list policy: {host} ({reason})"));
                 }
             }

@@ -218,7 +218,7 @@ fn write_system_unit(bin: &Path, config: &Path) -> Result<PathBuf, String> {
          Restart=on-failure\n\
          RestartSec=2\n\
          TimeoutStopSec=15\n\
-         CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID\n\
+         CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID\n\
          NoNewPrivileges=true\n\
          ProtectSystem=strict\n\
          ReadWritePaths=/etc/rethinkd /var/lib/rethinkd /run\n\

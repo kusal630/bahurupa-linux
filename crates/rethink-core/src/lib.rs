@@ -13,6 +13,7 @@ pub mod dns;
 pub mod firewall;
 pub mod geo;
 pub mod http_client;
+pub mod procfs;
 pub mod proxy;
 pub mod util;
 pub mod wireguard;

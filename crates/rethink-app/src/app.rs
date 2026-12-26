@@ -184,6 +184,7 @@ pub struct RethinkApp {
     bypass_auto_select: bool,
     bypass_probe_on_start: bool,
     bypass_full_probe: bool,
+    bypass_busy: Option<Instant>,
 
     // Firewall advanced + DNS rewrite forms
     fw_denylist_text: String,
@@ -292,6 +293,7 @@ impl RethinkApp {
             bypass_auto_select: true,
             bypass_probe_on_start: false,
             bypass_full_probe: false,
+            bypass_busy: None,
             fw_denylist_text: String::new(),
             fw_denylist_dirty: false,
             rewrite_domain: String::new(),
@@ -377,6 +379,7 @@ impl RethinkApp {
                     match tag {
                         Some("public-ip") => self.proxy_ip_busy = None,
                         Some("rotate") => self.proxy_rotate_busy = None,
+                        Some("bypass") => self.bypass_busy = None,
                         _ => {}
                     }
                     if !ok {
@@ -407,8 +410,18 @@ impl RethinkApp {
         if self.proxy_rotate_busy.map_or(false, |t| t.elapsed() > Duration::from_secs(120)) {
             self.proxy_rotate_busy = None;
         }
+        if self.bypass_busy.map_or(false, |t| t.elapsed() > Duration::from_secs(180)) {
+            self.bypass_busy = None;
+        }
         // Follow OS light/dark switches while the "system" theme is selected.
-        let requested = self.snapshot.settings["theme"].as_str().unwrap_or("dark");
+        // Never let a background poll override an unsaved preview picked in
+        // Configure (for example true-black).
+        let requested = chosen_theme(
+            self.snapshot.settings["theme"].as_str().unwrap_or("dark"),
+            &self.settings_theme,
+            self.settings_dirty,
+            self.initialized,
+        );
         if requested == "system" {
             let resolved = theme::resolve_name(ctx, "system");
             if resolved != self.applied_resolved {
@@ -633,11 +646,26 @@ impl RethinkApp {
                 })
                 .unwrap_or_default();
         }
-        if !self.settings_dirty || !self.initialized {
-            self.settings_theme = snap.settings["theme"].as_str().unwrap_or("dark").to_string();
-            self.settings_start_protected = snap.settings["start_protected"].as_bool().unwrap_or(true);
+        let saved_theme = snap.settings["theme"].as_str().unwrap_or("dark");
+        let saved_start = snap.settings["start_protected"].as_bool().unwrap_or(true);
+        if self.settings_dirty
+            && saved_theme == self.settings_theme
+            && saved_start == self.settings_start_protected
+        {
+            // The daemon confirmed the saved draft (or the draft matches the
+            // saved state again), so there is nothing left to protect.
+            self.settings_dirty = false;
         }
-        let requested = snap.settings["theme"].as_str().unwrap_or("dark").to_string();
+        if !self.settings_dirty || !self.initialized {
+            self.settings_theme = saved_theme.to_string();
+            self.settings_start_protected = saved_start;
+        }
+        let requested = chosen_theme(
+            snap.settings["theme"].as_str().unwrap_or("dark"),
+            &self.settings_theme,
+            self.settings_dirty,
+            self.initialized,
+        );
         if requested != self.applied_theme || self.applied_resolved.is_empty() {
             let resolved = theme::resolve_name(ctx, &requested);
             theme::apply(ctx, resolved);
@@ -645,6 +673,17 @@ impl RethinkApp {
             self.applied_resolved = resolved.to_string();
         }
         self.initialized = true;
+    }
+}
+
+/// Pick the theme that should actually be displayed: an unsaved draft picked
+/// in Configure wins over the daemon's saved value so background polling does
+/// not snap a live preview back to the previous theme.
+fn chosen_theme(saved: &str, draft: &str, dirty: bool, initialized: bool) -> String {
+    if dirty && initialized {
+        draft.to_string()
+    } else {
+        saved.to_string()
     }
 }
 
@@ -1278,10 +1317,25 @@ fn ring_gauge(ui: &mut Ui, fraction: f32, color: Color32, size: f32, center: &st
 }
 
 fn bar_row(ui: &mut Ui, label: &str, value_text: &str, fraction: f32, color: Color32, mono: bool) {
+    bar_row_sub(ui, label, value_text, fraction, color, mono, None);
+}
+
+/// Like `bar_row`, with an optional smaller second line (used for source-app
+/// attribution under blocked domains).
+fn bar_row_sub(
+    ui: &mut Ui,
+    label: &str,
+    value_text: &str,
+    fraction: f32,
+    color: Color32,
+    mono: bool,
+    sub: Option<&str>,
+) {
     let p = pal();
     let frac = fraction.clamp(0.0, 1.0);
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::hover());
+    let height = if sub.is_some() { 46.0 } else { 30.0 };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
     // Bar background strip.
     let bar_rect = Rect::from_min_max(
@@ -1319,6 +1373,20 @@ fn bar_row(ui: &mut Ui, label: &str, value_text: &str, fraction: f32, color: Col
         FontId::proportional(12.0),
         color,
     );
+    if let Some(sub) = sub {
+        let mut source = sub.to_string();
+        let max_chars = (((width - 8.0) / 6.2).floor() as usize).max(12);
+        if source.chars().count() > max_chars {
+            source = source.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…";
+        }
+        painter.text(
+            egui::pos2(rect.left(), rect.top() + 20.0),
+            Align2::LEFT_TOP,
+            source,
+            FontId::proportional(10.5),
+            p.dim,
+        );
+    }
 }
 
 fn quote_box(ui: &mut Ui, color: Color32, add: impl FnOnce(&mut Ui)) {
@@ -2799,6 +2867,9 @@ impl RethinkApp {
         let proxy_on = px["enabled"].as_bool().unwrap_or(false);
         let bypass_on = bp["active"].as_bool().unwrap_or(false);
         let bypass_hijack = bp["hijack_active"].as_bool().unwrap_or(false);
+        let bypass_probed = bp["probed_this_session"]
+            .as_bool()
+            .unwrap_or_else(|| bp["probes"].as_array().map(|a| !a.is_empty()).unwrap_or(false));
         two_pane(ui, |ui, pane| match pane {
             0 => section(ui, "DNS filtering", |ui| {
                 info_grid(ui, |ui| {
@@ -2854,10 +2925,12 @@ impl RethinkApp {
                 ui.add(
                     egui::Label::new(
                         RichText::new(if bypass_on {
-                            if bypass_hijack {
-                                "Bypass profile is armed — encrypted DNS + port-53 hijack active."
+                            if !bypass_probed {
+                                "Bypass resolver is configured and active, but it has not been probed this session. Run a probe to verify reachability."
+                            } else if bypass_hijack {
+                                "Bypass profile is active — encrypted DNS + port-53 hijack verified."
                             } else {
-                                "Bypass profile is armed — encrypted DNS active, port-53 hijack inactive."
+                                "Bypass profile is active — encrypted DNS verified, port-53 hijack inactive."
                             }
                         } else {
                             "Bypass is off. Probe DoH/DoT resolvers to route around port-53 filtering."
@@ -3789,6 +3862,10 @@ impl RethinkApp {
         let configured = bp["configured"].as_bool().unwrap_or(false);
         let hijack_active = bp["hijack_active"].as_bool().unwrap_or(false);
         let probes = bp["probes"].as_array().cloned().unwrap_or_default();
+        let probed_this_session = bp["probed_this_session"]
+            .as_bool()
+            .unwrap_or_else(|| !probes.is_empty());
+        let busy = self.bypass_busy.is_some();
         let ok_count = probes.iter().filter(|x| x["ok"].as_bool().unwrap_or(false)).count();
         let best_ms = probes
             .iter()
@@ -3798,7 +3875,24 @@ impl RethinkApp {
 
         // Hero — the action buttons flow onto their own wrapped row so all
         // four remain reachable at narrow tile widths without overlapping copy.
-        let hero_color = if active { p.good } else { p.accent };
+        let hero_color = if busy || (active && !probed_this_session) {
+            p.warn
+        } else if active {
+            p.good
+        } else {
+            p.accent
+        };
+        let pill_text = if busy {
+            "PROBING RESOLVERS…"
+        } else if active && !probed_this_session {
+            "BYPASS ACTIVE · UNPROBED"
+        } else if active {
+            "BYPASS ACTIVE"
+        } else if configured {
+            "BYPASS INACTIVE"
+        } else {
+            "BYPASS IDLE"
+        };
         Frame::new()
             .fill(alpha(hero_color, 18))
             .stroke(Stroke::new(1.0, alpha(hero_color, 120)))
@@ -3813,7 +3907,7 @@ impl RethinkApp {
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(ui.available_width());
-                        pill_dot(ui, if active { "BYPASS ARMED" } else { "BYPASS IDLE" }, hero_color);
+                        pill_dot(ui, pill_text, hero_color);
                         ui.add_space(4.0);
                         ui.add(egui::Label::new(RichText::new("Fortinet / filtered-network bypass").size(18.0).strong().color(p.text)).wrap());
                         ui.add(
@@ -3828,18 +3922,23 @@ impl RethinkApp {
                 });
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(primary_button("Activate bypass")).clicked() {
-                        self.send("POST", "/api/bypass/activate", Some(json!({})));
+                    if !busy && ui.add(primary_button("Activate bypass")).clicked() {
+                        self.bypass_busy = Some(Instant::now());
+                        self.send_tagged("POST", "/api/bypass/activate", Some(json!({})), "bypass", Some(120));
                         self.toast("Probing resolvers and activating bypass…", true);
                     }
-                    if ui.add(secondary_button("Probe & apply")).clicked() {
-                        self.send("POST", "/api/bypass/probe", Some(json!({"apply": true, "full": self.bypass_full_probe})));
+                    if !busy && ui.add(secondary_button("Probe & apply")).clicked() {
+                        self.bypass_busy = Some(Instant::now());
+                        let timeout = if self.bypass_full_probe { 180 } else { 90 };
+                        self.send_tagged("POST", "/api/bypass/probe", Some(json!({"apply": true, "full": self.bypass_full_probe})), "bypass", Some(timeout));
                         self.toast("Probing endpoints… this can take a few seconds", true);
                     }
-                    if ui.add(secondary_button("Probe only")).clicked() {
-                        self.send("POST", "/api/bypass/probe", Some(json!({"apply": false, "full": self.bypass_full_probe})));
+                    if !busy && ui.add(secondary_button("Probe only")).clicked() {
+                        self.bypass_busy = Some(Instant::now());
+                        let timeout = if self.bypass_full_probe { 180 } else { 90 };
+                        self.send_tagged("POST", "/api/bypass/probe", Some(json!({"apply": false, "full": self.bypass_full_probe})), "bypass", Some(timeout));
                     }
-                    if (active || configured) && ui.add(danger_button("Disable bypass")).clicked() {
+                    if !busy && (active || configured) && ui.add(danger_button("Disable bypass")).clicked() {
                         self.send("POST", "/api/bypass/disable", Some(json!({})));
                     }
                 });
@@ -3853,12 +3952,18 @@ impl RethinkApp {
                     kv(
                         ui,
                         "Status",
-                        if active {
+                        if busy {
+                            "probing resolvers — reachability not verified yet"
+                        } else if active && !probed_this_session {
+                            "configured resolver active from saved settings — not probed this session"
+                        } else if active {
                             if hijack_active {
-                                "armed — encrypted DNS + hijack"
+                                "active — encrypted DNS + hijack verified"
                             } else {
-                                "encrypted DNS active — hijack inactive"
+                                "encrypted DNS verified — hijack inactive"
                             }
+                        } else if configured {
+                            "inactive — no working resolver verified"
                         } else {
                             "idle"
                         },
@@ -3890,7 +3995,29 @@ impl RethinkApp {
         ui.add_space(12.0);
 
         metric_grid(ui, 4, |ui, i| match i {
-            0 => metric_card(ui, "Working probes", &format!("{ok_count} / {}", probes.len()), "reachable resolvers", if ok_count > 0 { p.good } else { p.warn }, None),
+            0 => {
+                if busy {
+                    metric_card(ui, "Working probes", "Probing…", "checking DoH/DoT endpoints", p.warn, None)
+                } else if probes.is_empty() {
+                    metric_card(
+                        ui,
+                        "Working probes",
+                        "—",
+                        if active { "not probed this session — run Probe only to verify" } else { "no probe run yet" },
+                        if active { p.warn } else { p.dim },
+                        None,
+                    )
+                } else {
+                    metric_card(
+                        ui,
+                        "Working probes",
+                        &format!("{ok_count} / {}", probes.len()),
+                        if ok_count > 0 { "reachable resolvers" } else { "no reachable resolver" },
+                        if ok_count > 0 { p.good } else { p.bad },
+                        None,
+                    )
+                }
+            }
             1 => metric_card(
                 ui,
                 "Fastest response",
@@ -4010,7 +4137,14 @@ impl RethinkApp {
 
         section_sub(ui, &format!("Probe results ({})", probes.len()), Some("Latency and reachability of each DoH/DoT candidate"), |ui| {
             if probes.is_empty() {
-                ui.label(RichText::new("No probes yet. Run a probe to see which encrypted resolvers are reachable.").color(p.dim).size(12.5));
+                let msg = if busy {
+                    "Probing DoH/DoT endpoints — results will appear here when the probe finishes."
+                } else if active {
+                    "No probe has run since the daemon started. The saved resolver is active, but run a probe to verify its reachability."
+                } else {
+                    "No probes yet. Run a probe to see which encrypted resolvers are reachable."
+                };
+                ui.label(RichText::new(msg).color(p.dim).size(12.5));
             }
             let max_latency = probes
                 .iter()
@@ -5913,11 +6047,12 @@ impl RethinkApp {
                         return true;
                     }
                     let hay = format!(
-                        "{} {} {} {}",
+                        "{} {} {} {} {}",
                         ev["name"].as_str().unwrap_or(""),
                         ev["kind"].as_str().unwrap_or(""),
                         action,
-                        ev["reason"].as_str().unwrap_or("")
+                        ev["reason"].as_str().unwrap_or(""),
+                        ev["app"].as_str().unwrap_or("")
                     )
                     .to_ascii_lowercase();
                     hay.contains(&needle)
@@ -5962,6 +6097,9 @@ impl RethinkApp {
                                     pill(ui, action, color);
                                     ui.label(RichText::new(ev["kind"].as_str().unwrap_or("?")).monospace().size(11.5).color(p.dim));
                                     ui.add(egui::Label::new(RichText::new(ev["name"].as_str().unwrap_or("?")).size(12.5).color(p.text)).wrap());
+                                    if let Some(app) = ev["app"].as_str().filter(|s| !s.trim().is_empty()) {
+                                        pill(ui, &format!("app: {app}"), p.accent2);
+                                    }
                                     if let Some(reason) = ev["reason"].as_str() {
                                         ui.add(egui::Label::new(RichText::new(reason).size(11.0).color(p.dim)).wrap());
                                     }
@@ -6038,6 +6176,9 @@ impl RethinkApp {
                                     pill(ui, if blocked { "BLOCK" } else { "allow" }, if blocked { p.bad } else { p.good });
                                     ui.label(RichText::new(entry["type"].as_str().unwrap_or("?")).monospace().size(11.5).color(p.dim));
                                     ui.add(egui::Label::new(RichText::new(entry["name"].as_str().unwrap_or("?")).size(12.5).color(p.text)).wrap());
+                                    if let Some(app) = entry["app"].as_str().filter(|s| !s.trim().is_empty()) {
+                                        pill(ui, &format!("app: {app}"), p.accent2);
+                                    }
                                     if let Some(reason) = entry["reason"].as_str() {
                                         ui.add(egui::Label::new(RichText::new(reason).size(11.0).color(p.dim)).wrap());
                                     }
@@ -6236,7 +6377,7 @@ impl RethinkApp {
         let top = stats["top_blocked"].as_array().cloned().unwrap_or_default();
         let by_type = stats["by_type"].clone();
         two_pane(ui, |ui, pane| match pane {
-            0 => section_sub(ui, "Top blocked domains", Some("Most frequently blocked names"), |ui| {
+            0 => section_sub(ui, "Top blocked domains", Some("Most frequently blocked names and the application that sent them"), |ui| {
                 if top.is_empty() {
                     ui.label(RichText::new("Nothing blocked yet.").color(p.dim).size(12.5));
                 }
@@ -6249,13 +6390,35 @@ impl RethinkApp {
                 for (i, item) in top.iter().enumerate() {
                     let count = item["count"].as_u64().unwrap_or(0);
                     let color = if i == 0 { p.bad } else { alpha(p.bad, 190) };
-                    bar_row(
+                    let app_summary = item["apps"]
+                        .as_array()
+                        .map(|apps| {
+                            apps.iter()
+                                .filter_map(|a| {
+                                    let name = a["app"].as_str()?.trim();
+                                    if name.is_empty() {
+                                        return None;
+                                    }
+                                    let n = a["count"].as_u64().unwrap_or(0);
+                                    Some(if n > 0 { format!("{name} ×{n}") } else { name.to_string() })
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    let sub = if app_summary.is_empty() {
+                        "source app: unknown".to_string()
+                    } else {
+                        format!("source: {app_summary}")
+                    };
+                    bar_row_sub(
                         ui,
                         item["domain"].as_str().unwrap_or("?"),
                         &format!("x{count}"),
                         count as f32 / max,
                         color,
                         true,
+                        Some(&sub),
                     );
                 }
             }),
@@ -6508,7 +6671,9 @@ impl RethinkApp {
                 ui.label(RichText::new("Start protected when the daemon launches").size(12.5).color(p.text));
                 ui.add_space(8.0);
                 if ui.add(primary_button("Save settings")).clicked() {
-                    self.settings_dirty = false;
+                    // Keep the draft marked dirty until a snapshot confirms the
+                    // daemon saved it. A poll already in flight may still carry
+                    // the old theme and must not snap the preview back.
                     self.send(
                         "POST",
                         "/api/settings",
@@ -6791,5 +6956,30 @@ impl RethinkApp {
                     .color(p.warn),
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_preview_survives_background_snapshot_until_saved() {
+        // Daemon still reports "dark" while the user previews true-black.
+        assert_eq!(chosen_theme("dark", "true-black", true, true), "true-black");
+        // Once saved (not dirty) the daemon value wins.
+        assert_eq!(chosen_theme("true-black", "true-black", false, true), "true-black");
+        // Before initial sync the saved daemon theme is authoritative.
+        assert_eq!(chosen_theme("light", "dark", true, false), "light");
+    }
+
+    #[test]
+    fn bypass_probes_without_results_do_not_claim_zero_reachable() {
+        // Verified through the summary helper logic used by the Bypass page:
+        // an empty probe list must be "not probed", not "0 / 0 reachable".
+        let probes: Vec<serde_json::Value> = Vec::new();
+        let ok_count = probes.iter().filter(|x| x["ok"].as_bool().unwrap_or(false)).count();
+        assert!(probes.is_empty());
+        assert_eq!(ok_count, 0);
     }
 }

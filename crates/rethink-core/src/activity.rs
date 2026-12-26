@@ -21,6 +21,8 @@ struct Inner {
     hours: BTreeMap<i64, (u64, u64)>,
     by_type: BTreeMap<String, u64>,
     top_blocked: HashMap<String, u64>,
+    /// Per blocked domain: counts grouped by originating application.
+    top_blocked_apps: HashMap<String, HashMap<String, u64>>,
     queries: u64,
     blocked: u64,
     dropped_packets: u64,
@@ -41,20 +43,30 @@ impl Activity {
     }
 
     pub fn dns_query(&self, name: &str, qtype: &str, client: &str, blocked: bool, reason: Option<&str>) {
+        self.dns_query_with_app(name, qtype, client, blocked, reason, None, None);
+    }
+
+    /// Record a DNS query together with the best-effort originating process
+    /// (name and uid) so Statistics can show which app sent each blocked
+    /// domain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dns_query_with_app(
+        &self,
+        name: &str,
+        qtype: &str,
+        client: &str,
+        blocked: bool,
+        reason: Option<&str>,
+        app: Option<&str>,
+        uid: Option<u32>,
+    ) {
         let now = now_secs();
         let mut g = self.inner.lock().unwrap();
         g.queries += 1;
         *g.by_type.entry(qtype.to_string()).or_insert(0) += 1;
         if blocked {
             g.blocked += 1;
-            let key = if name.chars().count() > 90 {
-                let mut s: String = name.chars().take(87).collect();
-                s.push('…');
-                s
-            } else {
-                name.to_string()
-            };
-            *g.top_blocked.entry(key).or_insert(0) += 1;
+            record_blocked_domain(&mut g, name, app);
         }
         let minute = now - now % 60;
         if let Some(last) = g.buckets.back_mut() {
@@ -87,7 +99,7 @@ impl Activity {
         }
         let entry = json!({
             "t": now, "name": name, "type": qtype, "blocked": blocked,
-            "reason": reason, "client": client
+            "reason": reason, "client": client, "app": app, "uid": uid
         });
         g.log.push_front(entry.clone());
         while g.log.len() > self.log_size {
@@ -102,7 +114,7 @@ impl Activity {
         let event = json!({
             "t": now, "kind": "dns", "name": name,
             "action": if blocked { "blocked" } else { "allowed" },
-            "reason": reason, "uid": Value::Null, "app": Value::Null
+            "reason": reason, "uid": uid, "app": app
         });
         if blocked {
             g.blocked_events.push_front(event.clone());
@@ -138,15 +150,38 @@ impl Activity {
     }
 
     pub fn proxy_event(&self, endpoint: &str, action: &str) {
+        self.proxy_event_with_app(endpoint, action, None, None);
+    }
+
+    pub fn proxy_event_with_app(
+        &self,
+        endpoint: &str,
+        action: &str,
+        app: Option<&str>,
+        uid: Option<u32>,
+    ) {
         let now = now_secs();
         let mut g = self.inner.lock().unwrap();
         if action == "relayed" {
             g.relayed += 1;
         }
+        if action == "blocked" {
+            // Include proxy-blocked hosts in the Statistics "Top blocked
+            // domains" list with the originating application. Strip the
+            // trailing " (reason)" suffix used by the event label.
+            let host = endpoint
+                .split(" (")
+                .next()
+                .unwrap_or(endpoint)
+                .trim();
+            if !host.is_empty() {
+                record_blocked_domain(&mut g, host, app);
+            }
+        }
         let event = json!({
             "t": now, "kind": "proxy", "name": endpoint, "action": action,
             "reason": if action == "blocked" { Some("blocklist") } else { None },
-            "uid": Value::Null, "app": Value::Null
+            "uid": uid, "app": app
         });
         if action == "blocked" {
             g.blocked_events.push_front(event.clone());
@@ -231,7 +266,21 @@ impl Activity {
         let top_blocked: Vec<Value> = top
             .into_iter()
             .take(10)
-            .map(|(d, c)| json!({"domain": d, "count": c}))
+            .map(|(d, c)| {
+                let apps: Vec<Value> = g
+                    .top_blocked_apps
+                    .get(d)
+                    .map(|m| {
+                        let mut v: Vec<(&String, &u64)> = m.iter().collect();
+                        v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+                        v.into_iter()
+                            .take(5)
+                            .map(|(app, n)| json!({"app": app, "count": n}))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                json!({"domain": d, "count": c, "apps": apps})
+            })
             .collect();
         let mut types: Vec<(&String, &u64)> = g.by_type.iter().collect();
         types.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
@@ -250,4 +299,26 @@ impl Activity {
             "by_type": Value::Object(by_type), "last_hour": last_hour
         })
     }
+}
+
+/// Aggregate one blocked domain and its originating application. Shared by
+/// blocked DNS queries and proxy blocklist rejects.
+fn record_blocked_domain(g: &mut Inner, name: &str, app: Option<&str>) {
+    let key = if name.chars().count() > 90 {
+        let mut s: String = name.chars().take(87).collect();
+        s.push('…');
+        s
+    } else {
+        name.to_string()
+    };
+    *g.top_blocked.entry(key.clone()).or_insert(0) += 1;
+    let source = app
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .unwrap_or("Unknown app");
+    *g.top_blocked_apps
+        .entry(key)
+        .or_default()
+        .entry(source.to_string())
+        .or_insert(0) += 1;
 }

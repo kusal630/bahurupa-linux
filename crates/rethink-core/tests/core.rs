@@ -167,6 +167,45 @@ fn activity_log_caps_and_counts() {
 }
 
 #[test]
+fn activity_attributes_blocked_domains_to_source_apps() {
+    let act = Activity::new(50);
+    act.dns_query_with_app("tracker.test", "A", "127.0.0.1:40000", true, Some("adult"), Some("firefox"), Some(1000));
+    act.dns_query_with_app("tracker.test", "AAAA", "127.0.0.1:40001", true, Some("adult"), Some("firefox"), Some(1000));
+    act.dns_query_with_app("tracker.test", "A", "127.0.0.1:40002", true, Some("adult"), Some("curl"), Some(1000));
+    act.dns_query_with_app("other.test", "A", "127.0.0.1:40003", true, Some("adult"), None, None);
+    act.proxy_event_with_app("tracker.test (adult)", "blocked", Some("chrome"), Some(1000));
+
+    let log = act.blocked_log(10);
+    assert!(log.iter().any(|e| e["name"] == "tracker.test" && e["app"] == "firefox" && e["uid"] == 1000));
+    let events = act.blocked_events(10);
+    assert!(events.iter().any(|e| e["kind"] == "dns" && e["app"] == "firefox"));
+    assert!(events.iter().any(|e| e["kind"] == "proxy" && e["app"] == "chrome"));
+
+    let stats = act.dns_stats();
+    let tracker = stats["top_blocked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["domain"] == "tracker.test")
+        .unwrap();
+    let apps = tracker["apps"].as_array().unwrap();
+    assert!(apps.iter().any(|a| a["app"] == "firefox" && a["count"] == 2), "{tracker}");
+    assert!(apps.iter().any(|a| a["app"] == "curl" && a["count"] == 1), "{tracker}");
+    assert!(apps.iter().any(|a| a["app"] == "chrome" && a["count"] == 1), "{tracker}");
+    let other = stats["top_blocked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["domain"] == "other.test")
+        .unwrap();
+    assert!(other["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["app"] == "Unknown app" && a["count"] == 1), "{other}");
+}
+
+#[test]
 fn dns_wire_query_and_block_replies() {
     let q = build_query(0x2222, "blocked.test", 1);
     let parsed = parse_query(&q).unwrap();

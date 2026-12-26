@@ -1,15 +1,29 @@
 //! End-to-end tests for the dry-run daemon + HTTP API + DNS server.
 
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// Reserve a loopback port for one test daemon/listener. Tests run in
+/// parallel in this binary, and the OS may hand the same ephemeral port to a
+/// second `bind(:0)` right after the first listener is dropped; remember every
+/// issued port so two tests never receive the same one.
 fn free_port() -> u16 {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.local_addr().unwrap().port()
+    static ISSUED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let issued = ISSUED.get_or_init(|| Mutex::new(HashSet::new()));
+    loop {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut set = issued.lock().unwrap_or_else(|e| e.into_inner());
+        if set.insert(port) {
+            return port;
+        }
+    }
 }
 
 /// Run the daemon expecting it to exit (startup failure / duplicate instance).
@@ -460,7 +474,7 @@ fn daemon_api_end_to_end() {
     let (status, s) = api(p, &d.token, "GET", "/api/status", None);
     assert_eq!(status, 200);
     assert_eq!(s["authed"], true);
-    assert_eq!(s["version"], "0.7.2");
+    assert_eq!(s["version"], "0.7.3");
     assert_eq!(s["protected"], true);
     assert_eq!(s["mode"], "both");
     assert_eq!(s["firewall"]["dry_run"], true);
@@ -569,6 +583,22 @@ fn daemon_api_end_to_end() {
     assert!(stats["blocked"].as_u64().unwrap() >= 1);
     assert_eq!(stats["series"].as_array().unwrap().len(), 60);
     assert_eq!(stats["hourly"].as_array().unwrap().len(), 24);
+    let blocked_top = stats["top_blocked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["domain"] == "blocked.test")
+        .expect("blocked.test in top blocked");
+    let blocked_apps = blocked_top["apps"].as_array().unwrap();
+    assert!(!blocked_apps.is_empty(), "{blocked_top}");
+    if cfg!(target_os = "linux") {
+        assert!(
+            blocked_apps
+                .iter()
+                .any(|a| a["app"].as_str().map(|s| s != "Unknown app").unwrap_or(false)),
+            "expected source-app attribution on Linux: {blocked_top}"
+        );
+    }
     let (_, act) = api(p, &d.token, "GET", "/api/activity?limit=5", None);
     assert!(!act["events"].as_array().unwrap().is_empty());
     assert!(act["blocked_events"]
@@ -725,7 +755,7 @@ fn daemon_api_end_to_end() {
 
     // --- settings ---
     let (_, settings) = api(p, &d.token, "GET", "/api/settings", None);
-    assert_eq!(settings["version"], "0.7.2");
+    assert_eq!(settings["version"], "0.7.3");
     assert_eq!(settings["dry_run"], true);
     assert_eq!(settings["token_hint"].as_str().unwrap().len(), 8);
     assert_eq!(api(p, &d.token, "POST", "/api/settings", Some(&json!({"listen": "127.0.0.1:9"}))).0, 400);
@@ -1741,6 +1771,10 @@ fn daemon_bypass_armed_only_when_actually_active() {
     assert_eq!(bp["configured"], true, "{bp}");
     assert_eq!(bp["dns_listening"], true, "{bp}");
     assert_eq!(bp["hijack_active"], true, "{bp}");
+    // A freshly started daemon has no probe results yet; the UI must show
+    // "unprobed" rather than claiming 0 reachable resolvers.
+    assert_eq!(bp["probed_this_session"], false, "{bp}");
+    assert!(bp["probes"].as_array().unwrap().is_empty(), "{bp}");
 
     // Stale flag whose selected resolver is not the active upstream must not
     // report as armed.

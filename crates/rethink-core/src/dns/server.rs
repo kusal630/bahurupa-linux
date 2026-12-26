@@ -205,7 +205,7 @@ fn worker_loop(
         let Some(job) = job else { break };
         match job {
             Job::Udp(data, addr, sock) => {
-                if let Some(reply) = handle_query(&data, &format!("{}:{}", addr.ip(), addr.port()), &upstream, &hooks, &block_mode) {
+                if let Some(reply) = handle_query(&data, &addr.to_string(), &upstream, &hooks, &block_mode) {
                     let _ = sock.send_to(&reply, addr);
                 }
             }
@@ -222,7 +222,7 @@ fn worker_loop(
                     continue;
                 }
                 if let Some(reply) =
-                    handle_query(&query, &format!("{}:{}", addr.ip(), addr.port()), &upstream, &hooks, &block_mode)
+                    handle_query(&query, &addr.to_string(), &upstream, &hooks, &block_mode)
                 {
                     let mut frame = Vec::with_capacity(2 + reply.len());
                     frame.extend_from_slice(&(reply.len() as u16).to_be_bytes());

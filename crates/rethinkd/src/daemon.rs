@@ -373,7 +373,23 @@ impl Daemon {
         let on_query_act = activity.clone();
         let on_query: rethink_core::dns::server::QueryHook =
             Arc::new(move |name: &str, qtype: u16, client: &str, blocked: bool, reason: Option<&str>| {
-                on_query_act.dns_query(name, &qtype_name(qtype), client, blocked, reason);
+                // Only resolve the originating process for blocked queries:
+                // attribution scans /proc and block events are far rarer than
+                // normal traffic, so allowed lookups stay zero-overhead.
+                let source = if blocked {
+                    rethink_core::procfs::app_for_client(client)
+                } else {
+                    None
+                };
+                on_query_act.dns_query_with_app(
+                    name,
+                    &qtype_name(qtype),
+                    client,
+                    blocked,
+                    reason,
+                    source.as_ref().map(|a| a.name.as_str()),
+                    source.as_ref().and_then(|a| a.uid),
+                );
             });
         let on_answers_geo = geo.clone();
         let on_answers: rethink_core::dns::server::AnswersHook =
@@ -1332,6 +1348,7 @@ impl Daemon {
                                         // profiles stuck as "unchecked".
                                         let result = std::panic::catch_unwind(
                                             std::panic::AssertUnwindSafe(|| {
+                                                d.tor_bypass_guard(&p, false)?;
                                                 d.ensure_wireguard_profile(&p)?;
                                                 fetch_public_ip_via_proxy(
                                                     &p.kind,
@@ -1339,7 +1356,11 @@ impl Daemon {
                                                     p.port,
                                                     &p.username,
                                                     &p.password,
-                                                    Duration::from_secs(8),
+                                                    if is_loopback_proxy_host(&p.host) {
+                                                        Duration::from_secs(12)
+                                                    } else {
+                                                        Duration::from_secs(8)
+                                                    },
                                                 )
                                             }),
                                         )
@@ -1824,6 +1845,9 @@ impl Daemon {
         if previous_ip.is_none() {
             if conf.proxy.enabled && !conf.proxy.host.is_empty() && conf.proxy.port != 0 {
                 if let Some(anchor_p) = &anchor_profile {
+                    if let Err(err) = self.tor_bypass_guard(anchor_p, true) {
+                        failed_endpoints.insert(profile_endpoint_key(anchor_p), err);
+                    }
                     if let Err(err) = self.ensure_wireguard_profile(anchor_p) {
                         eprintln!("wireguard: {err}");
                     }
@@ -1905,6 +1929,22 @@ impl Daemon {
             let p = &profiles[idx];
             let endpoint = format!("{}://{}:{}", p.kind, p.host, p.port);
             let endpoint_key = profile_endpoint_key(p);
+            if let Err(err) = self.tor_bypass_guard(p, true) {
+                last_err = err.clone();
+                failed_endpoints.insert(endpoint_key.clone(), err.clone());
+                attempts.push(json!({
+                    "index": idx,
+                    "profile": p.name,
+                    "endpoint": endpoint,
+                    "ok": false,
+                    "ip": Value::Null,
+                    "same_ip": false,
+                    "cooldown": false,
+                    "elapsed_ms": 0,
+                    "error": err
+                }));
+                continue;
+            }
             // Profiles in the pool reuse cooldown are probed: on filtered Wi-Fi
             // a WARP tunnel's public IP can change at any time, so an old
             // profile may now expose a fresh exit. If it still returns a
@@ -1961,7 +2001,7 @@ impl Daemon {
             // circuit/handshake; give them a longer per-candidate budget than
             // direct WARP exits so transient slow handshakes are not errors.
             let per_candidate = if is_loopback_proxy_host(&p.host) {
-                Duration::from_secs(8)
+                Duration::from_secs(12)
             } else {
                 Duration::from_secs(4)
             };
@@ -3054,7 +3094,7 @@ impl Daemon {
                 "last_error": pstatus.get("last_error").cloned().unwrap_or(Value::Null)
             },
             "bypass": {
-                "enabled": Self::bypass_effective_active(&conf, self.dns.lock().unwrap().is_some()),
+                "enabled": self.bypass_effective_active(&conf, self.dns.lock().unwrap().is_some()),
                 "configured": conf.bypass.enabled,
                 "provider": conf.bypass.provider,
                 "prefer": conf.bypass.prefer,
@@ -3075,7 +3115,7 @@ impl Daemon {
     /// module are enabled, and the DNS listener is actually running. This keeps
     /// the UI/API from reporting "BYPASS ARMED" for a stale flag after toggling
     /// protection/DNS off, changing the upstream, or a failed activation.
-    fn bypass_effective_active(conf: &ConfigData, dns_running: bool) -> bool {
+    fn bypass_effective_active(&self, conf: &ConfigData, dns_running: bool) -> bool {
         if !conf.bypass.enabled || !conf.protected || !conf.dns.enabled || !dns_running {
             return false;
         }
@@ -3088,7 +3128,55 @@ impl Daemon {
             conf.dns.upstream.kind.trim(),
             conf.dns.upstream.url.trim()
         );
-        selected == current
+        if selected != current {
+            return false;
+        }
+        // If this daemon session actually ran a probe and found no working
+        // endpoint, do not report the profile as armed even though the saved
+        // flag/upstream still match: that is exactly the "armed but 0/N
+        // reachable resolvers" misleading state. A restart with no probe yet
+        // is reported with a separate unverified flag in bypass_status().
+        if let Some((probes, selected, _, _)) = self.bypass.last_report() {
+            if !probes.is_empty() && selected.is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Tor loopback proxies only work while the Fortinet Bypass profile is
+    /// effectively active on filtered networks. Rotation may auto-activate it
+    /// before probing/changing the public IP through Tor; background per-profile
+    /// probes report a clear warning instead so they never silently reconfigure
+    /// the system just by opening the Proxy page.
+    fn tor_bypass_guard(&self, profile: &ProxyProfile, auto_activate: bool) -> Result<(), String> {
+        if !is_tor_profile(profile) {
+            return Ok(());
+        }
+        let conf = self.cfg.snapshot();
+        let running = self.dns.lock().unwrap().is_some();
+        if self.bypass_effective_active(&conf, running) {
+            return Ok(());
+        }
+        if !auto_activate {
+            return Err(
+                "Tor exit needs Fortinet Bypass active (encrypted DNS + port-53 hijack); turn on Bypass before probing or rotating through Tor".into(),
+            );
+        }
+        match self.bypass_activate() {
+            Ok(_) => {
+                let conf = self.cfg.snapshot();
+                let running = self.dns.lock().unwrap().is_some();
+                if self.bypass_effective_active(&conf, running) {
+                    Ok(())
+                } else {
+                    Err("Tor exit needs Fortinet Bypass active, but automatic activation did not become effective".into())
+                }
+            }
+            Err(err) => Err(format!(
+                "Tor exit needs Fortinet Bypass active; automatic bypass activation failed: {err}"
+            )),
+        }
     }
 
     fn apply_selected(&self, selected: &ProbeResult) -> Result<(), String> {
@@ -3170,12 +3258,18 @@ impl Daemon {
     pub fn bypass_status(&self) -> Value {
         let conf = self.cfg.snapshot();
         let dns_running = self.dns.lock().unwrap().is_some();
-        let active = Self::bypass_effective_active(&conf, dns_running);
+        let active = self.bypass_effective_active(&conf, dns_running);
         let hijack_active = conf.dns.hijack && conf.protected && conf.firewall.enabled;
+        let probed_this_session = self
+            .bypass
+            .last_report()
+            .map(|(probes, _, _, _)| !probes.is_empty())
+            .unwrap_or(false);
         let mut value = self.bypass.status(&conf.bypass);
         if let Some(obj) = value.as_object_mut() {
             obj.insert("active".into(), json!(active));
             obj.insert("configured".into(), json!(conf.bypass.enabled));
+            obj.insert("probed_this_session".into(), json!(probed_this_session));
             obj.insert("dns_listening".into(), json!(dns_running));
             obj.insert("hijack_active".into(), json!(hijack_active));
             obj.insert("dns_upstream".into(), json!(conf.dns.upstream));
@@ -3458,6 +3552,22 @@ fn endpoint_key_for(kind: &str, host: &str, port: u16) -> String {
         host.to_ascii_lowercase(),
         port
     )
+}
+
+/// True for saved local Tor SOCKS5 exits. Such exits need the Fortinet Bypass
+/// transport (encrypted DNS + hijack/proxy lifecycle) so Tor can reach relays
+/// on filtered Wi-Fi; without it Tor only returns transport timeouts.
+fn is_tor_profile(profile: &ProxyProfile) -> bool {
+    if !is_loopback_proxy_host(&profile.host) {
+        return false;
+    }
+    let name = profile.name.to_ascii_lowercase();
+    let user = profile.username.to_ascii_lowercase();
+    profile.port == 9050
+        || profile.port == 9150
+        || name.starts_with("tor")
+        || name.contains("tor-")
+        || user.starts_with("tor")
 }
 
 /// True when a proxy endpoint is on the local loopback interface (for example
@@ -3756,6 +3866,29 @@ mod rotation_scheduler_tests {
         assert_eq!(daemon.cfg.snapshot().proxy.rotation.last_at, 0);
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn identifies_local_tor_profiles() {
+        let mut p = ProxyProfile {
+            name: "Tor-01".into(),
+            kind: "socks5".into(),
+            host: "127.0.0.1".into(),
+            port: 9050,
+            username: "tor01".into(),
+            password: "x".into(),
+            ..Default::default()
+        };
+        assert!(is_tor_profile(&p));
+        p.port = 18081;
+        assert!(is_tor_profile(&p));
+        p.name = "WARP-01".into();
+        p.username.clear();
+        p.port = 18081;
+        assert!(!is_tor_profile(&p));
+        p.name = "Tor-02".into();
+        p.host = "10.0.0.5".into();
+        assert!(!is_tor_profile(&p));
     }
 }
 

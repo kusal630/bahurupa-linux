@@ -25,9 +25,10 @@ RestartSec=2
 TimeoutStopSec=15
 LimitNOFILE=4096
 
-# enough privilege to own the firewall and bind :53, nothing more
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+# Enough privilege to own the firewall, bind :53 and map local sockets back to
+# the originating application via /proc/<pid>/fd (CAP_SYS_PTRACE), nothing more.
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_SYS_PTRACE
 NoNewPrivileges=true
 ProtectSystem=strict
 # /run is needed for iptables' xtables lock; /etc/rethinkd and /var/lib are

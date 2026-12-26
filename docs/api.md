@@ -17,13 +17,13 @@ Errors everywhere else: `{"error": "<message>"}` with 4xx/5xx.
 ## Endpoints
 
 ### GET /api/session
-`{"authed": true|false, "version": "0.7.2"}` — no auth required; lets the UI decide
+`{"authed": true|false, "version": "0.7.3"}` — no auth required; lets the UI decide
 whether to show the token screen.
 
 ### GET /api/status
 ```json
 {
-  "authed": true, "version": "0.7.2", "uptime_s": 1234,
+  "authed": true, "version": "0.7.3", "uptime_s": 1234,
   "protected": true, "mode": "both",
   "privileged": false, "limited": true, "admin_available": false,
   "dry_run": true, "platform": "linux",
@@ -64,10 +64,16 @@ GeoIP range table is loaded lazily to keep idle daemon RAM low.
 ```json
 {"series": [{"t": 1690000000, "total": 10, "blocked": 2}],
  "hourly": [{"t": 1689993600, "total": 40, "blocked": 7}],
- "top_blocked": [{"domain": "x.ads.com", "count": 12}],
+ "top_blocked": [{"domain": "x.ads.com", "count": 12,
+                  "apps": [{"app": "firefox", "count": 9},
+                           {"app": "Unknown app", "count": 3}]}],
  "by_type": {"A": 40, "AAAA": 10, "HTTPS": 2}}
 ```
 `series`: 60 one-minute buckets. `hourly`: 24 one-hour buckets (the heatmap).
+`top_blocked[].apps` lists the originating applications for each blocked domain
+(up to 5 per domain), based on best-effort `/proc` socket attribution on Linux;
+blocked proxy SNI/Host rejects are included with the same attribution, and
+unattributed blocks are grouped under `"Unknown app"`.
 
 ### GET /api/stats/countries
 ```json
@@ -178,9 +184,10 @@ synchronously.
  "hijack": true, "listen": "127.0.0.42:53",
  "queries": 12345, "blocked": 678,
  "log": [{"t":1690000000,"name":"example.com","type":"A","blocked":false,
-          "reason":null,"client":"127.0.0.1"}],
+          "reason":null,"client":"127.0.0.1","app":null,"uid":null}],
  "blocked_log": [{"t":1690000000,"name":"ads.example.com","type":"A","blocked":true,
-                  "reason":"domain:block","client":"127.0.0.1"}],
+                  "reason":"domain:block","client":"127.0.0.1",
+                  "app":"firefox","uid":1000}],
  "allow": [], "block": ["bad.example.com", "*.ads.example", "re:^track\\d+\\."],
  "rewrites": {"printer.lan": "192.168.1.20", "*.home.test": "fd00::10"}}
 ```
@@ -349,7 +356,7 @@ records a `system` event (“Filtering mode set to …”) in `/api/activity`.
 ```json
 {"theme":"dark","start_protected":true,"log_level":"info",
  "listen":"127.0.0.1:8777","token_hint":"a1b2c3d4",
- "version":"0.7.2","uptime_s":120,"dry_run":false}
+ "version":"0.7.3","uptime_s":120,"dry_run":false}
 ```
 * `POST /api/settings` → `{"ok":true}`
 
@@ -366,23 +373,30 @@ Blocked connections are recorded as `proxy` `blocked` activity events and appear
  "blocked_events":[{"t":1690000000,"kind":"dns","name":"ads.x.com","action":"blocked",
                     "reason":"category:ads","uid":null,"app":null}]}
 ```
-`kind`: `dns` | `firewall` | `proxy` | `system`. `app` is a best-effort process name.
-`blocked_events` is a retained ring (newest first) of blocked DNS and firewall events
-so blocks remain discoverable even after many allowed queries or proxy relays fill
-`events`.
+`kind`: `dns` | `firewall` | `proxy` | `system`. `app`/`uid` are best-effort source
+attribution (resolved via `/proc` socket inodes for blocked DNS queries and blocked
+proxy TLS SNI/HTTP Host requests on Linux; `null` on other platforms, when
+permissions deny lookup, or when the source is ambiguous). `blocked_events` is a
+retained ring (newest first) of blocked DNS, proxy and firewall events so blocks
+remain discoverable even after many allowed queries or proxy relays fill `events`.
 
 ### Fortinet / filtered-network bypass
 * `GET /api/bypass` →
-  `{"config": {…BypassConfig…}, "active": false, "configured": false, "dns_listening": true,
+  `{"config": {…BypassConfig…}, "active": false, "configured": false,
+  "probed_this_session": false, "dns_listening": true,
   "hijack_active": true, "dns_upstream": {"type":"system","url":""},
   "dns_hijack": true, "protected": true, "providers": [{"id":"cloudflare","name":"…","doh":"…","dot":"…"}],
   "probes": [], "selected": null, "elapsed_ms": 0, "last_probe_at": 0,
   "techniques": [{"id":"doh","description":"…","implemented":true}],
   "limitations": ["…"]}`. `active` is true only when the bypass flag is enabled,
-  protection and the DNS module are enabled, the DNS listener is running, and
-  `config.last_selected` equals the live `dns.upstream` (`kind:url`). `configured`
+  protection and the DNS module are enabled, the DNS listener is running,
+  `config.last_selected` equals the live `dns.upstream` (`kind:url`), and — if this
+  daemon session ran a probe — that probe selected a working resolver. `configured`
   reports the raw saved flag; `hijack_active` reports whether the port-53 hijack is
-  currently effective.
+  currently effective. `probed_this_session` is false after a daemon restart until a
+  probe runs, so clients can distinguish a configured-but-unverified resolver from a
+  verified probe result (an empty `probes` list means "not probed yet", not "0
+  reachable resolvers").
 * `POST /api/bypass` accepts any of `prefer` (`doh|dot|plain|system`),
   `provider` (`auto|cloudflare|google|quad9|adguard|custom`), `custom_doh` (`https://…`),
   `custom_dot` (`tls://host[:port]`), `auto_select`, `probe_on_start`, `enabled`
