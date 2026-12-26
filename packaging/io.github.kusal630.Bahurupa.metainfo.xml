@@ -69,6 +69,16 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.7.5" date="2026-12-26">
+      <description>
+        <p>More reliable local source-app attribution for systemd-resolved users, plus documentation and legal/contributor clarity.</p>
+        <ul>
+          <li>Source-app attribution now follows systemd-resolved’s varlink socket clients through local NETLINK_SOCK_DIAG peer inodes, so allowed and blocked DNS lookups from modern glibc/browsers are attributed to the requesting application instead of “Unknown app”.</li>
+          <li>The packaged root service grants CAP_DAC_READ_SEARCH (in addition to CAP_SYS_PTRACE) solely so local /proc/&lt;pid&gt;/fd socket lookups can read other desktop users’ file descriptors; nothing leaves the machine.</li>
+          <li>Added README legal/responsible-use and third-party notices plus a Contributors section crediting OpenCode.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.7.4" date="2026-12-26">
       <description>
         <p>Statistics now attributes allowed as well as blocked domains to source apps, and bypass metrics reflect off state honestly.</p>

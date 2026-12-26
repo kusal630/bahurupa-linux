@@ -10,7 +10,7 @@ Bahurupa runs one small daemon that can own DNS for the whole system, installs d
 * **Desktop app**: `rethink-app` — native `eframe`/`egui` window (no browser, no Python/GTK bindings needed) with bundled Inter and JetBrains Mono typography: Home, Firewall, DNS & Blocklists, Fortinet Bypass, Proxy, Logs & Activity, Statistics, Configure, About. Layouts adapt from a 360×320 tile through half/quarter/stacked COSMIC/Pop!_OS tilings to full screen.
 * **Web UI**: embedded vanilla HTML/CSS/JS served by the daemon itself — no CDN, no build step, works offline.
 * **CLI**: `rethinkctl` — terminal parity for every feature including `bypass`.
-* **Packaging**: `.deb` + systemd unit running with only `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, `CAP_NET_RAW` and `CAP_SYS_PTRACE` (the last only for local `/proc` socket→application attribution), AppStream metainfo, desktop/icon assets, `rethink-warp-helper` for the verified WARP HTTP/2 exit pool, `rethink-wg-helper` auto-install for WireGuard `.conf` imports, and a Flatpak standard-mode manifest for COSMIC Store/Flathub metadata review.
+* **Packaging**: `.deb` + systemd unit running with only `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, `CAP_NET_RAW`, `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` (the last two only for local `/proc` socket→application attribution, including other desktop users’ processes and systemd-resolved varlink clients), AppStream metainfo, desktop/icon assets, `rethink-warp-helper` for the verified WARP HTTP/2 exit pool, `rethink-wg-helper` auto-install for WireGuard `.conf` imports, and a Flatpak standard-mode manifest for COSMIC Store/Flathub metadata review.
 * Apache-2.0 licensed. No Python runtime is required by the Rust binaries.
 
 > The earlier Python implementation under `src/` and `bin/` is kept untouched as a reference; the Rust workspace in `crates/` is the shipping implementation.
@@ -78,7 +78,7 @@ RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --ui          # p
 
 ```bash
 make deb
-sudo dpkg -i dist/bahurupa_0.7.4_amd64.deb
+sudo dpkg -i dist/bahurupa_0.7.5_amd64.deb
 sudo apt-get install -f        # pulls in iptables / xdg-utils if needed
 ```
 
@@ -126,8 +126,8 @@ Turning **root boot autostart off** disables the systemd unit for future boots w
 stopping the running protected daemon; stopping protection itself is still the
 separate protection switch. The `.deb` post-install path also enables the root service
 directly, and the package ships the privileged unit (`CAP_NET_ADMIN`,
-`CAP_NET_BIND_SERVICE`, `CAP_NET_RAW`, plus `CAP_SYS_PTRACE` for `/proc`
-socket→app attribution).
+`CAP_NET_BIND_SERVICE`, `CAP_NET_RAW`, plus `CAP_SYS_PTRACE` and
+`CAP_DAC_READ_SEARCH` for local `/proc` socket→app attribution).
 
 ### Release downloads
 
@@ -237,7 +237,7 @@ rethinkctl token [--rotate]
 
 `rethinkd` probes DoH endpoints over TCP/443 and DoT over TCP/853, picks the first working encrypted resolver, and switches the system resolver to it while keeping DNS filtering + port-53 hijack active. Bootstrap IPs let it reach well-known resolvers even when local DNS is poisoned; custom DoH/DoT endpoints can be configured when public ones are blocklisted. The proxy's `https`/`socks5s` modes wrap the proxy handshake in TLS on port 443.
 
-This is standards-based circumvention (encrypted DNS + user-controlled proxy/tunnel), **not** exploit code. It **cannot** defeat full TLS deep inspection with a trusted CA, default-deny egress, all encrypted-DNS/tunnel endpoints being blocked, or ECH stripping/blocking (the client does not use ECH). Fortinet CVEs are not used. See [`docs/research-fortinet-bypass.md`](docs/research-fortinet-bypass.md) for sources, mechanisms and limitations, and [`docs/fortinet-bypass-v2.md`](docs/fortinet-bypass-v2.md) for the 2026 FortiOS control review, design notes and roadmap.
+This is standards-based circumvention (encrypted DNS + user-controlled proxy/tunnel), **not** exploit code. It **cannot** defeat full TLS deep inspection with a trusted CA, default-deny egress, all encrypted-DNS/tunnel endpoints being blocked, or ECH stripping/blocking (the client does not use ECH). Fortinet CVEs are not used. See [`docs/research-fortinet-bypass.md`](docs/research-fortinet-bypass.md) for sources, mechanisms and limitations, and [`docs/fortinet-bypass-v2.md`](docs/fortinet-bypass-v2.md) for the 2026 FortiOS control review, design notes and roadmap. Use it only on networks you own or are authorized to use; see [Responsible use, legal and third-party notices](#responsible-use-legal-and-third-party-notices).
 
 ### Verified on filtered Wi-Fi with WARP (MASQUE over HTTP/2)
 
@@ -317,7 +317,7 @@ The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.5). All 
 ## Repository layout
 
 ```text
-Cargo.toml                  Rust workspace (version 0.7.4)
+Cargo.toml                  Rust workspace (version 0.7.5)
 crates/rethink-core/        library: config, activity, dns (wire/upstream/server),
                             blocklists, http_client (rustls), firewall, proxy, geo,
                             bypass, client, util
@@ -338,7 +338,7 @@ src/, bin/, tests/          legacy Python implementation retained for reference
 * Root/CAP_NET_ADMIN is required for real `iptables`/`ip6tables` and binding port 53; without it the daemon still filters on high ports and reports firewall errors honestly.
 * `rethink-app --selftest [N]` runs headless against a running daemon, prints `rethink-selftest: connected=... pages=... trunc=0 keys=... errors=0`, and exits without opening a window — used by `make smoke` and CI.
 * Configure theme selection previews immediately and survives background status polls and in-flight snapshots until the daemon confirms the saved settings, so choosing “true black” (or any theme) no longer snaps back to dark before/while saving.
-* Source-app attribution for allowed and blocked DNS queries and blocked proxy requests is computed locally from `/proc` socket inodes, stored only in the daemon's in-memory activity rings, and never uploaded; it is best-effort and shows “Unknown app” when the process cannot be determined (for example due to permissions or an ambiguous systemd-resolved stub lookup).
+* Source-app attribution for allowed and blocked DNS queries and blocked proxy requests is computed locally from `/proc` socket inodes and, for desktop apps using `systemd-resolved`, its varlink AF_UNIX peers (`NETLINK_SOCK_DIAG`), stored only in the daemon's in-memory activity rings, and never uploaded; it is best-effort and shows “Unknown app” when the process cannot be determined (for example due to permissions or an ambiguous concurrent lookup).
 * Local SOCKS5 endpoints such as Tor (`127.0.0.1:9050`) get a longer handshake budget (up to 12 s) for public-IP/profile probes instead of the 4 s remote-endpoint cap, so slow circuit setup no longer surfaces as a spurious “socks5 connect reply: timed out” error; genuinely unreachable or blocked exits still report the real transport error.
 * Rotation through a local Tor exit automatically activates the Fortinet Bypass profile first when it is not already effective (and reports the real activation error if that fails); background per-profile probing and the Proxy page warn “Tor exit needs Fortinet Bypass active…” instead of silently reconfigure the system or showing a misleading timeout.
 
@@ -361,3 +361,45 @@ When protection and the transparent proxy are ON with Cloudflare DoH upstream:
 - **Most TCP web traffic is transparently proxied** through the selected WARP/Tor profile, so websites see the exit public IP (not your Wi-Fi public IP) and the local network sees encrypted tunnel traffic to the proxy/WARP endpoint. QUIC/UDP 443 is blocked while the proxy is active so browsers fall back to proxied TCP/TLS.
 - **DNS blocklists and adult category** drop matching lookups and the proxy also rejects matching TLS SNI/HTTP Host names (including browser DoH endpoints when the requested site itself is blocklisted).
 - **Not a complete anonymity guarantee.** Your Wi-Fi/ISP still sees that you connect to Cloudflare/WARP endpoints, traffic volumes/timing, and any non-proxied UDP or root-owned traffic. Cloudflare (DoH/WARP) and Tor exit nodes are trusted parties with their own logging/abuse policies; Tor exits see unencrypted HTTP and destination metadata. Root-owned daemon DNS lookups may go directly to Cloudflare DoH and reveal your real IP to Cloudflare DNS. WebRTC, non-443 UDP, IPv6 edge cases, browser fingerprints and logged-in accounts can still identify you. Bahurupa cannot defeat full TLS interception with a trusted CA or default-deny egress. Toggle protection ON and verify the active proxy/exit IP before relying on it; use Tor for stronger anonymity where it is reachable.
+
+## Responsible use, legal and third-party notices
+
+Bahurupa is a general-purpose privacy, DNS-filtering and proxy-management tool.
+It is **not** intended for unauthorized access, attacking networks or devices,
+evading lawful restrictions where you lack permission, or bypassing security
+controls on networks you do not own. Only use its DNS, firewall, proxy and
+encrypted-DNS features on devices you control and networks you own or are
+authorized to use, and follow the acceptable-use policy, terms of service and
+laws that apply to you. You are responsible for how you configure and use it.
+
+* **No warranty.** The software is provided “as is”, without warranty of any
+  kind, under the Apache License 2.0 (see [`LICENSE`](LICENSE)); always verify
+  protection, DNS, firewall and proxy state before relying on it. Blocking or
+  bypass failures, misconfiguration or third-party service changes are your
+  responsibility to detect and correct.
+* **External services and blocklists.** Optional presets and helper scripts
+  fetch blocklists, DoH/DoT resolvers, Cloudflare WARP/`usque`, `wireproxy` or
+  Tor resources directly from third parties. Those services, lists and binaries
+  keep their own licenses, terms and privacy/abuse policies; Bahurupa does not
+  bundle their content (except small built-in seed lists) and is not
+  responsible for their availability or content. Review list sources and helper
+  terms before enabling them.
+* **Trademarks and affiliation.** Bahurupa is an independent project and is not
+  affiliated with, endorsed by or sponsored by Fortinet, Cloudflare, the Tor
+  Project, WireGuard, Proton, Google, Quad9, AdGuard or any other vendor or
+  service named in the documentation; names are used only to identify
+  compatibility targets or third-party services.
+* **Privacy limits.** Encrypted DNS, WARP and Tor improve privacy but do not
+  make you anonymous; read the [Privacy model](#privacy-model--what-bahurupa-does-and-does-not-hide).
+  Never commit tokens, private keys, personal network identifiers or other
+  secrets to the repository or public issue tracker.
+
+## Contributors
+
+- **kusal630** — creator, maintainer and project owner.
+- **OpenCode** — AI coding agent contributing implementation, testing,
+  documentation, packaging and release engineering.
+
+Contributions are welcome via issues and pull requests. Keep changes focused,
+run `cargo test --workspace` and `make smoke`, avoid new compiler warnings, and
+respect the Apache-2.0 license and third-party licenses.
