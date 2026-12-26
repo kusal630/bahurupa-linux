@@ -373,14 +373,10 @@ impl Daemon {
         let on_query_act = activity.clone();
         let on_query: rethink_core::dns::server::QueryHook =
             Arc::new(move |name: &str, qtype: u16, client: &str, blocked: bool, reason: Option<&str>| {
-                // Only resolve the originating process for blocked queries:
-                // attribution scans /proc and block events are far rarer than
-                // normal traffic, so allowed lookups stay zero-overhead.
-                let source = if blocked {
-                    rethink_core::procfs::app_for_client(client)
-                } else {
-                    None
-                };
+                // Resolve the originating process for every query using the
+                // short-lived procfs socket cache so Statistics can show which
+                // app requested allowed and blocked domains alike.
+                let source = rethink_core::procfs::app_for_client(client);
                 on_query_act.dns_query_with_app(
                     name,
                     &qtype_name(qtype),

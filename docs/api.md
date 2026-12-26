@@ -17,13 +17,13 @@ Errors everywhere else: `{"error": "<message>"}` with 4xx/5xx.
 ## Endpoints
 
 ### GET /api/session
-`{"authed": true|false, "version": "0.7.3"}` — no auth required; lets the UI decide
+`{"authed": true|false, "version": "0.7.4"}` — no auth required; lets the UI decide
 whether to show the token screen.
 
 ### GET /api/status
 ```json
 {
-  "authed": true, "version": "0.7.3", "uptime_s": 1234,
+  "authed": true, "version": "0.7.4", "uptime_s": 1234,
   "protected": true, "mode": "both",
   "privileged": false, "limited": true, "admin_available": false,
   "dry_run": true, "platform": "linux",
@@ -67,6 +67,9 @@ GeoIP range table is loaded lazily to keep idle daemon RAM low.
  "top_blocked": [{"domain": "x.ads.com", "count": 12,
                   "apps": [{"app": "firefox", "count": 9},
                            {"app": "Unknown app", "count": 3}]}],
+ "top_domains": [{"domain": "example.com", "count": 20, "allowed": 18, "blocked": 2,
+                  "apps": [{"app": "firefox", "count": 15},
+                           {"app": "sync-service", "count": 5}]}],
  "by_type": {"A": 40, "AAAA": 10, "HTTPS": 2}}
 ```
 `series`: 60 one-minute buckets. `hourly`: 24 one-hour buckets (the heatmap).
@@ -74,6 +77,9 @@ GeoIP range table is loaded lazily to keep idle daemon RAM low.
 (up to 5 per domain), based on best-effort `/proc` socket attribution on Linux;
 blocked proxy SNI/Host rejects are included with the same attribution, and
 unattributed blocks are grouped under `"Unknown app"`.
+`top_domains` lists the most requested domains across both allowed and blocked
+traffic with `allowed`/`blocked` counts and the same per-domain application
+breakdown so clients can show which applications request which domains.
 
 ### GET /api/stats/countries
 ```json
@@ -356,7 +362,7 @@ records a `system` event (“Filtering mode set to …”) in `/api/activity`.
 ```json
 {"theme":"dark","start_protected":true,"log_level":"info",
  "listen":"127.0.0.1:8777","token_hint":"a1b2c3d4",
- "version":"0.7.3","uptime_s":120,"dry_run":false}
+ "version":"0.7.4","uptime_s":120,"dry_run":false}
 ```
 * `POST /api/settings` → `{"ok":true}`
 

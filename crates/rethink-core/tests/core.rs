@@ -173,6 +173,7 @@ fn activity_attributes_blocked_domains_to_source_apps() {
     act.dns_query_with_app("tracker.test", "AAAA", "127.0.0.1:40001", true, Some("adult"), Some("firefox"), Some(1000));
     act.dns_query_with_app("tracker.test", "A", "127.0.0.1:40002", true, Some("adult"), Some("curl"), Some(1000));
     act.dns_query_with_app("other.test", "A", "127.0.0.1:40003", true, Some("adult"), None, None);
+    act.dns_query_with_app("allowed.test", "A", "127.0.0.1:40004", false, None, Some("firefox"), Some(1000));
     act.proxy_event_with_app("tracker.test (adult)", "blocked", Some("chrome"), Some(1000));
 
     let log = act.blocked_log(10);
@@ -203,6 +204,32 @@ fn activity_attributes_blocked_domains_to_source_apps() {
         .unwrap()
         .iter()
         .any(|a| a["app"] == "Unknown app" && a["count"] == 1), "{other}");
+
+    let domains = stats["top_domains"].as_array().unwrap();
+    let allowed = domains
+        .iter()
+        .find(|d| d["domain"] == "allowed.test")
+        .expect("allowed domain in top_domains");
+    assert_eq!(allowed["count"], 1);
+    assert_eq!(allowed["allowed"], 1);
+    assert_eq!(allowed["blocked"], 0);
+    assert!(allowed["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["app"] == "firefox" && a["count"] == 1), "{allowed}");
+    let tracker_all = domains
+        .iter()
+        .find(|d| d["domain"] == "tracker.test")
+        .expect("blocked domain in top_domains");
+    assert_eq!(tracker_all["count"], 4);
+    assert_eq!(tracker_all["blocked"], 4);
+    assert_eq!(tracker_all["allowed"], 0);
+    assert!(tracker_all["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["app"] == "firefox" && a["count"] == 2), "{tracker_all}");
 }
 
 #[test]

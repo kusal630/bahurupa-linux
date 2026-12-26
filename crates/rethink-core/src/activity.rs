@@ -12,6 +12,13 @@ pub const HOURS: usize = 24;
 pub const BLOCKED_EVENTS: usize = 300;
 
 #[derive(Default)]
+struct DomainAgg {
+    count: u64,
+    blocked: u64,
+    apps: HashMap<String, u64>,
+}
+
+#[derive(Default)]
 struct Inner {
     log: VecDeque<Value>,
     blocked_log: VecDeque<Value>,
@@ -23,6 +30,9 @@ struct Inner {
     top_blocked: HashMap<String, u64>,
     /// Per blocked domain: counts grouped by originating application.
     top_blocked_apps: HashMap<String, HashMap<String, u64>>,
+    /// Every queried domain (allowed and blocked) with source-app counts so
+    /// Statistics can show who is requesting which domains.
+    top_domains: HashMap<String, DomainAgg>,
     queries: u64,
     blocked: u64,
     dropped_packets: u64,
@@ -64,6 +74,7 @@ impl Activity {
         let mut g = self.inner.lock().unwrap();
         g.queries += 1;
         *g.by_type.entry(qtype.to_string()).or_insert(0) += 1;
+        record_domain(&mut g, name, blocked, app);
         if blocked {
             g.blocked += 1;
             record_blocked_domain(&mut g, name, app);
@@ -175,6 +186,7 @@ impl Activity {
                 .unwrap_or(endpoint)
                 .trim();
             if !host.is_empty() {
+                record_domain(&mut g, host, true, app);
                 record_blocked_domain(&mut g, host, app);
             }
         }
@@ -282,6 +294,25 @@ impl Activity {
                 json!({"domain": d, "count": c, "apps": apps})
             })
             .collect();
+        let mut domains: Vec<(&String, &DomainAgg)> = g.top_domains.iter().collect();
+        domains.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(a.0.cmp(b.0)));
+        let top_domains: Vec<Value> = domains
+            .into_iter()
+            .take(12)
+            .map(|(d, agg)| {
+                let apps: Vec<Value> = sorted_app_counts(&agg.apps, 5)
+                    .into_iter()
+                    .map(|(app, n)| json!({"app": app, "count": n}))
+                    .collect();
+                json!({
+                    "domain": d,
+                    "count": agg.count,
+                    "allowed": agg.count.saturating_sub(agg.blocked),
+                    "blocked": agg.blocked,
+                    "apps": apps
+                })
+            })
+            .collect();
         let mut types: Vec<(&String, &u64)> = g.by_type.iter().collect();
         types.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         let mut by_type = serde_json::Map::new();
@@ -296,29 +327,56 @@ impl Activity {
         json!({
             "queries": total, "blocked": blocked, "block_rate": rate,
             "series": series, "hourly": hourly, "top_blocked": top_blocked,
+            "top_domains": top_domains,
             "by_type": Value::Object(by_type), "last_hour": last_hour
         })
     }
 }
 
-/// Aggregate one blocked domain and its originating application. Shared by
-/// blocked DNS queries and proxy blocklist rejects.
-fn record_blocked_domain(g: &mut Inner, name: &str, app: Option<&str>) {
-    let key = if name.chars().count() > 90 {
+fn domain_key(name: &str) -> String {
+    if name.chars().count() > 90 {
         let mut s: String = name.chars().take(87).collect();
         s.push('…');
         s
     } else {
         name.to_string()
-    };
-    *g.top_blocked.entry(key.clone()).or_insert(0) += 1;
-    let source = app
-        .map(str::trim)
+    }
+}
+
+fn source_label(app: Option<&str>) -> &str {
+    app.map(str::trim)
         .filter(|a| !a.is_empty())
-        .unwrap_or("Unknown app");
+        .unwrap_or("Unknown app")
+}
+
+fn sorted_app_counts(map: &HashMap<String, u64>, limit: usize) -> Vec<(String, u64)> {
+    let mut v: Vec<(&String, &u64)> = map.iter().collect();
+    v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    v.into_iter()
+        .take(limit)
+        .map(|(app, n)| (app.clone(), *n))
+        .collect()
+}
+
+/// Aggregate any DNS-domain request (allowed or blocked) with its source app.
+fn record_domain(g: &mut Inner, name: &str, blocked: bool, app: Option<&str>) {
+    let key = domain_key(name);
+    let agg = g.top_domains.entry(key).or_default();
+    agg.count += 1;
+    if blocked {
+        agg.blocked += 1;
+    }
+    *agg.apps.entry(source_label(app).to_string()).or_insert(0) += 1;
+}
+
+/// Aggregate one blocked domain and its originating application. Shared by
+/// blocked DNS queries and proxy blocklist rejects.
+fn record_blocked_domain(g: &mut Inner, name: &str, app: Option<&str>) {
+    let key = domain_key(name);
+    *g.top_blocked.entry(key.clone()).or_insert(0) += 1;
     *g.top_blocked_apps
         .entry(key)
         .or_default()
-        .entry(source.to_string())
+        .entry(source_label(app).to_string())
         .or_insert(0) += 1;
 }

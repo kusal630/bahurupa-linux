@@ -69,6 +69,17 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.7.4" date="2026-12-26">
+      <description>
+        <p>Statistics now attributes allowed as well as blocked domains to source apps, and bypass metrics reflect off state honestly.</p>
+        <ul>
+          <li>Statistics adds a “Top requested domains — allowed &amp; blocked” section showing every top domain with allowed/blocked counts and the applications that requested it, using best-effort local /proc socket attribution for allowed and blocked DNS queries and proxy rejects alike.</li>
+          <li>Logs query rows now show source-app attribution for allowed DNS lookups too, so the user can see which applications are sending which requests.</li>
+          <li>Fortinet Bypass “Working probes” no longer shows stale reachable counts after bypass is turned off; it displays “—” with “bypass is off” instead.</li>
+          <li>Tor exit rotation automatically enables Fortinet Bypass when needed, and loopback Tor profile probes get the longer handshake budget; per-profile probes warn when bypass is off.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.7.3" date="2026-12-26">
       <description>
         <p>Theme preview reliability, source-app attribution for blocked traffic, and honest bypass verification state.</p>

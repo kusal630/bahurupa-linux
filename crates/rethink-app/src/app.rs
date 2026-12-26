@@ -3998,6 +3998,15 @@ impl RethinkApp {
             0 => {
                 if busy {
                     metric_card(ui, "Working probes", "Probing…", "checking DoH/DoT endpoints", p.warn, None)
+                } else if !configured {
+                    metric_card(
+                        ui,
+                        "Working probes",
+                        "—",
+                        "bypass is off — activate or probe to test resolvers",
+                        p.dim,
+                        None,
+                    )
                 } else if probes.is_empty() {
                     metric_card(
                         ui,
@@ -6445,6 +6454,62 @@ impl RethinkApp {
                 }
             }),
         });
+
+        let top_domains = stats["top_domains"].as_array().cloned().unwrap_or_default();
+        if !top_domains.is_empty() {
+            let max_domain = top_domains
+                .iter()
+                .map(|d| d["count"].as_u64().unwrap_or(0))
+                .max()
+                .unwrap_or(1)
+                .max(1) as f32;
+            section_sub(
+                ui,
+                "Top requested domains — allowed & blocked",
+                Some("All requested domains with how many were allowed or blocked and which applications asked for them"),
+                |ui| {
+                    let _ = top_domains.iter().enumerate().map(|(i, item)| {
+                        let count = item["count"].as_u64().unwrap_or(0);
+                        let allowed = item["allowed"].as_u64().unwrap_or(0);
+                        let blocked = item["blocked"].as_u64().unwrap_or(0);
+                        let apps = item["apps"]
+                            .as_array()
+                            .map(|list| {
+                                list.iter()
+                                    .filter_map(|a| {
+                                        let name = a["app"].as_str()?.trim();
+                                        if name.is_empty() {
+                                            return None;
+                                        }
+                                        let n = a["count"].as_u64().unwrap_or(0);
+                                        Some(if n > 0 { format!("{name} ×{n}") } else { name.to_string() })
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        let source = if apps.is_empty() {
+                            "source: unknown".to_string()
+                        } else {
+                            format!("source: {apps}")
+                        };
+                        let sub = format!("allowed ×{allowed} · blocked ×{blocked} · {source}");
+                        let color = if blocked > 0 && blocked >= allowed { p.bad } else if blocked > 0 { p.warn } else { p.accent };
+                        bar_row_sub(
+                            ui,
+                            item["domain"].as_str().unwrap_or("?"),
+                            &format!("x{count}"),
+                            count as f32 / max_domain,
+                            if i == 0 { color } else { alpha(color, 190) },
+                            true,
+                            Some(&sub),
+                        );
+                        true
+                    });
+                },
+            );
+            ui.add_space(12.0);
+        }
 
         section_sub(ui, "Contacted countries & networks", Some("GeoIP over answer addresses seen by the DNS filter"), |ui| {
             ui.horizontal_wrapped(|ui| {
