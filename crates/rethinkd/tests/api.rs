@@ -107,6 +107,7 @@ struct DaemonGuard {
     port: u16,
     dns_port: u16,
     token: String,
+    keep_dir: bool,
 }
 
 impl Drop for DaemonGuard {
@@ -118,7 +119,35 @@ impl Drop for DaemonGuard {
                 eprintln!("--- daemon.log ({}) ---\n{log}", self.dir.display());
             }
         }
-        std::fs::remove_dir_all(&self.dir).ok();
+        if !self.keep_dir || std::thread::panicking() {
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+}
+
+impl DaemonGuard {
+    /// Graceful SIGTERM (runs the daemon's shutdown persistence path).
+    fn stop_gracefully(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(self.child.id() as i32, libc::SIGTERM);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            if Instant::now() > deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!("daemon did not stop gracefully");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -131,17 +160,30 @@ fn start_daemon_with_env(tag: &str, envs: &[(&str, String)]) -> DaemonGuard {
     let port = free_port();
     let dns_port = free_port();
     let proxy_port = free_port();
+    start_daemon_at(dir, port, dns_port, proxy_port, true, envs)
+}
+
+fn start_daemon_at(
+    dir: PathBuf,
+    port: u16,
+    dns_port: u16,
+    proxy_port: u16,
+    write_config: bool,
+    envs: &[(&str, String)],
+) -> DaemonGuard {
     let cfg_path = dir.join("config.json");
-    std::fs::write(
-        &cfg_path,
-        serde_json::to_string(&json!({
-            "settings": {"listen": format!("127.0.0.1:{port}")},
-            "dns": {"listen": [format!("127.0.0.1:{dns_port}")]},
-            "proxy": {"local_port": proxy_port},
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    if write_config || !cfg_path.exists() {
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string(&json!({
+                "settings": {"listen": format!("127.0.0.1:{port}")},
+                "dns": {"listen": [format!("127.0.0.1:{dns_port}")]},
+                "proxy": {"local_port": proxy_port},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
     let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rethinkd"));
     cmd.arg("--dry-run")
@@ -160,6 +202,7 @@ fn start_daemon_with_env(tag: &str, envs: &[(&str, String)]) -> DaemonGuard {
         port,
         dns_port,
         token: String::new(),
+        keep_dir: false,
     };
     let token_path = guard.dir.join("token");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -474,7 +517,7 @@ fn daemon_api_end_to_end() {
     let (status, s) = api(p, &d.token, "GET", "/api/status", None);
     assert_eq!(status, 200);
     assert_eq!(s["authed"], true);
-    assert_eq!(s["version"], "0.7.5");
+    assert_eq!(s["version"], "0.8.0");
     assert_eq!(s["protected"], true);
     assert_eq!(s["mode"], "both");
     assert_eq!(s["firewall"]["dry_run"], true);
@@ -755,7 +798,7 @@ fn daemon_api_end_to_end() {
 
     // --- settings ---
     let (_, settings) = api(p, &d.token, "GET", "/api/settings", None);
-    assert_eq!(settings["version"], "0.7.5");
+    assert_eq!(settings["version"], "0.8.0");
     assert_eq!(settings["dry_run"], true);
     assert_eq!(settings["token_hint"].as_str().unwrap().len(), 8);
     assert_eq!(api(p, &d.token, "POST", "/api/settings", Some(&json!({"listen": "127.0.0.1:9"}))).0, 400);
@@ -2360,4 +2403,70 @@ fn daemon_rejects_bad_requests_and_stops_on_sigterm() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+
+#[test]
+fn daemon_state_persists_across_restart() {
+    let dir = temp_dir("persist");
+    let port = free_port();
+    let dns_port = free_port();
+    let proxy_port = free_port();
+    let mut first = start_daemon_at(dir.clone(), port, dns_port, proxy_port, true, &[]);
+    let p = first.port;
+    let token = first.token.clone();
+    assert_eq!(api(p, &token, "POST", "/api/dns/domain", Some(&json!({"domain": "persist.test", "action": "block"}))).0, 200);
+    // Save one valid query and one blocked query through the live DNS server.
+    let _ = dns_query(dns_port, "persist.test", 1);
+    let _ = dns_query(dns_port, "localhost", 1);
+    // Trigger an app-usage sample and make sure activity is dirty.
+    let (status, usage) = api(p, &token, "GET", "/api/apps/usage", None);
+    assert_eq!(status, 200);
+    assert!(!usage["samples"].as_array().unwrap().is_empty());
+    let (_, stats_before) = api(p, &token, "GET", "/api/stats", None);
+    assert!(stats_before["queries"].as_u64().unwrap() >= 2);
+    first.stop_gracefully();
+    first.keep_dir = true;
+    drop(first);
+
+    let activity_file = dir.join("activity-state.json");
+    let usage_file = dir.join("usage-state.json");
+    assert!(activity_file.exists(), "activity state file written on shutdown");
+    assert!(usage_file.exists(), "usage state file written on shutdown");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&activity_file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&usage_file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    let mut second = start_daemon_at(dir, port, dns_port, proxy_port, false, &[]);
+    let p2 = second.port;
+    let token2 = second.token.clone();
+    let (_, dns) = api(p2, &token2, "GET", "/api/dns", None);
+    assert!(
+        dns["log"].as_array().unwrap().iter().any(|e| e["name"] == "persist.test" && e["blocked"] == true),
+        "DNS log retained across restart: {dns}"
+    );
+    let (_, stats) = api(p2, &token2, "GET", "/api/stats", None);
+    assert!(stats["queries"].as_u64().unwrap() >= stats_before["queries"].as_u64().unwrap());
+    assert!(stats["blocked"].as_u64().unwrap() >= 1);
+    let (_, usage2) = api(p2, &token2, "GET", "/api/apps/usage", None);
+    assert!(!usage2["samples"].as_array().unwrap().is_empty(), "app usage history retained: {usage2}");
+    // Applications list exposes running and/or installed entries with stable UID fields.
+    let (_, apps) = api(p2, &token2, "GET", "/api/apps", None);
+    let list = apps["apps"].as_array().unwrap();
+    assert!(!list.is_empty(), "discover_apps returned no applications");
+    assert!(list.iter().all(|a| a["uid"].is_u64() && a["name"].is_string() && a["action"].is_string()));
+    #[cfg(target_os = "linux")]
+    {
+        assert!(list.iter().any(|a| a["running"].as_bool() == Some(true)), "expected at least one running app: {apps}");
+        // The test binary itself is a running process owned by this UID.
+        assert!(
+            list.iter().any(|a| a["processes"].as_u64().unwrap_or(0) > 0),
+            "expected per-process entries: {apps}"
+        );
+    }
+    second.stop_gracefully();
+    drop(second);
 }

@@ -7,9 +7,9 @@
 use crate::config::ConfigStore;
 use crate::util::{euid, has_capability};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
@@ -246,13 +246,342 @@ pub fn uid_guess(uid: u32) -> String {
     format!("uid {uid}")
 }
 
+#[derive(Clone, Debug)]
+struct DesktopApp {
+    uid: u32,
+    name: String,
+    exec: String,
+    exe_names: Vec<String>,
+}
+
+#[derive(Default)]
+struct AppEntry {
+    uid: u32,
+    name: String,
+    exe: String,
+    processes: u64,
+    conns: u64,
+    running: bool,
+    installed: bool,
+}
+
+fn split_exec_tokens(exec: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in exec.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn executable_basename(token: &str) -> Option<String> {
+    let t = token.trim().trim_matches('"').trim_matches('\'');
+    if t.is_empty() || t.starts_with('-') || t.starts_with('%') || t.starts_with('$') {
+        return None;
+    }
+    if t.contains('=') && !t.contains('/') {
+        return None;
+    }
+    let base = t.rsplit('/').next().unwrap_or(t);
+    let base = base.trim_end_matches(|c| c == ';' || c == ',');
+    if base.is_empty() {
+        return None;
+    }
+    let lower = base.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "env" | "sh" | "bash" | "exec" | "run" | "flatpak" | "snap" | "true" | "false"
+    ) {
+        return None;
+    }
+    Some(lower)
+}
+
+/// Extract executable names from a `.desktop` `Exec=`/`TryExec=` line.
+fn desktop_exec_candidates(exec: &str) -> Vec<String> {
+    let tokens = split_exec_tokens(exec);
+    let mut out: Vec<String> = Vec::new();
+    let mut wrapped = false;
+    for tok in tokens {
+        if tok.starts_with('%') || tok.starts_with('-') {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or(&lower);
+        if base == "env" || base == "exec" {
+            continue;
+        }
+        if tok.contains('=') && !tok.contains('/') {
+            continue;
+        }
+        if base == "flatpak" || base == "snap" {
+            wrapped = true;
+            continue;
+        }
+        if wrapped && (base == "run" || base == "launch") {
+            continue;
+        }
+        if let Some(name) = executable_basename(&tok) {
+            if !out.iter().any(|e| e == &name) {
+                out.push(name);
+            }
+            if !wrapped {
+                break;
+            }
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn parse_desktop_entry(uid: u32, text: &str) -> Option<DesktopApp> {
+    let mut saw_entry = false;
+    let mut name = String::new();
+    let mut exec = String::new();
+    let mut try_exec = String::new();
+    let mut kind = String::new();
+    let mut no_display = false;
+    let mut hidden = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            if saw_entry {
+                break;
+            }
+            if line == "[Desktop Entry]" {
+                saw_entry = true;
+                continue;
+            }
+            break;
+        }
+        if !saw_entry {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "Name" if name.is_empty() => name = value.to_string(),
+            "Exec" => exec = value.to_string(),
+            "TryExec" => try_exec = value.to_string(),
+            "Type" => kind = value.to_string(),
+            "NoDisplay" => no_display = value.eq_ignore_ascii_case("true"),
+            "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+    if name.is_empty() || no_display || hidden {
+        return None;
+    }
+    if !kind.is_empty() && kind != "Application" {
+        return None;
+    }
+    let mut exe_names = desktop_exec_candidates(&exec);
+    for candidate in desktop_exec_candidates(&try_exec) {
+        if !exe_names.iter().any(|e| e == &candidate) {
+            exe_names.push(candidate);
+        }
+    }
+    if exe_names.is_empty() && try_exec.trim().is_empty() {
+        return None;
+    }
+    Some(DesktopApp {
+        uid,
+        name,
+        exec: if exec.is_empty() { try_exec } else { exec },
+        exe_names,
+    })
+}
+
+fn desktop_installed(uid: u32) -> Vec<DesktopApp> {
+    let mut out: HashMap<String, DesktopApp> = HashMap::new();
+    let mut dirs: Vec<(PathBuf, u32)> = Vec::new();
+    let mut regular: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string("/etc/passwd") {
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split(':').collect();
+            if parts.len() < 7 {
+                continue;
+            }
+            let Ok(user_uid) = parts[2].parse::<u32>() else {
+                continue;
+            };
+            if user_uid < 1000 || user_uid == 65534 || user_uid == 0 {
+                continue;
+            }
+            let home = PathBuf::from(parts[5]);
+            if !home.as_os_str().is_empty() {
+                regular.push((user_uid, home));
+            }
+        }
+    }
+    if regular.is_empty() {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                regular.push((uid, PathBuf::from(home)));
+            }
+        }
+    }
+    for dir in [
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/usr/local/share/applications"),
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+        PathBuf::from("/var/lib/snapd/desktop/applications"),
+    ] {
+        dirs.push((dir, uid));
+    }
+    for (user_uid, home) in &regular {
+        dirs.push((home.join(".local/share/applications"), *user_uid));
+        dirs.push((
+            home.join(".local/share/flatpak/exports/share/applications"),
+            *user_uid,
+        ));
+    }
+    for (dir, owner) in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("desktop"))
+            .collect();
+        files.sort();
+        for path in files {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if let Some(app) = parse_desktop_entry(owner, &text) {
+                // Later directories (user overrides) replace earlier entries
+                // with the same display name for the same UID.
+                let key = format!("{}:{}", app.uid, app.name.to_ascii_lowercase());
+                out.insert(key, app);
+            }
+        }
+    }
+    out.into_values().collect()
+}
+
+fn desktop_match_score(d: &DesktopApp, comm: &str, exe_base: &str, exe_stem: &str) -> u8 {
+    let comm = comm.to_ascii_lowercase();
+    let exe_base = exe_base.to_ascii_lowercase();
+    let exe_stem = exe_stem.to_ascii_lowercase();
+    let mut score = 0u8;
+    for candidate in &d.exe_names {
+        if candidate == &exe_base || candidate == &comm {
+            score = score.max(4);
+        } else if candidate.split(['-', '.']).next() == Some(comm.as_str())
+            || candidate.split(['-', '.']).next() == Some(exe_stem.as_str())
+        {
+            score = score.max(3);
+        } else if candidate.rsplit('.').next() == Some(comm.as_str()) {
+            // Flatpak/Snap desktop IDs like org.mozilla.firefox.
+            score = score.max(3);
+        }
+    }
+    let name_lower = d.name.to_ascii_lowercase();
+    let name_words: Vec<&str> = name_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if comm.len() >= 3 && name_words.iter().any(|w| *w == comm) {
+        score = score.max(3);
+    }
+    if comm.len() >= 4 && name_lower.starts_with(&comm) {
+        score = score.max(2);
+    }
+    if exe_stem.len() >= 4 && name_words.iter().any(|w| *w == exe_stem) {
+        score = score.max(2);
+    }
+    score
+}
+
+fn socket_inodes() -> HashSet<String> {
+    let mut set = HashSet::new();
+    for table in ["tcp", "tcp6", "udp", "udp6"] {
+        let Ok(text) = std::fs::read_to_string(format!("/proc/net/{table}")) else {
+            continue;
+        };
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 10 && cols[9] != "0" {
+                set.insert(cols[9].to_string());
+            }
+        }
+    }
+    set
+}
+
+fn process_socket_count(pid: u32, inet: &HashSet<String>) -> u64 {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return 0;
+    };
+    let mut n = 0u64;
+    for entry in entries.flatten() {
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let text = target.to_string_lossy();
+        let Some(inode) = text
+            .strip_prefix("socket:[")
+            .and_then(|v| v.strip_suffix(']'))
+        else {
+            continue;
+        };
+        if inet.is_empty() || inet.contains(inode) {
+            n += 1;
+        }
+    }
+    n
+}
+
 pub fn discover_apps(policy: &str, explicit: &BTreeMap<String, String>) -> Vec<Value> {
-    let mut procs: HashMap<u32, (HashMap<String, u32>, u32, String)> = HashMap::new();
+    struct ProcInfo {
+        pid: u32,
+        uid: u32,
+        comm: String,
+        exe: String,
+    }
+    let mut procs: Vec<ProcInfo> = Vec::new();
+    let mut uid_counts: HashMap<u32, u32> = HashMap::new();
     if let Ok(entries) = std::fs::read_dir("/proc") {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             let Ok(pid) = name.parse::<u32>() else { continue };
-            let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { continue };
+            let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+                continue;
+            };
             let mut comm = String::new();
             let mut uid: Option<u32> = None;
             for line in status.lines() {
@@ -266,65 +595,213 @@ pub fn discover_apps(policy: &str, explicit: &BTreeMap<String, String>) -> Vec<V
                 }
             }
             let Some(uid) = uid else { continue };
-            let info = procs.entry(uid).or_insert_with(|| (HashMap::new(), 0, String::new()));
-            *info.0.entry(comm).or_insert(0) += 1;
-            info.1 += 1;
-            if info.2.is_empty() {
-                if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
-                    info.2 = exe.to_string_lossy().to_string();
-                }
+            if uid == 0 || uid == 65534 {
+                continue;
             }
+            let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            *uid_counts.entry(uid).or_insert(0) += 1;
+            procs.push(ProcInfo {
+                pid,
+                uid,
+                comm,
+                exe,
+            });
         }
     }
-    let mut sockets: HashMap<u32, u64> = HashMap::new();
-    for table in ["tcp", "tcp6", "udp", "udp6"] {
-        if let Ok(text) = std::fs::read_to_string(format!("/proc/net/{table}")) {
-            for line in text.lines().skip(1) {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() > 8 && parts[3] != "07" {
-                    if let Ok(uid) = parts[7].parse::<u32>() {
-                        *sockets.entry(uid).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
+    let primary_uid = uid_counts
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+        .map(|(u, _)| *u)
+        .unwrap_or_else(|| {
+            explicit
+                .keys()
+                .filter_map(|k| k.parse::<u32>().ok())
+                .find(|u| *u != 0 && *u != 65534)
+                .unwrap_or(1000)
+        });
+    let installed = desktop_installed(primary_uid);
+    let inet = socket_inodes();
+
+    struct RunGroup {
+        uid: u32,
+        comm: String,
+        exe: String,
+        processes: u64,
+        conns: u64,
     }
-    let mut uids: Vec<u32> = procs.keys().chain(sockets.keys()).copied().collect();
-    for uid in explicit.keys() {
-        if let Ok(u) = uid.parse::<u32>() {
-            uids.push(u);
-        }
-    }
-    uids.sort_unstable();
-    uids.dedup();
-    uids.retain(|u| *u != 0 && *u != 65534);
-    let mut apps = Vec::new();
-    for uid in uids {
-        let (name, exe, pids) = if let Some((comms, pids, exe)) = procs.get(&uid) {
-            let name = comms
-                .iter()
-                .max_by_key(|(_, c)| **c)
-                .map(|(k, _)| k.clone())
-                .unwrap_or_else(|| uid_guess(uid));
-            (name, exe.clone(), *pids)
+    let mut groups: HashMap<String, RunGroup> = HashMap::new();
+    for proc in &procs {
+        let exe_clean = proc.exe.trim_end_matches(" (deleted)").to_string();
+        let exe_base = exe_clean
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let comm = proc.comm.trim().to_ascii_lowercase();
+        let key = if !exe_clean.is_empty() {
+            format!("{}:{}", proc.uid, exe_clean.to_ascii_lowercase())
+        } else if !comm.is_empty() {
+            format!("{}:c:{}", proc.uid, comm)
         } else {
-            (uid_guess(uid), String::new(), 0)
+            continue;
         };
-        let key = uid.to_string();
-        let action = explicit.get(&key).cloned().unwrap_or_else(|| policy.to_string());
+        let group = groups.entry(key).or_insert_with(|| RunGroup {
+            uid: proc.uid,
+            comm: if proc.comm.trim().is_empty() {
+                exe_base.clone()
+            } else {
+                proc.comm.trim().to_string()
+            },
+            exe: exe_clean.clone(),
+            processes: 0,
+            conns: 0,
+        });
+        group.processes += 1;
+        group.conns += process_socket_count(proc.pid, &inet);
+    }
+
+    let mut entries: HashMap<String, AppEntry> = HashMap::new();
+    for app in &installed {
+        let key = format!("d:{}:{}", app.uid, app.name.to_ascii_lowercase());
+        entries.insert(
+            key,
+            AppEntry {
+                uid: app.uid,
+                name: app.name.clone(),
+                exe: app.exec.clone(),
+                processes: 0,
+                conns: 0,
+                running: false,
+                installed: true,
+            },
+        );
+    }
+    let mut used_desktop: HashSet<String> = HashSet::new();
+    for (gkey, group) in groups {
+        let exe_base = group
+            .exe
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let exe_stem = exe_base
+            .split(['.', '-'])
+            .next()
+            .unwrap_or(&exe_base)
+            .to_string();
+        let mut best: Option<(u8, String)> = None;
+        for app in &installed {
+            if app.uid != group.uid {
+                continue;
+            }
+            let dkey = format!("d:{}:{}", app.uid, app.name.to_ascii_lowercase());
+            if used_desktop.contains(&dkey) {
+                continue;
+            }
+            let score = desktop_match_score(app, &group.comm, &exe_base, &exe_stem);
+            if score == 0 {
+                continue;
+            }
+            if best.as_ref().map_or(true, |(s, k)| score > *s || (score == *s && dkey < *k)) {
+                best = Some((score, dkey));
+            }
+        }
+        if let Some((_, dkey)) = best {
+            used_desktop.insert(dkey.clone());
+            if let Some(entry) = entries.get_mut(&dkey) {
+                entry.running = true;
+                entry.processes += group.processes;
+                entry.conns += group.conns;
+                if !group.exe.is_empty() {
+                    entry.exe = format!("{} · {}", entry.exe, group.exe);
+                }
+            }
+        } else {
+            let name = if !group.comm.trim().is_empty() {
+                group.comm.clone()
+            } else if !exe_base.is_empty() {
+                exe_base.clone()
+            } else {
+                uid_guess(group.uid)
+            };
+            entries.insert(
+                format!("p:{gkey}"),
+                AppEntry {
+                    uid: group.uid,
+                    name,
+                    exe: group.exe,
+                    processes: group.processes,
+                    conns: group.conns,
+                    running: true,
+                    installed: false,
+                },
+            );
+        }
+    }
+
+    // Explicit UID rules that currently have no process/desktop entry must
+    // remain visible so they can be reset from the UI.
+    for raw_uid in explicit.keys() {
+        let Ok(uid) = raw_uid.parse::<u32>() else {
+            continue;
+        };
+        if uid == 0 || uid == 65534 {
+            continue;
+        }
+        if !entries.values().any(|e| e.uid == uid) {
+            entries.insert(
+                format!("u:{uid}"),
+                AppEntry {
+                    uid,
+                    name: uid_guess(uid),
+                    exe: String::new(),
+                    processes: 0,
+                    conns: 0,
+                    running: false,
+                    installed: false,
+                },
+            );
+        }
+    }
+
+    let mut apps: Vec<(bool, u64, u64, String, u32, Value)> = Vec::with_capacity(entries.len());
+    for entry in entries.into_values() {
+        let key = entry.uid.to_string();
+        let explicit_rule = explicit.contains_key(&key);
+        let action = explicit
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| policy.to_string());
+        let sort_name = entry.name.to_ascii_lowercase();
         apps.push((
-            sockets.get(&uid).copied().unwrap_or(0),
-            pids,
-            uid,
+            entry.running,
+            entry.conns,
+            entry.processes,
+            sort_name,
+            entry.uid,
             json!({
-                "uid": uid, "name": name, "exe": exe, "processes": pids,
-                "conns": sockets.get(&uid).copied().unwrap_or(0),
-                "action": action, "explicit": explicit.contains_key(&key)
+                "uid": entry.uid,
+                "name": entry.name,
+                "exe": entry.exe,
+                "processes": entry.processes,
+                "conns": entry.conns,
+                "action": action,
+                "explicit": explicit_rule,
+                "running": entry.running,
+                "installed": entry.installed
             }),
         ));
     }
-    apps.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
-    apps.into_iter().map(|(_, _, _, v)| v).collect()
+    apps.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+    apps.into_iter().map(|(_, _, _, _, _, v)| v).collect()
 }
 
 pub struct Firewall {

@@ -38,6 +38,7 @@ BACKEND="auto"
 ACCEPT_TOS=0
 TOR_HOST="127.0.0.1"
 TOR_PORT=9050
+TOR_SALT=""
 ENDPOINTS=("162.159.198.2" "162.159.199.2")
 
 usage() {
@@ -75,9 +76,8 @@ Backends:
 Options:
   --count N        Number of slots (sets both --tor-count/--warp-count)
   --tor-count N    Tor slots for tor/both (default 20)
-  --warp-count N   WARP slots for warp/both (default: N from --count, else 20;
-                   for `both` without --count, defaults to 2 to avoid
-                   enrolling many WARP devices unexpectedly)
+  --warp-count N   WARP slots for warp/both (default: N from --count, else 20,
+                   so tor/warp/both give comparable exit-pool capacity)
   --base-port P    First WARP loopback port (default 18081; fewer than 18080)
 
 After install, import the generated list:
@@ -99,8 +99,16 @@ unit_name() { printf 'rethink-warp-%s.service' "$1"; }
 config_name() { printf 'config-%s.json' "$1"; }
 profile_name() { printf 'WARP-%s' "$1"; }
 tor_profile_name() { printf 'TOR-%s' "$1"; }
-tor_user() { printf 'rethink-%s' "$1"; }
-tor_pass() { printf 'rk-%s' "$1"; }
+# Per-install random credentials keep Tor's SOCKS isolation identity unique to
+# this machine/pool instead of reusing a deterministic global username.
+random_hex() {
+  local n="${1:-8}" out=""
+  out="$(od -An -N "$n" -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true)"
+  [ -n "$out" ] || out="$(printf '%04x%04x%04x%04x' $RANDOM $RANDOM $RANDOM $RANDOM)"
+  printf '%s' "$out"
+}
+tor_user() { printf 'bhr-%s-%s' "${TOR_SALT:-local}" "$1"; }
+tor_pass() { printf '%s' "$(random_hex 16)"; }
 key_for() { printf '%02d' "$1"; }
 port_for() { echo $((BASE_PORT + $1 - 1)); }
 
@@ -521,7 +529,7 @@ CONF
 
 cmd_install_both() {
   local tcount="${TOR_COUNT:-${COUNT:-20}}"
-  local wcount="${WARP_COUNT:-${COUNT:-2}}"
+  local wcount="${WARP_COUNT:-${COUNT:-20}}"
   validate_count "tor count" "$tcount"
   validate_count "warp count" "$wcount"
   validate_port_range "$wcount"
@@ -586,9 +594,11 @@ cmd_install() {
   if [ -n "$COUNT" ]; then
     validate_count "count" "$COUNT"
   fi
+  # Fresh isolation namespace for this install's Tor credential pairs.
+  TOR_SALT="$(random_hex 6)"
   case "$BACKEND" in
     auto)
-      if tor_reachable && [ -n "$(tor_exit_ip "rethink-01" "rk-01" || true)" ]; then
+      if tor_reachable && [ -n "$(tor_exit_ip "$(tor_user 01)" "$(tor_pass)" || true)" ]; then
         if [ "$ACCEPT_TOS" = 1 ]; then
           BACKEND=both
           echo "auto: Tor exit probe succeeded; keeping both Tor and WARP (--accept-tos)"
@@ -626,9 +636,19 @@ status_tor_pool() {
     echo "  Tor listener: unreachable (${TOR_HOST}:${TOR_PORT})"
     return 1
   fi
-  # Probe one exit first: if Tor's network is blocked, avoid waiting through
-  # every slot's timeout just to report unreachable.
-  ip="$(tor_exit_ip "rethink-01" "rk-01" || true)"
+  # Probe one exit first using the first saved profile's credentials so the
+  # probe exercises the same SOCKS isolation identity (not a fresh random one).
+  local first_line first_cred
+  first_line="$(grep -m1 '://' "$list" || true)"
+  if [ -n "$first_line" ]; then
+    first_cred="${first_line#*://}"
+    first_cred="${first_cred%%@*}"
+    user="${first_cred%%:*}"
+    pass="${first_cred#*:}"
+    ip="$(tor_exit_ip "$user" "$pass" || true)"
+  else
+    ip=""
+  fi
   if [ -z "$ip" ]; then
     echo "  Tor listener: reachable locally, but Tor exit probe failed (network blocks Tor or no circuit)"
     echo "  Tor profiles: $(wc -l < "$list" | tr -d ' ') saved (not probed now)"
@@ -716,7 +736,7 @@ cmd_status() {
   case "$BACKEND" in
     both)
       echo "backend: both (WARP + Tor)"
-      status_warp_pool "${BASE_PORT:-18081}" "${WARP_COUNT:-${COUNT:-2}}" && ok=1 || true
+      status_warp_pool "${BASE_PORT:-18081}" "${WARP_COUNT:-${COUNT:-20}}" && ok=1 || true
       status_tor_pool "$DATA_DIR/proxies-tor.txt" "$DATA_DIR/proxies.txt" && ok=1 || true
       ;;
     tor)

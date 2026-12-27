@@ -76,26 +76,26 @@ auth=(-H "X-Auth-Token: $TOKEN")
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
-"$BIN/rethinkd" --version 2>&1 | grep -q "$VERSION" || fail "rethinkd version"
+"$BIN/rethinkd" --version 2>&1 | grep "$VERSION" >/dev/null || fail "rethinkd version"
 
-curl -sf "http://127.0.0.1:$PORT/api/session" | grep -q '"authed":false' || fail "session"
+curl -sf "http://127.0.0.1:$PORT/api/session" | grep '"authed":false' >/dev/null || fail "session"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/status")" = "401" ] || fail "auth"
-curl -sf "${auth[@]}" "http://127.0.0.1:$PORT/api/status" | grep -q '"protected":true' || fail "status"
+curl -sf "${auth[@]}" "http://127.0.0.1:$PORT/api/status" | grep '"protected":true' >/dev/null || fail "status"
 curl -sf -o /dev/null "http://127.0.0.1:$PORT/" || fail "ui index"
 curl -sf -o /dev/null "http://127.0.0.1:$PORT/app.js" || fail "ui js"
 curl -sf -o /dev/null "http://127.0.0.1:$PORT/style.css" || fail "ui css"
 curl -sf -X POST "${auth[@]}" -d '{"domain":"smoke.test","action":"block"}' \
   "http://127.0.0.1:$PORT/api/dns/domain" >/dev/null || fail "block domain"
 curl -sf -X POST "${auth[@]}" -d '{"domain":"smoke.test"}' \
-  "http://127.0.0.1:$PORT/api/blocklists/test" | grep -q '"blocked":true' || fail "matcher"
+  "http://127.0.0.1:$PORT/api/blocklists/test" | grep '"blocked":true' >/dev/null || fail "matcher"
 curl -sf -X POST "${auth[@]}" -d '{"on":false}' "http://127.0.0.1:$PORT/api/protected" >/dev/null || fail "off"
 curl -sf -X POST "${auth[@]}" -d '{"on":true}' "http://127.0.0.1:$PORT/api/protected" >/dev/null || fail "on"
-RETHINK_CONFIG="$TMP/config.json" "$BIN/rethinkctl" status | grep -q "protection : ON" || fail "rethinkctl"
+RETHINK_CONFIG="$TMP/config.json" "$BIN/rethinkctl" status | grep "protection : ON" >/dev/null || fail "rethinkctl"
 
 # block-answer mode ----------------------------------------------------------
-curl -sf "${auth[@]}" "http://127.0.0.1:$PORT/api/dns" | grep -q '"block_mode":"sinkhole"' || fail "blockmode read"
+curl -sf "${auth[@]}" "http://127.0.0.1:$PORT/api/dns" | grep '"block_mode":"sinkhole"' >/dev/null || fail "blockmode read"
 curl -sf -X POST "${auth[@]}" -d '{"mode":"nxdomain"}' \
-  "http://127.0.0.1:$PORT/api/dns/blockmode" | grep -q '"block_mode":"nxdomain"' || fail "blockmode set"
+  "http://127.0.0.1:$PORT/api/dns/blockmode" | grep '"block_mode":"nxdomain"' >/dev/null || fail "blockmode set"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "${auth[@]}" -d '{"mode":"explode"}' \
   "http://127.0.0.1:$PORT/api/dns/blockmode")" = "400" ] || fail "blockmode validate"
 curl -sf -X POST "${auth[@]}" -d '{"mode":"sinkhole"}' \
@@ -103,34 +103,34 @@ curl -sf -X POST "${auth[@]}" -d '{"mode":"sinkhole"}' \
 
 # filtering mode (dns|firewall|both) ----------------------------------------
 curl -sf -X POST "${auth[@]}" -d '{"mode":"dns"}' \
-  "http://127.0.0.1:$PORT/api/mode" | grep -q '"mode":"dns"' || fail "mode dns"
+  "http://127.0.0.1:$PORT/api/mode" | grep '"mode":"dns"' >/dev/null || fail "mode dns"
 curl -sf -X POST "${auth[@]}" -d '{"mode":"firewall"}' \
-  "http://127.0.0.1:$PORT/api/mode" | grep -q '"mode":"firewall"' || fail "mode firewall"
+  "http://127.0.0.1:$PORT/api/mode" | grep '"mode":"firewall"' >/dev/null || fail "mode firewall"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "${auth[@]}" -d '{"mode":"sideways"}' \
   "http://127.0.0.1:$PORT/api/mode")" = "400" ] || fail "mode validate"
 curl -sf -X POST "${auth[@]}" -d '{"mode":"both"}' \
-  "http://127.0.0.1:$PORT/api/mode" | grep -q '"mode":"both"' || fail "mode both"
+  "http://127.0.0.1:$PORT/api/mode" | grep '"mode":"both"' >/dev/null || fail "mode both"
 
 # config export / import -----------------------------------------------------
-curl -sf "${auth[@]}" "http://127.0.0.1:$PORT/api/config" | grep -q '"firewall"' || fail "config export"
-if curl -sf "${auth[@]}" "http://127.0.0.1:$PORT/api/config" | grep -q '"token"'; then
+curl -sf "${auth[@]}" "http://127.0.0.1:$PORT/api/config" | grep '"firewall"' >/dev/null || fail "config export"
+if curl -sf "${auth[@]}" "http://127.0.0.1:$PORT/api/config" | grep '"token"' >/dev/null; then
   fail "config export leaks the token"
 fi
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "${auth[@]}" -d '{"nope":1}' \
   "http://127.0.0.1:$PORT/api/config")" = "400" ] || fail "config validate"
 
 # Fortinet bypass surface (no live probe in smoke: must work offline) --------
-curl -sf "${auth[@]}" "http://127.0.0.1:$PORT/api/bypass" | grep -q '"techniques"' || fail "bypass status"
+curl -sf "${auth[@]}" "http://127.0.0.1:$PORT/api/bypass" | grep '"techniques"' >/dev/null || fail "bypass status"
 curl -sf -X POST "${auth[@]}" -d '{"prefer":"dot","provider":"quad9"}' \
-  "http://127.0.0.1:$PORT/api/bypass" | grep -q '"provider":"quad9"' || fail "bypass update"
-RETHINK_CONFIG="$TMP/config.json" "$BIN/rethinkctl" bypass | grep -q "bypass enabled" || fail "rethinkctl bypass"
+  "http://127.0.0.1:$PORT/api/bypass" | grep '"provider":"quad9"' >/dev/null || fail "bypass update"
+RETHINK_CONFIG="$TMP/config.json" "$BIN/rethinkctl" bypass | grep "bypass enabled" >/dev/null || fail "rethinkctl bypass"
 curl -sf -X POST "${auth[@]}" -d '{"prefer":"doh","provider":"auto"}' \
   "http://127.0.0.1:$PORT/api/bypass" >/dev/null || fail "bypass restore"
 
 # extra rethinkctl checks ----------------------------------------------------
-RETHINK_CONFIG="$TMP/config.json" "$BIN/rethinkctl" list | grep -q "total:" || fail "rethinkctl list"
-RETHINK_CONFIG="$TMP/config.json" "$BIN/rethinkctl" test smoke.test | grep -q "BLOCKED" || fail "rethinkctl test"
-RETHINK_CONFIG="$TMP/config.json" "$BIN/rethinkctl" app list | grep -q "policy:" || fail "rethinkctl apps"
+RETHINK_CONFIG="$TMP/config.json" "$BIN/rethinkctl" list | grep "total:" >/dev/null || fail "rethinkctl list"
+RETHINK_CONFIG="$TMP/config.json" "$BIN/rethinkctl" test smoke.test | grep "BLOCKED" >/dev/null || fail "rethinkctl test"
+RETHINK_CONFIG="$TMP/config.json" "$BIN/rethinkctl" app list | grep "policy:" >/dev/null || fail "rethinkctl apps"
 
 # native Rust app selftest: headless, verifies API + every page's data, exits
 APP_OUT="$(RETHINK_CONFIG="$TMP/config.json" "$BIN/rethink-app" --selftest 5 2>&1)" || { echo "$APP_OUT"; fail "rethink-app"; }

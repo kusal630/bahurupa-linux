@@ -24,10 +24,10 @@ Bahurupa runs one small daemon that can own DNS for the whole system, installs d
 | **DNS filtering** | UDP+TCP server on `127.0.0.1:5300` (+ `127.0.0.42:53` when privileged), all port-53 traffic nat-redirected into it | ad / tracker / malware / social / gambling / adult / crypto lists with descriptions, auto-fetch when enabled or missing at startup, one-click preset lists (HaGeZi, OISD, Phishing Army, StevenBlack), custom URL lists with format auto-detection, per-domain block & allow with `*.wildcard` and `re:<regex>` rules, local DNS rewrites, sinkhole / NXDOMAIN / SERVFAIL / REFUSED replies, live query log |
 | **Encrypted DNS** | DoH (RFC 8484) + DoT (RFC 7858) over rustls with bootstrap IPs for well-known resolvers | system / plain / DoH / DoT upstreams; custom resolvers |
 | **Fortinet bypass** | Probes DoH/DoT/plain candidates, auto-selects the first working resolver, enables encrypted DNS + port-53 hijack; optional WARP/MASQUE HTTP/2 helper (`rethink-warp-helper`) supplies verified exits over TCP/443 when SNI/category filtering blocks sites | `rethinkctl bypass probe\|activate`, API and UI page; distinguishes configured-but-unprobed state from verified probe results instead of claiming “armed” with no reachable resolver; helper setup for filtered Wi-Fi; honest limitations listed in the app |
-| **Per-app firewall** | `RETHINK_APPS` chain jumped from `OUTPUT`, matched on `owner --uid-owner` | allow-list or block-list policy, per-app counters, app discovery from `/proc`, optional QUIC/UDP-443 block, IPv4/IPv6 destination denylist, per-app connection/process monitor (`/api/apps/usage`) |
+| **Per-app firewall** | `RETHINK_APPS` chain jumped from `OUTPUT`, matched on `owner --uid-owner` | allow-list or block-list policy, per-app counters, full application discovery from `/proc` plus installed system/user/Flatpak/Snap `.desktop` entries (enforcement stays per UID), optional QUIC/UDP-443 block, IPv4/IPv6 destination denylist, per-app connection/process monitor (`/api/apps/usage`) with larger 3+ row scroll panes |
 | **Transparent proxy** | `RETHINK_PROXY` chain REDIRECTs outbound TCP to a local listener which dials via your proxy | HTTP CONNECT, SOCKS5, and TLS-wrapped `https` / `socks5s` on TCP/443; LAN/domain bypass rules; configurable redirect-exempt CIDRs (defaults cover WARP endpoints so local tunnel helpers never loop) |
 | **Public-IP rotation** | Cycles round-robin through saved proxy profiles and verifies the exit public IP through each tunnel | Manual “Rotate IP” action + timed automatic rotation (1 s–30 days); **strict**: rotation selects only a genuinely fresh public IP that differs from the current IP and whose profile/IP is not in the cooldown pool — it probes cooled-down profiles too (so changed WARP IPs are noticed) but never silently reuses a previous IP and fails honestly when none is fresh; skips dead endpoints/siblings; probes every saved profile to list its observed public IP and report duplicate/shared IPs honestly; per-exit **Use again / Clear cooldown / Clear all cooldowns** controls (API `POST /api/proxy/rotation/release`, CLI `proxy-release`) let you explicitly make an IP/profile available again |
-| **Activity & stats** | in-memory rolling hour + 24h | queries/min series, top blocked domains plus “Top requested domains — allowed & blocked” with allowed/blocked counts and originating application attribution for both allowed and blocked lookups (best-effort `/proc` socket lookup on Linux; blocked proxy SNI/Host rejects included), DNS/firewall/proxy/system event feed with per-event `app` badge and separately retained blocked entries, independent scroll panes, mode-aware logging (DNS queries pause in firewall-only mode; firewall drop events appear as activity), GeoIP country/ASN stats. When the transparent proxy is enabled, QUIC (UDP/443) is dropped so browsers fall back to TCP, and TLS SNI / HTTP Host is checked against the same enabled blocklists (including Adult content) so apps using their own DoH cannot bypass DNS-list blocking. |
+| **Activity & stats** | persisted rolling hour + 24h (`0600` local state files) | queries/min series, top blocked domains plus “Top requested domains — allowed & blocked” with allowed/blocked counts and originating application attribution for both allowed and blocked lookups (best-effort `/proc` socket lookup on Linux; blocked proxy SNI/Host rejects included), DNS/firewall/proxy/system event feed with per-event `app` badge and separately retained blocked entries, independent scroll panes, inline **Block domain** actions from Logs/DNS rows, Home **All logs** scoped to the clicked query, mode-aware logging (DNS queries pause in firewall-only mode; firewall drop events appear as activity), GeoIP country/ASN stats. Query logs, activity events, statistics and app-usage samples survive daemon restarts and package updates. When the transparent proxy is enabled, QUIC (UDP/443) is dropped so browsers fall back to TCP, and TLS SNI / HTTP Host is checked against the same enabled blocklists (including Adult content) so apps using their own DoH cannot bypass DNS-list blocking. |
 
 Everything is undoable: `rethinkctl off` or the UI switch removes our chains/jumps and leaves the rest of your firewall untouched, because rules only live in our own chains.
 
@@ -78,7 +78,7 @@ RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --ui          # p
 
 ```bash
 make deb
-sudo dpkg -i dist/bahurupa_0.7.5_amd64.deb
+sudo dpkg -i dist/bahurupa_0.8.0_amd64.deb
 sudo apt-get install -f        # pulls in iptables / xdg-utils if needed
 ```
 
@@ -249,10 +249,11 @@ timed rotation genuinely changed the public IP.
 
 ```bash
 # 1. Unprivileged helper (Linux x86_64): pinned usque 5.0.0 + per-user services.
-#    --warp-count 19 registers 19 WARP slots on ports 18081..18099 (or --backend both
-#    adds 20 Tor slots too; --warp-count accepts up to 64). The default is a small pool.
-rethink-warp-helper install --accept-tos --warp-count 19
-rethink-warp-helper status                  # service state, WARP ports 18081..18099, exit IPs
+#    Defaults give every transport 20 slots: warp = 20 WARP exits, tor = 20
+#    credential-isolated Tor exits, both = 20 WARP + 20 Tor. Override with
+#    --count / --tor-count / --warp-count (2..64) when you need a different size.
+rethink-warp-helper install --accept-tos --warp-count 20
+rethink-warp-helper status                  # service state, WARP ports 18081..18100, exit IPs
 
 # 2. Import the generated exit pool and enable protection + rotation
 rethinkctl proxy-import --replace - < ~/.local/share/rethink-warp/proxies.txt
@@ -266,7 +267,8 @@ rethinkctl proxy-rotate                     # or POST /api/proxy/rotate — veri
 `rethink-warp-helper` is provided by the `.deb` (it is not required for normal
 filtering/DNS/proxy use) and can be removed with `rethink-warp-helper uninstall`. It
 accepts Cloudflare's WARP terms on your behalf only with `--accept-tos`, pins the `usque`
-download by SHA-256, stores credentials in `~/.local/share/rethink-warp` (0600), and
+download by SHA-256, generates per-install random Tor isolation credentials (no global
+deterministic usernames), stores credentials in `~/.local/share/rethink-warp` (0600), and
 installs a 5-second network/user-service watchdog that restarts stale slots after a
 Wi-Fi/route change and restarts stalled slots. Enable `sudo loginctl enable-linger
 "$USER"` if you want the helpers to start at boot before login.
@@ -294,7 +296,11 @@ Why it works and what it does **not** do:
   Tor profiles (carried through the bypass tunnel) produced 19+ more, for 24
   distinct public IPs observed live among 50 profiles (it then refuses instead of reusing an IP).
   Any cooldown entry can be released explicitly from the Proxy page or with
-  `rethinkctl proxy-release`.
+  `rethinkctl proxy-release`. Tor slots use per-install random SOCKS credentials for
+  `IsolateSOCKSAuth`, so separate installs do not share a deterministic isolation
+  namespace; WARP devices are individually registered. Neither client can force the
+  shared Tor/Cloudflare exit networks to hand out unique IPs per slot, so duplicates are
+  measured and reported instead of hidden.
 - The local helper dials public WARP endpoints. `proxy.exempt_cidrs` defaults to
   `162.159.192.0/20`, `188.114.96.0/22`, `2606:4700:103::/48`; their traffic RETURNs before
   the iptables REDIRECT, preventing an infinite loop into our own proxy. Any other local
@@ -317,7 +323,7 @@ The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.5). All 
 ## Repository layout
 
 ```text
-Cargo.toml                  Rust workspace (version 0.7.5)
+Cargo.toml                  Rust workspace (version 0.8.0)
 crates/rethink-core/        library: config, activity, dns (wire/upstream/server),
                             blocklists, http_client (rustls), firewall, proxy, geo,
                             bypass, client, util
@@ -338,7 +344,7 @@ src/, bin/, tests/          legacy Python implementation retained for reference
 * Root/CAP_NET_ADMIN is required for real `iptables`/`ip6tables` and binding port 53; without it the daemon still filters on high ports and reports firewall errors honestly.
 * `rethink-app --selftest [N]` runs headless against a running daemon, prints `rethink-selftest: connected=... pages=... trunc=0 keys=... errors=0`, and exits without opening a window — used by `make smoke` and CI.
 * Configure theme selection previews immediately and survives background status polls and in-flight snapshots until the daemon confirms the saved settings, so choosing “true black” (or any theme) no longer snaps back to dark before/while saving.
-* Source-app attribution for allowed and blocked DNS queries and blocked proxy requests is computed locally from `/proc` socket inodes and, for desktop apps using `systemd-resolved`, its varlink AF_UNIX peers (`NETLINK_SOCK_DIAG`), stored only in the daemon's in-memory activity rings, and never uploaded; it is best-effort and shows “Unknown app” when the process cannot be determined (for example due to permissions or an ambiguous concurrent lookup).
+* Source-app attribution for allowed and blocked DNS queries and blocked proxy requests is computed locally from `/proc` socket inodes and, for desktop apps using `systemd-resolved`, its varlink AF_UNIX peers (`NETLINK_SOCK_DIAG`), stored only in the daemon's local private (`0600`) state files, and never uploaded; it is best-effort and shows “Unknown app” when the process cannot be determined (for example due to permissions or an ambiguous concurrent lookup).
 * Local SOCKS5 endpoints such as Tor (`127.0.0.1:9050`) get a longer handshake budget (up to 12 s) for public-IP/profile probes instead of the 4 s remote-endpoint cap, so slow circuit setup no longer surfaces as a spurious “socks5 connect reply: timed out” error; genuinely unreachable or blocked exits still report the real transport error.
 * Rotation through a local Tor exit automatically activates the Fortinet Bypass profile first when it is not already effective (and reports the real activation error if that fails); background per-profile probing and the Proxy page warn “Tor exit needs Fortinet Bypass active…” instead of silently reconfigure the system or showing a misleading timeout.
 

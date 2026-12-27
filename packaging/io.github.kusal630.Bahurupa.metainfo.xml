@@ -69,6 +69,18 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.8.0" date="2026-12-27">
+      <description>
+        <p>Logs actions, full application visibility, persistent history, larger firewall panes and exit-pool parity.</p>
+        <ul>
+          <li>Logs &amp; Activity rows now have an inline Block domain action, and Home’s All logs opens Logs scoped to the clicked query instead of all laptop activity.</li>
+          <li>Applications on the Firewall page now list installed desktop applications plus individually discovered running processes/apps, while firewall rules remain per UID; per-app monitor and Applications panes are enlarged.</li>
+          <li>DNS query/blocked logs, activity events, statistics and app-usage samples are persisted across restarts and package updates in private 0600 local state files.</li>
+          <li>Exit-pool helper now defaults to 20 slots per transport (Tor, WARP and both) and uses per-install random Tor isolation credentials; duplicate/shared public IPs remain honestly reported.</li>
+          <li>Docs/api examples cleaned of personal sample names, and API contracts updated.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.7.5" date="2026-12-26">
       <description>
         <p>More reliable local source-app attribution for systemd-resolved users, plus documentation and legal/contributor clarity.</p>

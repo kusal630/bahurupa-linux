@@ -170,3 +170,44 @@ pub fn secure_eq(a: &str, b: &str) -> bool {
     }
     diff == 0
 }
+
+/// Atomically replace a private daemon state file (mode 0600 on Unix).
+/// Writes a sibling temp file, fsyncs it, then renames so a crash mid-write can
+/// never leave a truncated state file. Parent directories are created.
+pub fn write_private_file(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create state dir: {e}"))?;
+        }
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let result = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp).map_err(|e| format!("open state temp: {e}"))?;
+        file.write_all(data).map_err(|e| format!("write state: {e}"))?;
+        file.sync_all().map_err(|e| format!("sync state: {e}"))?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        if std::fs::rename(&tmp, path).is_err() {
+            // Windows cannot rename over an existing file.
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path).map_err(|e| format!("replace state: {e}"))?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}

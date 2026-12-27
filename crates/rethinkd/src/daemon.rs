@@ -19,7 +19,7 @@ use rethink_core::proxy::{
     fetch_public_ip_direct, fetch_public_ip_via_proxy, is_transport_proxy_error, parse_proxies,
     profiles_contain, verify_tunnel, TransparentProxy,
 };
-use rethink_core::util::{euid, has_admin_privileges, has_capability, has_kernel_firewall, kernel_release, now_secs, os_name};
+use rethink_core::util::{euid, has_admin_privileges, has_capability, has_kernel_firewall, kernel_release, now_secs, os_name, write_private_file};
 use rethink_core::wireguard::{self, WireGuardManager};
 use std::collections::HashMap;
 use std::path::Path;
@@ -42,6 +42,10 @@ pub struct Daemon {
     pub bypass: Arc<BypassManager>,
     pub wireguard: WireGuardManager,
     pub wg_dir: PathBuf,
+    /// Private runtime state directory (`/var/lib/rethinkd` for system
+    /// configs, config parent otherwise) used for durable activity/usage.
+    state_dir: PathBuf,
+    state_flush_at: Mutex<i64>,
     pub dns: Mutex<Option<DnsServer>>,
     pub last_proxy_test: Mutex<Option<Value>>,
     pub public_ip: Mutex<Option<Value>>,
@@ -65,6 +69,46 @@ pub struct Daemon {
 struct AppUsageMonitor {
     last_sample: i64,
     samples: Vec<Value>,
+    dirty: bool,
+}
+
+fn load_activity_state(activity: &Activity, state_dir: &Path, log_size: usize) -> bool {
+    let path = state_dir.join("activity-state.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(value) => {
+            let restored = activity.restore(&value, log_size);
+            if !restored {
+                eprintln!("state: ignoring incompatible activity state at {}", path.display());
+            }
+            restored
+        }
+        Err(err) => {
+            eprintln!("state: ignoring corrupt activity state at {} ({err})", path.display());
+            false
+        }
+    }
+}
+
+fn load_usage_state(state_dir: &Path) -> AppUsageMonitor {
+    let path = state_dir.join("usage-state.json");
+    let mut monitor = AppUsageMonitor::default();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return monitor;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        eprintln!("state: ignoring corrupt app usage state at {}", path.display());
+        return monitor;
+    };
+    if let Some(last) = value["last_sample"].as_i64() {
+        monitor.last_sample = last;
+    }
+    if let Some(samples) = value["samples"].as_array() {
+        monitor.samples = samples.iter().rev().take(120).rev().cloned().collect();
+    }
+    monitor
 }
 
 impl Daemon {
@@ -83,8 +127,10 @@ impl Daemon {
                 .unwrap_or_else(|| PathBuf::from("."))
         };
         let cache_dir = data_dir.join("cache");
+        let state_dir = data_dir.clone();
         let log_size = cfg.with(|c| c.dns.log_size);
         let activity = Arc::new(Activity::new(log_size));
+        load_activity_state(&activity, &state_dir, log_size);
         let geo = Arc::new(Geo::new());
         let blocklists = Arc::new(BlocklistManager::new(cache_dir));
         let upstream = Arc::new(Upstream::new());
@@ -93,6 +139,7 @@ impl Daemon {
         let proxy = Arc::new(TransparentProxy::new(cfg.clone(), activity.clone(), blocklists.clone()));
         let bypass = Arc::new(BypassManager::new());
 
+        let usage_monitor = load_usage_state(&state_dir);
         let daemon = Arc::new(Self {
             cfg,
             activity,
@@ -104,6 +151,8 @@ impl Daemon {
             bypass,
             wireguard: WireGuardManager::new(),
             wg_dir,
+            state_dir,
+            state_flush_at: Mutex::new(0),
             dns: Mutex::new(None),
             last_proxy_test: Mutex::new(None),
             public_ip: Mutex::new(None),
@@ -111,7 +160,7 @@ impl Daemon {
             profile_probe_busy: AtomicBool::new(false),
             profile_probe_at: Mutex::new(0),
             rotation_busy: AtomicBool::new(false),
-            usage: Mutex::new(AppUsageMonitor::default()),
+            usage: Mutex::new(usage_monitor),
             fw_blocked_seen: Mutex::new(HashMap::new()),
             started: now_secs(),
             dry_run,
@@ -230,6 +279,7 @@ impl Daemon {
 
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.flush_state(true);
         // Remove kernel redirects first so even a slow listener shutdown never
         // leaves traffic pointed at a dead port.
         if self.dry_run || Firewall::available() {
@@ -755,7 +805,15 @@ impl Daemon {
             }
             seen.retain(|uid, _| present.contains(uid));
         }
-        let apps: Vec<Value> = all
+        let active: Vec<&Value> = all
+            .iter()
+            .filter(|a| {
+                a["running"].as_bool().unwrap_or(false)
+                    || a["conns"].as_u64().unwrap_or(0) > 0
+                    || a["processes"].as_u64().unwrap_or(0) > 0
+            })
+            .collect();
+        let apps: Vec<Value> = active
             .iter()
             .take(24)
             .map(|a| {
@@ -766,16 +824,17 @@ impl Daemon {
                 })
             })
             .collect();
-        let total_conns: u64 = all
+        let total_conns: u64 = active
             .iter()
             .map(|a| a["conns"].as_u64().unwrap_or(0))
             .sum();
-        let mut u = self.usage.lock().unwrap();
+        let mut u = self.usage.lock().unwrap_or_else(|e| e.into_inner());
         u.last_sample = now;
+        u.dirty = true;
         u.samples.push(json!({
             "ts": now,
             "total_conns": total_conns,
-            "app_count": all.len(),
+            "app_count": active.len(),
             "apps": apps
         }));
         if u.samples.len() > 120 {
@@ -787,6 +846,59 @@ impl Daemon {
 
     pub fn usage_tick(&self, now: i64) {
         let _ = self.sample_app_usage(now, false);
+        self.flush_state(false);
+    }
+
+    fn activity_state_path(&self) -> PathBuf {
+        self.state_dir.join("activity-state.json")
+    }
+
+    fn usage_state_path(&self) -> PathBuf {
+        self.state_dir.join("usage-state.json")
+    }
+
+    /// Persist activity logs/stats and app-usage samples. Dirty flags are only
+    /// cleared after a successful atomic write, so a transient error retries
+    /// on the next maintenance tick and state is not lost on shutdown.
+    pub fn flush_state(&self, force: bool) {
+        let now = now_secs();
+        if !force {
+            let last = self
+                .state_flush_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if now - *last < 2 {
+                return;
+            }
+        }
+        *self
+            .state_flush_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = now;
+        if let Some(value) = self.activity.snapshot_if_dirty() {
+            let text = serde_json::to_vec(&value).unwrap_or_default();
+            if let Err(err) = write_private_file(&self.activity_state_path(), &text) {
+                self.activity.mark_dirty();
+                eprintln!("state: failed to save activity: {err}");
+            }
+        }
+        let usage_json = {
+            let mut u = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+            if u.dirty {
+                u.dirty = false;
+                Some(json!({"version": 1, "last_sample": u.last_sample, "samples": u.samples}))
+            } else {
+                None
+            }
+        };
+        if let Some(value) = usage_json {
+            let text = serde_json::to_vec(&value).unwrap_or_default();
+            if let Err(err) = write_private_file(&self.usage_state_path(), &text) {
+                let mut u = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+                u.dirty = true;
+                eprintln!("state: failed to save app usage: {err}");
+            }
+        }
     }
 
     /// Per-app network monitor: active sockets/processes sampled from `/proc`

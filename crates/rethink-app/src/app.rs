@@ -201,6 +201,10 @@ pub struct RethinkApp {
     // Logs / apps filters
     app_filter: String,
     logs_search: String,
+    /// Exact normalized query (DNS name or proxy host) when arriving from a
+    /// specific log row/activity action. Unlike `logs_search` this never
+    /// matches other domains that merely contain the same text.
+    logs_scope: String,
     logs_filter: String,
     logs_tab: String,
 }
@@ -304,6 +308,7 @@ impl RethinkApp {
             import_text: String::new(),
             app_filter: String::new(),
             logs_search: String::new(),
+            logs_scope: String::new(),
             logs_filter: "all".into(),
             logs_tab: "both".into(),
         }
@@ -1640,6 +1645,86 @@ fn add_domain_rule(app: &mut RethinkApp) {
         );
         app.domain_input.clear();
     }
+}
+
+/// Return the domain to block when a Logs/Activity row offers an inline
+/// "Block domain" action. Non-domain/system events and names already covered
+/// by an explicit per-domain block or allow rule are skipped.
+fn log_domain_to_block(
+    kind: &str,
+    name: &str,
+    block_rules: &[String],
+    allow_rules: &[String],
+) -> Option<String> {
+    let host = match kind {
+        "dns" => name.trim(),
+        "proxy" => name.split(" (").next().unwrap_or(name).trim(),
+        _ => return None,
+    };
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    if host.starts_with('.') || host.ends_with('.') {
+        return None;
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let covered = |rules: &[String]| {
+        rules.iter().any(|raw| {
+            let rule = raw.trim().to_ascii_lowercase();
+            if rule.is_empty() {
+                return false;
+            }
+            if let Some(suffix) = rule.strip_prefix("*.") {
+                host == suffix || host.ends_with(&format!(".{suffix}"))
+            } else {
+                rule == host
+            }
+        })
+    };
+    if covered(block_rules) || covered(allow_rules) {
+        return None;
+    }
+    Some(host)
+}
+
+/// Normalize a DNS query name or proxy-block host for exact comparison.
+/// Also strips the `" (reason)"` suffix used by proxy activity labels and
+/// trailing dots used in fully-qualified DNS names.
+fn normalise_log_query(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if let Some(pos) = s.find(" (") {
+        s.truncate(pos);
+    }
+    while s.ends_with('.') {
+        s.pop();
+    }
+    s.trim().to_string()
+}
+
+/// Whether an activity event belongs to the exact scoped query. Events that
+/// are not DNS/proxy entries never match an active query scope.
+fn log_event_matches_scope(ev: &Value, scope: &str) -> bool {
+    if scope.is_empty() {
+        return true;
+    }
+    if !matches!(ev["kind"].as_str(), Some("dns" | "proxy")) {
+        return false;
+    }
+    normalise_log_query(ev["name"].as_str().unwrap_or("")) == scope
+}
+
+/// Whether a DNS log entry belongs to the exact scoped query.
+fn log_dns_matches_scope(entry: &Value, scope: &str) -> bool {
+    if scope.is_empty() {
+        return true;
+    }
+    normalise_log_query(entry["name"].as_str().unwrap_or("")) == scope
 }
 
 fn check_domain_test(app: &mut RethinkApp) {
@@ -2981,7 +3066,31 @@ impl RethinkApp {
                             if let Some(reason) = ev["reason"].as_str() {
                                 ui.add(egui::Label::new(RichText::new(reason).size(11.5).color(p.dim)).wrap());
                             }
-                            if ui.add(egui::Button::new(RichText::new("All logs").size(11.5).color(p.accent)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
+                            let scope_query = if matches!(ev["kind"].as_str(), Some("dns" | "proxy")) {
+                                normalise_log_query(ev["name"].as_str().unwrap_or(""))
+                            } else {
+                                String::new()
+                            };
+                            if !scope_query.is_empty()
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("All logs")
+                                                .size(11.5)
+                                                .color(p.accent),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE),
+                                    )
+                                    .on_hover_text(format!("Show Logs for exactly {scope_query}"))
+                                    .clicked()
+                            {
+                                // Scope the Logs page to exactly this query so
+                                // other domains containing the text never leak in.
+                                self.logs_scope = scope_query;
+                                self.logs_search.clear();
+                                self.logs_filter = "all".into();
+                                self.logs_tab = "both".into();
                                 self.page = Page::Logs;
                             }
                         });
@@ -3167,7 +3276,7 @@ impl RethinkApp {
             if u_apps.is_empty() {
                 ui.label(RichText::new("No active applications sampled yet.").size(12.0).color(p.dim));
             } else {
-                ScrollArea::vertical().id_salt("app_usage_scroll").max_height(230.0).auto_shrink([false, true]).show(ui, |ui| {
+                ScrollArea::vertical().id_salt("app_usage_scroll").max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
                     for app in u_apps.iter().take(24) {
                         Frame::new()
                             .fill(p.card2)
@@ -3218,7 +3327,7 @@ impl RethinkApp {
             });
             ui.add_space(6.0);
             let needle = self.app_filter.trim().to_ascii_lowercase();
-            ScrollArea::vertical().id_salt("apps_list_scroll").max_height(480.0).auto_shrink([false, true]).show(ui, |ui| {
+            ScrollArea::vertical().id_salt("apps_list_scroll").max_height(620.0).auto_shrink([false, true]).show(ui, |ui| {
                 let mut shown = 0;
                 for app in &apps_all {
                     let uid = app["uid"].as_u64().unwrap_or(0);
@@ -3265,6 +3374,11 @@ impl RethinkApp {
                                             );
                                             if explicit {
                                                 pill(ui, "custom rule", p.accent);
+                                            }
+                                            if app["running"].as_bool().unwrap_or(false) {
+                                                pill(ui, "running", p.accent2);
+                                            } else if app["installed"].as_bool().unwrap_or(false) {
+                                                pill(ui, "installed", p.dim);
                                             }
                                         });
                                         ui.add(
@@ -5895,6 +6009,22 @@ impl RethinkApp {
             .as_array()
             .cloned()
             .unwrap_or_default();
+        let block_rules: Vec<String> = self.snapshot.dns["block"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let allow_rules: Vec<String> = self.snapshot.dns["allow"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         // Use the same daemon-wide counters as Home/Statistics so the Logs
         // page can never disagree with the dashboard block totals.
         let stats = self.snapshot.stats.clone();
@@ -5958,6 +6088,20 @@ impl RethinkApp {
         }
 
         section(ui, "Filter", |ui| {
+            if !self.logs_scope.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Exact query scope:").size(12.0).color(p.dim));
+                    pill(ui, &self.logs_scope, p.accent);
+                    if ui
+                        .add(secondary_button("Clear query scope"))
+                        .on_hover_text("Return to all queries/events (normal search still applies)")
+                        .clicked()
+                    {
+                        self.logs_scope.clear();
+                    }
+                });
+                ui.add_space(6.0);
+            }
             let w = ui.available_width();
             let mut clear = false;
             if w >= 1020.0 {
@@ -6029,6 +6173,7 @@ impl RethinkApp {
         });
 
         let needle = self.logs_search.trim().to_ascii_lowercase();
+        let scope = normalise_log_query(&self.logs_scope);
         let blocked_only = self.logs_filter == "blocked";
         let allowed_only = self.logs_filter == "allowed";
         let show_activity = self.logs_tab == "both" || self.logs_tab == "activity";
@@ -6050,6 +6195,9 @@ impl RethinkApp {
                         return false;
                     }
                     if allowed_only && action != "allowed" {
+                        return false;
+                    }
+                    if !log_event_matches_scope(ev, &scope) {
                         return false;
                     }
                     if needle.is_empty() {
@@ -6074,7 +6222,9 @@ impl RethinkApp {
             };
             section_sub(ui, &format!("Activity feed ({})", filtered.len()), Some(activity_sub), |ui| {
                 if filtered.is_empty() {
-                    let msg = if blocked_only {
+                    let msg = if !scope.is_empty() {
+                        "No activity recorded for this exact query with the current filters."
+                    } else if blocked_only {
                         "No blocked events recorded yet."
                     } else {
                         "No matching activity yet."
@@ -6112,6 +6262,30 @@ impl RethinkApp {
                                     if let Some(reason) = ev["reason"].as_str() {
                                         ui.add(egui::Label::new(RichText::new(reason).size(11.0).color(p.dim)).wrap());
                                     }
+                                    let kind = ev["kind"].as_str().unwrap_or("");
+                                    let name = ev["name"].as_str().unwrap_or("");
+                                    if let Some(domain) =
+                                        log_domain_to_block(kind, name, &block_rules, &allow_rules)
+                                    {
+                                        let btn = egui::Button::new(
+                                            RichText::new("Block domain").size(10.5).color(p.bad),
+                                        )
+                                        .fill(alpha(p.bad, 14))
+                                        .stroke(Stroke::new(1.0, alpha(p.bad, 80)));
+                                        if ui
+                                            .add(btn)
+                                            .on_hover_text(format!(
+                                                "Block {domain} for every app (per-domain rule)"
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.send(
+                                                "POST",
+                                                "/api/dns/domain",
+                                                Some(json!({"domain": domain, "action": "block"})),
+                                            );
+                                        }
+                                    }
                                 });
                             });
                         ui.add_space(1.5);
@@ -6138,6 +6312,9 @@ impl RethinkApp {
                     if allowed_only && blocked {
                         return false;
                     }
+                    if !log_dns_matches_scope(entry, &scope) {
+                        return false;
+                    }
                     if needle.is_empty() {
                         return true;
                     }
@@ -6159,7 +6336,9 @@ impl RethinkApp {
             };
             section_sub(ui, &format!("DNS query log ({})", filtered.len()), Some(dns_sub), |ui| {
                 if filtered.is_empty() {
-                    let msg = if blocked_only {
+                    let msg = if !scope.is_empty() {
+                        "No DNS queries recorded for this exact query with the current filters."
+                    } else if blocked_only {
                         "No blocked DNS queries recorded yet."
                     } else {
                         "No matching DNS queries recorded yet."
@@ -6190,6 +6369,32 @@ impl RethinkApp {
                                     }
                                     if let Some(reason) = entry["reason"].as_str() {
                                         ui.add(egui::Label::new(RichText::new(reason).size(11.0).color(p.dim)).wrap());
+                                    }
+                                    let name = entry["name"].as_str().unwrap_or("");
+                                    if let Some(domain) = log_domain_to_block(
+                                        "dns",
+                                        name,
+                                        &block_rules,
+                                        &allow_rules,
+                                    ) {
+                                        let btn = egui::Button::new(
+                                            RichText::new("Block domain").size(10.5).color(p.bad),
+                                        )
+                                        .fill(alpha(p.bad, 14))
+                                        .stroke(Stroke::new(1.0, alpha(p.bad, 80)));
+                                        if ui
+                                            .add(btn)
+                                            .on_hover_text(format!(
+                                                "Block {domain} for every app (per-domain rule)"
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.send(
+                                                "POST",
+                                                "/api/dns/domain",
+                                                Some(json!({"domain": domain, "action": "block"})),
+                                            );
+                                        }
                                     }
                                 });
                             });
@@ -7036,6 +7241,38 @@ mod tests {
         assert_eq!(chosen_theme("true-black", "true-black", false, true), "true-black");
         // Before initial sync the saved daemon theme is authoritative.
         assert_eq!(chosen_theme("light", "dark", true, false), "light");
+    }
+
+    #[test]
+    fn exact_query_scope_matches_only_that_query() {
+        use serde_json::json;
+        assert_eq!(normalise_log_query("  Example.COM. "), "example.com");
+        assert_eq!(normalise_log_query("example.com (blocklist)"), "example.com");
+        let scope = normalise_log_query("example.com");
+        // Same query, different case/trailing dot matches.
+        assert!(log_dns_matches_scope(&json!({"name": "EXAMPLE.com."}), &scope));
+        assert!(log_event_matches_scope(
+            &json!({"kind": "dns", "name": "example.com"}),
+            &scope
+        ));
+        assert!(log_event_matches_scope(
+            &json!({"kind": "proxy", "name": "example.com (blocklist)"}),
+            &scope
+        ));
+        // Subdomains, suffixes and other event kinds must not leak in.
+        assert!(!log_dns_matches_scope(&json!({"name": "sub.example.com"}), &scope));
+        assert!(!log_dns_matches_scope(&json!({"name": "notexample.com"}), &scope));
+        assert!(!log_event_matches_scope(
+            &json!({"kind": "dns", "name": "sub.example.com"}),
+            &scope
+        ));
+        assert!(!log_event_matches_scope(
+            &json!({"kind": "firewall", "name": "example.com"}),
+            &scope
+        ));
+        // Empty scope leaves the normal log/search flow untouched.
+        assert!(log_dns_matches_scope(&json!({"name": "anything.test"}), ""));
+        assert!(log_event_matches_scope(&json!({"kind": "system", "name": "x"}), ""));
     }
 
     #[test]

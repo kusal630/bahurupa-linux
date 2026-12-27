@@ -1,6 +1,7 @@
 //! In-memory activity: rolling DNS log, event feed, per-minute and hourly stats.
 
 use crate::util::now_secs;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Mutex;
@@ -11,14 +12,16 @@ pub const HOURS: usize = 24;
 /// proxy relays can never hide recent blocks from the Logs & Activity page.
 pub const BLOCKED_EVENTS: usize = 300;
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct DomainAgg {
     count: u64,
     blocked: u64,
     apps: HashMap<String, u64>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Inner {
     log: VecDeque<Value>,
     blocked_log: VecDeque<Value>,
@@ -37,6 +40,8 @@ struct Inner {
     blocked: u64,
     dropped_packets: u64,
     relayed: u64,
+    #[serde(skip)]
+    dirty: bool,
 }
 
 pub struct Activity {
@@ -71,7 +76,8 @@ impl Activity {
         uid: Option<u32>,
     ) {
         let now = now_secs();
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.dirty = true;
         g.queries += 1;
         *g.by_type.entry(qtype.to_string()).or_insert(0) += 1;
         record_domain(&mut g, name, blocked, app);
@@ -144,7 +150,8 @@ impl Activity {
             return;
         }
         let now = now_secs();
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.dirty = true;
         g.dropped_packets += packets;
         let event = json!({
             "t": now, "kind": "firewall", "name": if app.is_empty() { format!("uid {uid}") } else { app.to_string() },
@@ -172,7 +179,8 @@ impl Activity {
         uid: Option<u32>,
     ) {
         let now = now_secs();
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.dirty = true;
         if action == "relayed" {
             g.relayed += 1;
         }
@@ -211,7 +219,8 @@ impl Activity {
     /// the activity feed visibly reflects administrative actions.
     pub fn system_event(&self, message: &str) {
         let now = now_secs();
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.dirty = true;
         g.events.push_front(json!({
             "t": now, "kind": "system", "name": message, "action": "changed",
             "reason": Value::Null, "uid": Value::Null, "app": Value::Null
@@ -221,40 +230,96 @@ impl Activity {
         }
     }
 
+    /// Save/restore durable state. Lock poisoning from a panic in another
+    /// thread must never take down persistence or the daemon.
+    pub fn snapshot_if_dirty(&self) -> Option<Value> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.dirty {
+            return None;
+        }
+        g.dirty = false;
+        match serde_json::to_value(&*g) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                g.dirty = true;
+                None
+            }
+        }
+    }
+
+    pub fn mark_dirty(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.dirty = true;
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::to_value(&*g).unwrap_or_else(|_| Value::Null)
+    }
+
+    /// Restore persisted logs/stats. Returns false (keeping current empty
+    /// state) when the payload is corrupt or from an incompatible shape.
+    pub fn restore(&self, value: &Value, log_size: usize) -> bool {
+        let mut next: Inner = match serde_json::from_value(value.clone()) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        next.dirty = false;
+        while next.log.len() > log_size {
+            next.log.pop_back();
+        }
+        while next.blocked_log.len() > log_size {
+            next.blocked_log.pop_back();
+        }
+        while next.events.len() > 600 {
+            next.events.pop_back();
+        }
+        while next.blocked_events.len() > BLOCKED_EVENTS {
+            next.blocked_events.pop_back();
+        }
+        while next.buckets.len() > BUCKETS {
+            next.buckets.pop_front();
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *g = next;
+        true
+    }
+
     pub fn clear_log(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.dirty = true;
         g.log.clear();
         g.blocked_log.clear();
     }
 
     pub fn log(&self, limit: usize) -> Vec<Value> {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.log.iter().take(limit).cloned().collect()
     }
 
     pub fn blocked_log(&self, limit: usize) -> Vec<Value> {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.blocked_log.iter().take(limit).cloned().collect()
     }
 
     pub fn events(&self, limit: usize) -> Vec<Value> {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.events.iter().take(limit).cloned().collect()
     }
 
     pub fn blocked_events(&self, limit: usize) -> Vec<Value> {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.blocked_events.iter().take(limit).cloned().collect()
     }
 
     pub fn counters(&self) -> Value {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         json!({"dropped_packets": g.dropped_packets, "relayed": g.relayed})
     }
 
     pub fn dns_stats(&self) -> Value {
         let now = now_secs();
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let total = g.queries;
         let blocked = g.blocked;
         let now_min = now - now % 60;

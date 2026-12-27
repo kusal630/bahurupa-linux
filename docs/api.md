@@ -17,13 +17,13 @@ Errors everywhere else: `{"error": "<message>"}` with 4xx/5xx.
 ## Endpoints
 
 ### GET /api/session
-`{"authed": true|false, "version": "0.7.5"}` — no auth required; lets the UI decide
+`{"authed": true|false, "version": "0.8.0"}` — no auth required; lets the UI decide
 whether to show the token screen.
 
 ### GET /api/status
 ```json
 {
-  "authed": true, "version": "0.7.5", "uptime_s": 1234,
+  "authed": true, "version": "0.8.0", "uptime_s": 1234,
   "protected": true, "mode": "both",
   "privileged": false, "limited": true, "admin_available": false,
   "dry_run": true, "platform": "linux",
@@ -99,13 +99,20 @@ Powers the Stats world map + contacted-provider rows.
 ### GET /api/apps
 ```json
 {"policy": "allow",
- "apps": [{"uid": 1000, "name": "kusal", "exe": "/usr/bin/firefox",
-           "processes": 12, "conns": 5, "action": "allow",
+ "apps": [{"uid": 1000, "name": "Firefox", "exe": "/usr/bin/firefox",
+           "processes": 12, "conns": 5, "action": "allow", "explicit": false,
+           "running": true, "installed": true,
            "packets": 123, "dropped": 4}]}
 ```
 `policy`: `allow` = everything allowed except apps explicitly `block`ed;
 `block` = everything blocked except apps explicitly `allow`ed.
 `action`: the explicit rule (`allow`/`block`), or the policy default when none.
+`explicit` marks a saved per-UID rule. `apps` lists both running processes/apps
+(grouped by executable) and installed desktop applications discovered from system,
+user, Flatpak and Snap `.desktop` entries, with `running`/`installed` flags; search
+matches name, UID or executable. Firewall enforcement remains per UID: setting or
+resetting an action applies to that application's UID (`firewall.apps`), including all
+of its processes and installed entry.
 
 * `POST /api/apps` `{"uid":1000,"action":"block"}` → updated `{"ok":true}`
 * `DELETE /api/apps/<uid>` → remove the explicit rule → `{"ok":true}`
@@ -114,7 +121,9 @@ Powers the Stats world map + contacted-provider rows.
 
 ### GET /api/apps/usage
 Per-app connection/process monitor sampled from `/proc` on a 5 s timer and kept in a
-short in-memory ring (120 samples / ~10 minutes).
+rolling 120-sample / ~10-minute ring persisted across restarts in a private `0600`
+state file (`usage-state.json`). `app_count`/`total_conns` reflect active
+running processes only.
 ```json
 {"sample_interval_s": 5, "samples": [{"t": 1690000000, "app_count": 12,
   "total_conns": 41, "total_processes": 230, "apps": [...]}],
@@ -362,7 +371,7 @@ records a `system` event (“Filtering mode set to …”) in `/api/activity`.
 ```json
 {"theme":"dark","start_protected":true,"log_level":"info",
  "listen":"127.0.0.1:8777","token_hint":"a1b2c3d4",
- "version":"0.7.5","uptime_s":120,"dry_run":false}
+ "version":"0.8.0","uptime_s":120,"dry_run":false}
 ```
 * `POST /api/settings` → `{"ok":true}`
 
@@ -371,6 +380,13 @@ drops QUIC (UDP/443) so browsers fall back to TCP through the proxy and checks t
 TLS SNI / HTTP Host against the same enabled DNS blocklists (including `adult`).
 Blocked connections are recorded as `proxy` `blocked` activity events and appear in
 `blocked_events`.
+
+DNS query logs, blocked logs, activity events, statistics and app-usage samples are
+persisted across daemon restarts and package updates in private `0600` files under
+`/var/lib/rethinkd` for the system config, or the config directory for unprivileged
+configs (`activity-state.json`, `usage-state.json`). The Logs page offers inline
+**Block domain** actions for DNS/proxy rows (calling `POST /api/dns/domain`) and Home's
+**All logs** opens Logs scoped to that single query.
 
 ### GET /api/activity?limit=200
 ```json
