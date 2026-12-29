@@ -2,7 +2,9 @@
 
 **System-wide DNS firewall, per-app blocker, transparent proxy and encrypted DNS / filtered-network bypass toolkit for Linux desktops — a native Rust workspace inspired by modern Android DNS firewall apps.**
 
-> ☕ **Support Bahurupa:** [Buy Me a Coffee](https://buymeacoffee.com/kusal630)
+🌐 **[Website and downloads](https://kusal630.github.io/bahurupa-linux/)** · ☕ **[Buy Me a Coffee](https://buymeacoffee.com/kusal630)**
+
+> **Platform support:** Linux is the primary supported platform. Windows and macOS builds run in [limited mode](#windows--macos-limited-mode): the firewall, port-53 hijack and transparent proxy are Linux-only.
 
 Bahurupa runs one small daemon that can own DNS for the whole system, installs dedicated `iptables`/`ip6tables` chains for per-app policy, and transparently routes outbound TCP through your own HTTP/SOCKS5 or TLS-wrapped proxy. Everything is controlled from the native desktop app, the local web UI on `127.0.0.1:8777`, or the `rethinkctl` CLI.
 
@@ -176,7 +178,7 @@ background at daemon start when missing, and enabling an empty category fetches 
 automatically, so counts populate without a manual refresh. The app also lists selectable
 preset lists (HaGeZi PRO mini, HaGeZi Threat Intelligence mini, Phishing Army, HaGeZi
 NSFW/Social/Gambling mini, OISD Big, StevenBlack Fake News) with **Add / enable / remove**
-controls, mirrors the preset list picker style of modern DNS firewall apps. Custom URL lists accept hosts,
+controls, mirroring the preset list picker style of modern DNS firewall apps. Custom URL lists accept hosts,
 plain-domain, dnsmasq, wildcard (`*.domain`) and Adblock-style (`||domain^`) formats via
 automatic detection; adding a URL that is already present reuses the existing entry.
 Use **Test a domain** or `rethinkctl test <domain>` to check `domain:block`, `domain:allow`,
@@ -242,7 +244,7 @@ rethinkctl token [--rotate]
 
 `rethinkd` probes DoH endpoints over TCP/443 and DoT over TCP/853, picks the first working encrypted resolver, and switches the system resolver to it while keeping DNS filtering + port-53 hijack active. Bootstrap IPs let it reach well-known resolvers even when local DNS is poisoned; custom DoH/DoT endpoints can be configured when public ones are blocklisted. The proxy's `https`/`socks5s` modes wrap the proxy handshake in TLS on port 443.
 
-This is standards-based circumvention (encrypted DNS + user-controlled proxy/tunnel), **not** exploit code. It **cannot** defeat full TLS deep inspection with a trusted CA, default-deny egress, all encrypted-DNS/tunnel endpoints being blocked, or ECH stripping/blocking (the client does not use ECH). vendor-specific exploits or CVEs are not used. See [`docs/research-dns-bypass.md`](docs/research-dns-bypass.md) for sources, mechanisms and limitations, and [`docs/dns-bypass-v2.md`](docs/dns-bypass-v2.md) for the 2026 FortiOS control review, design notes and roadmap. Use it only on networks you own or are authorized to use; see [Responsible use, legal and third-party notices](#responsible-use-legal-and-third-party-notices).
+This is standards-based circumvention (encrypted DNS + user-controlled proxy/tunnel), **not** exploit code. It **cannot** defeat full TLS deep inspection with a trusted CA, default-deny egress, all encrypted-DNS/tunnel endpoints being blocked, or ECH stripping/blocking (the client does not use ECH). Vendor-specific exploits or CVEs are not used. See [`docs/research-dns-bypass.md`](docs/research-dns-bypass.md) for sources, mechanisms and limitations, and [`docs/dns-bypass-v2.md`](docs/dns-bypass-v2.md) for the 2026 FortiOS control review, design notes and roadmap. Use it only on networks you own or are authorized to use; see [Responsible use, legal and third-party notices](#responsible-use-legal-and-third-party-notices).
 
 ### Exit-pool helper: Tor by default, optional Cloudflare WARP
 
@@ -441,7 +443,7 @@ src/, bin/, tests/          legacy Python implementation retained for reference
 * Configure theme selection previews immediately and survives background status polls and in-flight snapshots until the daemon confirms the saved settings, so choosing “true black” (or any theme) no longer snaps back to dark before/while saving.
 * Source-app attribution for allowed and blocked DNS queries and blocked proxy requests is computed locally from `/proc` socket inodes and, for desktop apps using `systemd-resolved`, its varlink AF_UNIX peers (`NETLINK_SOCK_DIAG`), stored only in the daemon's local private (`0600`) state files, and never uploaded; it is best-effort and shows “Unknown app” when the process cannot be determined (for example due to permissions or an ambiguous concurrent lookup).
 * Local SOCKS5 endpoints such as Tor (`127.0.0.1:9050`) get a longer handshake budget (up to 12 s) for public-IP/profile probes instead of the 4 s remote-endpoint cap, so slow circuit setup no longer surfaces as a spurious “socks5 connect reply: timed out” error; genuinely unreachable or blocked exits still report the real transport error.
-* Rotation through a local Tor exit automatically activates the Unrestricted Network profile first when it is not already effective (and reports the real activation error if that fails); background per-profile probing and the Proxy page warn “Tor exit needs Unrestricted Network active…” instead of silently reconfigure the system or showing a misleading timeout.
+* Rotation through a local Tor exit automatically activates the Unrestricted Network profile first when it is not already effective (and reports the real activation error if that fails); background per-profile probing and the Proxy page warn “Tor exit needs Unrestricted Network active…” instead of silently reconfiguring the system or showing a misleading timeout.
 
 
 ### Tor profiles on filtered Wi-Fi (avoiding a Tor loop)
@@ -452,7 +454,7 @@ When a saved profile points at the local Tor SOCKS listener (`127.0.0.1:9050`), 
 Socks5Proxy 127.0.0.1:18081
 ```
 
-Without this, Tor's relay traffic follows the transparent proxy; while a WARP profile is active that works, but activating a Tor profile as the transparent upstream would loop Tor back into itself and cause intermittent `socks5 connect reply: timed out` errors. With `Socks5Proxy` set, Tor egress goes directly to the local WARP SOCKS port (loopback is exempt from the transparent redirect), so Tor profiles remain reliable even as the active transparent proxy. Rotation cooldown is capped at **2.5 hours** (one pool pass at the configured interval, capped at 150 minutes) and public-IP checks allow longer handshakes for loopback/Tor profile.
+Without this, Tor's relay traffic follows the transparent proxy; while a WARP profile is active that works, but activating a Tor profile as the transparent upstream would loop Tor back into itself and cause intermittent `socks5 connect reply: timed out` errors. With `Socks5Proxy` set, Tor egress goes directly to the local WARP SOCKS port (loopback is exempt from the transparent redirect), so Tor profiles remain reliable even as the active transparent proxy. Rotation cooldown is capped at **2.5 hours** (one pool pass at the configured interval, capped at 150 minutes) and public-IP checks allow longer handshakes for loopback/Tor profiles.
 
 ## Privacy model — what Bahurupa does and does not hide
 
