@@ -14,12 +14,12 @@
 #          blocked Tor listener to working WARP exits, while Tor exits remain
 #          available on networks where Tor works.
 #
-# `--backend auto` (the default) probes Tor through its SOCKS listener. With
-# `--accept-tos` it preserves both working Tor exits and WARP exits so a later
-# move to a filtered network cannot strand the pool on blocked Tor;
-# otherwise it selects tor when a real Tor exit works and warp when it does not.
-# A user timer watches the active network and restarts WARP tunnels after a
-# Wi-Fi/route change so they reconnect instead of staying on a stale socket.
+# `--backend auto` (the default) probes Tor through its SOCKS listener and
+# only uses Tor unless the user explicitly opts in to WARP (--backend warp|both
+# or --accept-tos). WARP sends traffic through Cloudflare; see the disclosure in
+# `usage` below. A user timer watches the active network and restarts WARP
+# tunnels after a Wi-Fi/route change so they reconnect instead of staying on a
+# stale socket.
 # The helper only writes proxy profiles; it does not modify root firewall/DNS
 # settings by itself.
 set -euo pipefail
@@ -54,30 +54,45 @@ USAGE:
 The helper provisions local SOCKS5 exits for Bahurupa's public-IP
 rotation (default 30-minute rotation interval; cooldown capped at 2.5 hours).
 
+WARP is OPT-IN. WARP traffic is tunneled to Cloudflare (MASQUE over HTTP/2,
+TLS-encrypted in transit), where it is decrypted and exits to the Internet.
+Cloudflare can observe your source IP, destinations/DNS, and traffic metadata
+and handles it under its own terms and logging/retention policies. WARP is not
+an anonymity service and Bahurupa makes no claim that Cloudflare cannot see or
+log traffic. Only enable WARP (--accept-tos / --backend warp|both) if you
+understand and accept that. Tor is the default and does not require TOS
+acceptance.
+
 Backends:
   tor    Use the local Tor SOCKS listener with unique per-slot credentials
          (distinct Tor exit IPs; requires the tor service on 127.0.0.1:9050).
-         No per-exit daemon or TOS acceptance is needed. On filtered Wi-Fi
+         No per-exit daemon or TOS acceptance is needed. Default 40 slots.
+         On networks that block plain Tor, configure Tor pluggable transports
+         (for example obfs4) with tor's own tools/obfs4proxy in /etc/tor/torrc
+         (`UseBridges 1` + `Bridge obfs4 ...` lines); this helper does not
+         bundle bridges or defeat deep packet inspection. On filtered Wi-Fi
          route Tor through a local WARP exit so a Tor profile can safely be
          the transparent proxy upstream without looping Tor into itself:
            Socks5Proxy 127.0.0.1:18081   # in /etc/tor/torrc, then restart tor
          (On open networks exempting the Tor UID from the transparent
          redirect with `rethinkctl proxy-exempt-uids <tor-uid>` also works.)
-  warp   Download/verify pinned MIT usque, enroll WARP devices as needed, and
-         install + start --user systemd services. Requires accepting
-         Cloudflare's WARP terms (--accept-tos).
-  both   Provision WARP and Tor and write one combined profile list. On
-         networks that block Tor, rotation skips the dead Tor endpoint and
-         switches to WARP; on open networks either kind of exit can be used.
-  auto   Probe a real Tor exit. With --accept-tos, keep both Tor and WARP
-         when Tor works (so moving to filtered Wi-Fi still has WARP);
-         otherwise use tor when it works and warp when it does not.
+  warp   OPT-IN. Download/verify pinned MIT usque, enroll WARP devices as
+         needed, and install + start --user systemd services. Requires
+         accepting Cloudflare's WARP terms (--accept-tos) and discloses that
+         Cloudflare carries and can observe/log the traffic. Default 20 slots.
+  both   OPT-IN WARP + Tor combined profile list. On networks that block Tor,
+         rotation skips the dead Tor endpoint and switches to WARP; on open
+         networks either kind of exit can be used. Requires --accept-tos.
+  auto   Opt-in probe: uses Tor by default. With --accept-tos, keeps both Tor
+         and WARP when Tor works, or uses WARP if Tor is unavailable. Without
+         --accept-tos it never provisions WARP and fails with guidance if Tor
+         is unavailable.
 
 Options:
   --count N        Number of slots (sets both --tor-count/--warp-count)
-  --tor-count N    Tor slots for tor/both (default 20)
+  --tor-count N    Tor slots for tor/both (default 40, 2..64)
   --warp-count N   WARP slots for warp/both (default: N from --count, else 20,
-                   so tor/warp/both give comparable exit-pool capacity)
+                   2..64)
   --base-port P    First WARP loopback port (default 18081; fewer than 18080)
 
 After install, import the generated list:
@@ -310,9 +325,22 @@ build_tor_pool() {
 }
 
 # Build WARP configs/units and profile list into $1.
+warp_disclosure() {
+  cat >&2 <<'DISC'
+Cloudflare WARP notice:
+  Traffic routed through WARP is TLS-encrypted to Cloudflare's WARP service and
+  decrypted there before exiting to the Internet. Cloudflare can observe your
+  source IP, visited destinations and DNS, and traffic volumes/timing, and may
+  log/retain data according to its own policies and terms. WARP is not an
+  anonymity service. By passing --accept-tos you confirm you have reviewed and
+  accept Cloudflare's WARP terms and privacy policy for your intended use.
+DISC
+}
+
 build_warp_pool() {
   local outfile="$1" count="$2"
   [ "$ACCEPT_TOS" = 1 ] || die "pass --accept-tos to accept Cloudflare's WARP terms (--backend tor needs no TOS acceptance)"
+  warp_disclosure
   validate_count "warp count" "$count"
   validate_port_range "$count"
   case "$(uname -s)-$(uname -m)" in
@@ -476,7 +504,7 @@ PY
 }
 
 cmd_install_tor() {
-  local count="${TOR_COUNT:-${COUNT:-20}}"
+  local count="${TOR_COUNT:-${COUNT:-40}}"
   mkdir -p "$DATA_DIR"
   chmod 700 "$DATA_DIR"
   local tor_file="$DATA_DIR/proxies-tor.txt"
@@ -528,7 +556,7 @@ CONF
 }
 
 cmd_install_both() {
-  local tcount="${TOR_COUNT:-${COUNT:-20}}"
+  local tcount="${TOR_COUNT:-${COUNT:-40}}"
   local wcount="${WARP_COUNT:-${COUNT:-20}}"
   validate_count "tor count" "$tcount"
   validate_count "warp count" "$wcount"
@@ -604,14 +632,19 @@ cmd_install() {
           echo "auto: Tor exit probe succeeded; keeping both Tor and WARP (--accept-tos)"
         else
           BACKEND=tor
-          echo "auto: Tor exit probe succeeded (pass --accept-tos to also provision WARP for filtered networks)"
+          echo "auto: Tor exit probe succeeded (WARP stays off; pass --accept-tos to also provision WARP for filtered networks)"
         fi
-      else
+      elif [ "$ACCEPT_TOS" = 1 ]; then
         BACKEND=warp
-        echo "auto: Tor exit probe failed or listener unavailable; selecting WARP"
+        echo "auto: Tor exit probe failed or listener unavailable; WARP opted in via --accept-tos, selecting WARP" >&2
+      else
+        die "Tor SOCKS listener/exit probe unavailable on ${TOR_HOST}:${TOR_PORT}. WARP is opt-in and needs --accept-tos; start Tor (see tor bridges/obfs4 docs for filtered networks) or rerun with --backend warp --accept-tos after reviewing Cloudflare's terms and data handling."
       fi
       ;;
-    tor|warp|both) ;;
+    warp|both)
+      [ "$ACCEPT_TOS" = 1 ] || die "--backend ${BACKEND} uses Cloudflare WARP and is opt-in: pass --accept-tos after reviewing Cloudflare's WARP terms and data handling. WARP traffic is decrypted at Cloudflare, which can see/log metadata. Use --backend tor for Tor-only."
+      ;;
+    tor) ;;
     *) die "backend must be auto|tor|warp|both" ;;
   esac
   echo "backend: $BACKEND"

@@ -10,7 +10,7 @@ Bahurupa runs one small daemon that can own DNS for the whole system, installs d
 * **Desktop app**: `rethink-app` — native `eframe`/`egui` window (no browser, no Python/GTK bindings needed) with bundled Inter and JetBrains Mono typography: Home, Firewall, DNS & Blocklists, Unrestricted Network, Proxy, Logs & Activity, Statistics, Configure, About. Layouts adapt from a 360×320 tile through half/quarter/stacked COSMIC/Pop!_OS tilings to full screen.
 * **Web UI**: embedded vanilla HTML/CSS/JS served by the daemon itself — no CDN, no build step, works offline.
 * **CLI**: `rethinkctl` — terminal parity for every feature including `bypass`.
-* **Packaging**: `.deb` + systemd unit running with only `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, `CAP_NET_RAW`, `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` (the last two only for local `/proc` socket→application attribution, including other desktop users’ processes and systemd-resolved varlink clients), AppStream metainfo, desktop/icon assets, `rethink-warp-helper` for the verified WARP HTTP/2 exit pool, `rethink-wg-helper` auto-install for WireGuard `.conf` imports, and a Flatpak standard-mode manifest for COSMIC Store/Flathub metadata review.
+* **Packaging**: `.deb` + systemd unit running with only `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, `CAP_NET_RAW`, `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` (the last two only for local `/proc` socket→application attribution, including other desktop users’ processes and systemd-resolved varlink clients), AppStream metainfo, one canonical `io.github.kusal630.Bahurupa.desktop` launcher plus `rethinkd-web.desktop` (the legacy duplicate `rethinkd.desktop` is removed on upgrade), desktop/icon assets, optional `rethink-warp-helper` for Tor/opt-in WARP exit pools, `rethink-wg-helper` auto-install for WireGuard `.conf` imports, and a Flatpak standard-mode manifest for COSMIC Store/Flathub metadata review.
 * Apache-2.0 licensed. No Python runtime is required by the Rust binaries.
 
 > The earlier Python implementation under `src/` and `bin/` is kept untouched as a reference; the Rust workspace in `crates/` is the shipping implementation.
@@ -23,9 +23,10 @@ Bahurupa runs one small daemon that can own DNS for the whole system, installs d
 | --- | --- | --- |
 | **DNS filtering** | UDP+TCP server on `127.0.0.1:5300` (+ `127.0.0.42:53` when privileged), all port-53 traffic nat-redirected into it | ad / tracker / malware / social / gambling / adult / crypto lists with descriptions, auto-fetch when enabled or missing at startup, one-click preset lists (HaGeZi, OISD, Phishing Army, StevenBlack), custom URL lists with format auto-detection, per-domain block & allow with `*.wildcard` and `re:<regex>` rules, local DNS rewrites, sinkhole / NXDOMAIN / SERVFAIL / REFUSED replies, live query log |
 | **Encrypted DNS** | DoH (RFC 8484) + DoT (RFC 7858) over rustls with bootstrap IPs for well-known resolvers | system / plain / DoH / DoT upstreams; custom resolvers |
-| **Unrestricted Network** | Probes DoH/DoT/plain candidates, auto-selects the first working resolver, enables encrypted DNS + port-53 hijack; optional WARP/MASQUE HTTP/2 helper (`rethink-warp-helper`) supplies verified exits over TCP/443 when SNI/category filtering blocks sites | `rethinkctl bypass probe\|activate`, API and UI page; distinguishes configured-but-unprobed state from verified probe results instead of claiming “armed” with no reachable resolver; helper setup for filtered Wi-Fi; honest limitations listed in the app |
-| **Per-app firewall** | `RETHINK_APPS` chain jumped from `OUTPUT`, matched on `owner --uid-owner` | allow-list or block-list policy, per-app counters, full application discovery from `/proc` plus installed system/user/Flatpak/Snap `.desktop` entries (enforcement stays per UID), optional QUIC/UDP-443 block, IPv4/IPv6 destination denylist, per-app connection/process monitor (`/api/apps/usage`) with larger 3+ row scroll panes |
+| **Unrestricted Network** | Probes DoH/DoT/plain candidates, auto-selects the first working resolver, enables encrypted DNS + port-53 hijack; optional Tor-default helper (`rethink-warp-helper`) and opt-in WARP/MASQUE HTTP/2 exits over TCP/443 when SNI/category filtering blocks sites | `rethinkctl bypass probe\|activate`, API and UI page; distinguishes configured-but-unprobed state from verified probe results instead of claiming “armed” with no reachable resolver; Tor default 40 slots, WARP explicit opt-in with Cloudflare data disclosure; honest limitations listed in the app |
+| **Per-app firewall** | `RETHINK_APPS` chain jumped from `OUTPUT`, matched on `owner --uid-owner` | allow-list or block-list policy, per-app counters, full application discovery from `/proc` plus installed system/user/Flatpak/Snap `.desktop` entries (enforcement stays per UID), optional QUIC/UDP-443 block, IPv4/IPv6 destination denylist, per-app connection/process monitor (`/api/apps/usage`) with larger 3+ row / fast-scroll scroll panes |
 | **Transparent proxy** | `RETHINK_PROXY` chain REDIRECTs outbound TCP to a local listener which dials via your proxy | HTTP CONNECT, SOCKS5, and TLS-wrapped `https` / `socks5s` on TCP/443; LAN/domain bypass rules; configurable redirect-exempt CIDRs (defaults cover WARP endpoints so local tunnel helpers never loop) |
+| **Tailscale private networks** | Exempts `tailscale0`, `100.64.0.0/10`, `fd7a:115c:a1e0::/48` and MagicDNS (`100.100.100.100:53`, `fd7a:115c:a1e0::53`) from DNS hijack, proxy redirect and app firewall; enables IPv4/IPv6 forwarding best-effort and persists it via the `.deb` | Tailnet peers/MagicDNS stay reachable even under strict filtering; live sysctl changes require root approval (`sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1`) |
 | **Public-IP rotation** | Cycles round-robin through saved proxy profiles and verifies the exit public IP through each tunnel | Manual “Rotate IP” action + timed automatic rotation (1 s–30 days); **strict**: rotation selects only a genuinely fresh public IP that differs from the current IP and whose profile/IP is not in the cooldown pool — it probes cooled-down profiles too (so changed WARP IPs are noticed) but never silently reuses a previous IP and fails honestly when none is fresh; skips dead endpoints/siblings; probes every saved profile to list its observed public IP and report duplicate/shared IPs honestly; per-exit **Use again / Clear cooldown / Clear all cooldowns** controls (API `POST /api/proxy/rotation/release`, CLI `proxy-release`) let you explicitly make an IP/profile available again |
 | **Activity & stats** | persisted rolling hour + 24h (`0600` local state files) | queries/min series, top blocked domains plus “Top requested domains — allowed & blocked” with allowed/blocked counts and originating application attribution for both allowed and blocked lookups (best-effort `/proc` socket lookup on Linux; blocked proxy SNI/Host rejects included), DNS/firewall/proxy/system event feed with per-event `app` badge and separately retained blocked entries, independent scroll panes, inline **Block domain** actions from Logs/DNS rows, Home **All logs** scoped to the clicked query, mode-aware logging (DNS queries pause in firewall-only mode; firewall drop events appear as activity), GeoIP country/ASN stats. Query logs, activity events, statistics and app-usage samples survive daemon restarts and package updates. When the transparent proxy is enabled, QUIC (UDP/443) is dropped so browsers fall back to TCP, and TLS SNI / HTTP Host is checked against the same enabled blocklists (including Adult content) so apps using their own DoH cannot bypass DNS-list blocking. |
 
@@ -42,6 +43,10 @@ the laptop without internet:
   `settings.listen`), and any partially applied rules are rolled back.
 * Redirect rules are only emitted for listeners that are actually bound; runtime apply
   failures roll back instead of blackholing traffic.
+* DNS stop joins listener and worker threads, drains the queued-jobs list and resets
+  lifecycle state before restarting, and bind retries briefly on `EADDRINUSE`. This
+  fixes Unrestricted Network activation/rollback failures such as
+  `cannot bind 127.0.0.1:5300: Address already in use`.
 * Shutdown removes our jumps, flushes and deletes our own chains, and is idempotent.
   The systemd unit also runs `ExecStopPost=/usr/bin/rethinkd --cleanup --config /etc/rethinkd/config.json`,
   and the `.deb` prerm/postrm/postinst scripts run the same cleanup on upgrade, removal
@@ -78,7 +83,7 @@ RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --ui          # p
 
 ```bash
 make deb
-sudo dpkg -i dist/bahurupa_0.9.0_amd64.deb
+sudo dpkg -i dist/bahurupa_0.10.0_amd64.deb
 sudo apt-get install -f        # pulls in iptables / xdg-utils if needed
 ```
 
@@ -239,62 +244,119 @@ rethinkctl token [--rotate]
 
 This is standards-based circumvention (encrypted DNS + user-controlled proxy/tunnel), **not** exploit code. It **cannot** defeat full TLS deep inspection with a trusted CA, default-deny egress, all encrypted-DNS/tunnel endpoints being blocked, or ECH stripping/blocking (the client does not use ECH). vendor-specific exploits or CVEs are not used. See [`docs/research-dns-bypass.md`](docs/research-dns-bypass.md) for sources, mechanisms and limitations, and [`docs/dns-bypass-v2.md`](docs/dns-bypass-v2.md) for the 2026 FortiOS control review, design notes and roadmap. Use it only on networks you own or are authorized to use; see [Responsible use, legal and third-party notices](#responsible-use-legal-and-third-party-notices).
 
-### Verified on filtered Wi-Fi with WARP (MASQUE over HTTP/2)
+### Exit-pool helper: Tor by default, optional Cloudflare WARP
 
-On a filtered Wi-Fi network, direct traffic to some categorised sites timed out,
-ClientHello fragmentation did not help, and Tor/obfs4 endpoints were blocked.
-**Cloudflare WARP via MASQUE over HTTP/2 on TCP/443** worked through the transparent
-proxy: with two local exits, plain unmodified `curl` reached sampled HTTPS hosts and
-timed rotation genuinely changed the public IP.
+`rethink-warp-helper` is an optional helper bundled in the `.deb` for building
+a local exit pool for public-IP rotation. **Tor is the default and needs no
+third-party account or TOS acceptance. Cloudflare WARP is opt-in only and is
+never enabled automatically.**
+
+* **Defaults:** `auto` (default) uses Tor when Tor works and never provisions
+  WARP unless you explicitly pass `--accept-tos`; if Tor is unavailable it fails
+  with guidance instead of silently enabling WARP. `tor` provisions
+  **40 credential-isolated Tor slots** (2..64, `--tor-count`/`--count`).
+  `warp` (explicit `--backend warp --accept-tos`) provisions **20 WARP slots**.
+  `both` (explicit `--backend both --accept-tos`) provisions **40 Tor + 20 WARP**
+  unless overridden with `--tor-count`/`--warp-count`/`--count`.
+* **Tor default setup** (local Tor SOCKS listener on `127.0.0.1:9050`):
 
 ```bash
-# 1. Unprivileged helper (Linux x86_64): pinned usque 5.0.0 + per-user services.
-#    Defaults give every transport 20 slots: warp = 20 WARP exits, tor = 20
-#    credential-isolated Tor exits, both = 20 WARP + 20 Tor. Override with
-#    --count / --tor-count / --warp-count (2..64) when you need a different size.
-rethink-warp-helper install --accept-tos --warp-count 20
-rethink-warp-helper status                  # service state, WARP ports 18081..18100, exit IPs
-
-# 2. Import the generated exit pool and enable protection + rotation
+rethink-warp-helper install                 # Tor-only default: 40 isolated slots
+TOR_UID=$(id -u debian-tor 2>/dev/null || id -u tor 2>/dev/null || echo 124)
+rethinkctl proxy-exempt-uids "$TOR_UID"
 rethinkctl proxy-import --replace - < ~/.local/share/rethink-warp/proxies.txt
-rethinkctl proxy-exempt-uids 124            # Tor UID if present (WARP needs no exempt UID)
 rethinkctl proxy-on
-rethinkctl on
-rethinkctl proxy-auto on --every-min 5
-rethinkctl proxy-rotate                     # or POST /api/proxy/rotate — verifies new IP first
+rethinkctl proxy-auto on --every-min 30
+rethink-warp-helper status                  # backend, service state, exit IPs
 ```
 
-`rethink-warp-helper` is provided by the `.deb` (it is not required for normal
-filtering/DNS/proxy use) and can be removed with `rethink-warp-helper uninstall`. It
-accepts Cloudflare's WARP terms on your behalf only with `--accept-tos`, pins the `usque`
-download by SHA-256, generates per-install random Tor isolation credentials (no global
-deterministic usernames), stores credentials in `~/.local/share/rethink-warp` (0600), and
-installs a 5-second network/user-service watchdog that restarts stale slots after a
-Wi-Fi/route change and restarts stalled slots. Enable `sudo loginctl enable-linger
-"$USER"` if you want the helpers to start at boot before login.
+* **Tor bridges / obfs4 (optional, for networks that block plain Tor):** the
+  helper does not bundle bridges, `obfs4proxy` or other pluggable transports
+  and cannot defeat deep packet inspection by itself. Install your
+  distribution's Tor pluggable-transport package (for example `obfs4proxy`),
+  obtain bridges from the Tor Project's bridge distribution, and configure Tor
+  in `/etc/tor/torrc` before restarting `tor` and running the helper, e.g.:
 
-**Duplicate IPs are honest reality:** Cloudflare may give several WARP devices the same
-public IP (on one filtered network, 50 WARP slots collapsed to only 5 distinct exit IPs). **Tor over the bypass path:** because the transparent proxy carries the local Tor daemon's TCP through the Unrestricted Network/WARP tunnel, Tor works over the bypass path too; using Tor's SOCKS username/password circuit isolation (`socks5://torN:isolate@127.0.0.1:9050#Tor-N`) gives one distinct Tor exit per saved profile (20 Tor profiles + 30 WARP profiles = **50 saved profiles / 24 distinct public IPs observed live**). Tor profiles share the single low-RAM `tor` daemon (no extra processes per profile). The helper and `GET /api/proxy` report the distinct count, each saved profile's
-observed public IP, and duplicate/shared-IP groups (`rethinkctl proxy-check-ips` lists
-the pool from the terminal; the Proxy page probes automatically and shows per-row
+```text
+UseBridges 1
+ClientTransportPlugin obfs4 exec /usr/bin/obfs4proxy
+Bridge obfs4 <bridge-ip>:<port> <fingerprint> cert=<cert> iat-mode=0
+```
+
+  Confirm Tor reaches an exit (`rethink-warp-helper status` or
+  `curl --socks5-hostname 127.0.0.1:9050 https://check.torproject.org/`), then
+  rerun `rethink-warp-helper install`. On networks where Tor itself is blocked,
+  either use bridges or explicitly opt into WARP (below).
+
+* **Opt-in Cloudflare WARP (20 slots) or combined pool (40 Tor + 20 WARP):**
+
+> **Cloudflare WARP data disclosure.** WARP traffic is TLS-encrypted in transit
+> (MASQUE over HTTP/2 on TCP/443) from your machine to Cloudflare, where it is
+> decrypted before exiting to the Internet. Cloudflare can observe your source
+> IP, visited destinations and DNS names, and traffic volumes/timing metadata,
+> and may log or retain it according to Cloudflare's own policies and terms.
+> WARP is **not** an anonymity service; Bahurupa does **not** claim Cloudflare
+> cannot see or log your metadata. Only pass `--accept-tos` (required for
+> `--backend warp`/`both` and for any auto-provisioning of WARP) after you have
+> reviewed and accepted Cloudflare's WARP terms and privacy policy for your
+> intended use. The helper prints this disclosure before provisioning WARP.
+
+```bash
+# WARP only (opt-in, requires --accept-tos and disclosure review)
+rethink-warp-helper install --backend warp --accept-tos --warp-count 20
+
+# Or combined 40 Tor + 20 WARP (opt-in, requires --accept-tos)
+rethink-warp-helper install --backend both --accept-tos
+
+rethinkctl proxy-import --replace - < ~/.local/share/rethink-warp/proxies.txt
+rethinkctl proxy-on
+rethinkctl proxy-auto on --every-min 30
+```
+
+`rethink-warp-helper` is provided by the `.deb` (not required for normal
+filtering/DNS/proxy use) and can be removed with `rethink-warp-helper uninstall`.
+It accepts Cloudflare's WARP terms on your behalf only with `--accept-tos`, pins
+the `usque` v5.0.0 download by SHA-256, generates per-install random Tor
+isolation credentials (no deterministic global usernames), stores credentials in
+`~/.local/share/rethink-warp` (0600), and installs a 5-second network/user-service
+watchdog that restarts stale WARP slots after a Wi-Fi/route change. Enable
+`sudo loginctl enable-linger "$USER"` if you want the helper units to start at
+boot before login.
+
+**Duplicate IPs are honest reality:** Cloudflare may give several WARP devices
+the same public IP (on one filtered network, 50 WARP slots collapsed to only 5
+distinct exit IPs), and some Tor exits can be unreachable on filtered networks
+(rotation skips dead endpoints). **Tor over the bypass path:** because the
+transparent proxy carries the local Tor daemon's TCP through the Unrestricted
+Network/WARP tunnel, Tor works over the bypass path too; using Tor's SOCKS
+username/password circuit isolation
+(`socks5://torN:isolate@127.0.0.1:9050#Tor-N`) gives one distinct Tor exit per
+saved profile. Earlier live testing with a 30-slot WARP + 20-slot Tor pool
+observed **24 distinct public IPs across 50 profiles**; current defaults are
+40 Tor slots, 20 WARP slots, or 40+20 for `both`. Tor profiles share the single
+low-RAM `tor` daemon (no extra processes per profile). The helper and
+`GET /api/proxy` report the distinct count, each saved profile's observed public
+IP, and duplicate/shared-IP groups (`rethinkctl proxy-check-ips` lists the pool
+from the terminal; the Proxy page probes automatically and shows per-row
 `public IP` / `duplicate` badges); they never claim unique exits when the network
-exposes fewer. `rethinkd` strict rotation never treats duplicate-IP slots as separate
-exits: it rejects the current IP, any IP in the pool cooldown and any profile in
-cooldown, and if every reachable exit is cooled down, duplicates the current IP or is
-unreachable it fails honestly with “no fresh public IP available” (`reused:false`)
-rather than silently reusing a previous IP. Clear a cooldown explicitly with
-`rethinkctl proxy-release` / the Proxy page controls only if you accept reusing that
-IP. Reconnecting a slot can change its exit IP over time; more devices increase the
-chance of more distinct IPs, but no client can force Cloudflare to assign a unique IP
-per connection.
+exposes fewer. `rethinkd` strict rotation never treats duplicate-IP slots as
+separate exits: it rejects the current IP, any IP in the pool cooldown and any
+profile in cooldown, and if every reachable exit is cooled down, duplicates the
+current IP or is unreachable it fails honestly with “no fresh public IP
+available” (`reused:false`) rather than silently reusing a previous IP. Clear a
+cooldown explicitly with `rethinkctl proxy-release` / the Proxy page controls
+only if you accept reusing that IP. Reconnecting a slot can change its exit IP
+over time; more devices increase the chance of more distinct IPs, but no client
+can force Cloudflare or the Tor network to assign a unique IP per connection.
 
 Why it works and what it does **not** do:
 
 - WARP MASQUE rides inside normal TLS/HTTP/2 to TCP/443, so it survives SNI/category
   blocking as long as Cloudflare's WARP endpoints are reachable. Multiple WARP
-  endpoints yielded distinct exits for real timed rotation; in live testing 30 WARP slots produced 5 distinct public IPs and 20 credential-isolated
-  Tor profiles (carried through the bypass tunnel) produced 19+ more, for 24
-  distinct public IPs observed live among 50 profiles (it then refuses instead of reusing an IP).
+  endpoints yielded distinct exits for real timed rotation; in live testing 30 WARP
+  slots produced 5 distinct public IPs and 20 credential-isolated Tor profiles
+  (carried through the bypass tunnel) produced 19+ more, for 24 distinct public IPs
+  observed live among 50 profiles (it then refuses instead of reusing an IP).
   Any cooldown entry can be released explicitly from the Proxy page or with
   `rethinkctl proxy-release`. Tor slots use per-install random SOCKS credentials for
   `IsolateSOCKSAuth`, so separate installs do not share a deterministic isolation
@@ -316,6 +378,39 @@ Why it works and what it does **not** do:
   Timed auto-rotation fired after ~18 s in a 20 s test, changing the exit IP while
   HTTPS stayed reachable; the production schedule is 5 minutes.
 
+## Tailscale private networks
+
+Bahurupa keeps Tailscale private networking reachable while DNS filtering,
+transparent proxying or per-app firewall policy is active:
+
+* **Firewall/DNS exemptions:** `tailscale0`, the Tailscale CGNAT range
+  `100.64.0.0/10`, the Tailscale IPv6 ULA range `fd7a:115c:a1e0::/48` and
+  MagicDNS endpoints `100.100.100.100:53` / `fd7a:115c:a1e0::53` return before
+  DNS hijack, transparent-proxy REDIRECT and app-firewall drops. The proxy's
+  default `proxy.exempt_cidrs` also includes the Tailscale ranges.
+* **Forwarding sysctls:** private subnet routers / exit-node reachability needs
+  `net.ipv4.ip_forward=1` and `net.ipv6.conf.all.forwarding=1`. The daemon tries
+  to enable both best-effort when applying firewall rules and logs a warning with
+  the exact command if it lacks permission. The `.deb` postinst persists them in
+  `/etc/sysctl.d/99-bahurupa-tailscale.conf` and applies it when possible.
+* **Live root approval:** changing sysctls on a running system requires
+  administrator approval (the package helper cannot bypass polkit/sudo). If
+  forwarding is still `0` after upgrading, approve/run once as root:
+
+```bash
+sudo sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+# or, after the package persisted the file:
+sudo sysctl -p /etc/sysctl.d/99-bahurupa-tailscale.conf
+```
+
+Verify with `sysctl net.ipv4.ip_forward net.ipv6.conf.all.forwarding`,
+`ip -4 addr show tailscale0`, `tailscale status` and `tailscale ping <peer>`.
+MagicDNS lookups should keep working (`getent hosts <magicdns-name>` or
+`tailscale dns status` on versions that provide it) instead of being captured
+by Bahurupa's local DNS listener. Tailscale still depends on its own daemon,
+authorization and control plane; Bahurupa only prevents its own filtering layers
+from breaking the overlay.
+
 ## API & web UI
 
 The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.5). All `/api/*` routes except `/api/session` require `X-Auth-Token` or the `rethink_token` cookie. Bypass routes: `GET/POST /api/bypass`, `POST /api/bypass/probe`, `POST /api/bypass/activate`, `POST /api/bypass/disable`. Proxy rotation routes: `GET/POST /api/proxy/public-ip`, `POST /api/proxy/rotate`, `POST /api/proxy/rotation`, `POST /api/proxy/rotation/release` (release one/more cooldown entries and optionally switch now), `POST /api/proxy/profiles/refresh` (probe all saved profiles and return per-profile `public_ip` + `exit_ips` duplicate summary), `GET/POST /api/proxy` profile `public_ip`/`ip_probe` fields; `POST /api/proxy` also validates `exempt_cidrs`. Blocklist routes return category descriptions and preset catalog (`GET /api/blocklists`), support `POST /api/blocklists/refresh?background=1`, and WireGuard routes include `POST /api/proxy/import-wireguard` and `POST /api/proxy/wireguard/helper` (auto-install). v0.4 added `GET /api/apps/usage`, `POST /api/firewall` (QUIC block + IP denylist), `POST/DELETE /api/dns/rewrite[/<domain>]`, `GET /api/service`, and `POST /api/service/autostart`. Static web UI assets are embedded in the daemon binary.
@@ -323,7 +418,7 @@ The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.5). All 
 ## Repository layout
 
 ```text
-Cargo.toml                  Rust workspace (version 0.9.0)
+Cargo.toml                  Rust workspace (version 0.10.0)
 crates/rethink-core/        library: config, activity, dns (wire/upstream/server),
                             blocklists, http_client (rustls), firewall, proxy, geo,
                             bypass, client, util
@@ -335,7 +430,7 @@ docs/api.md                 HTTP API contract
 docs/research-dns-bypass.md  research, sources, limitations
 docs/dns-bypass-v2.md  deeper filtered-network bypass research + tunnel roadmap
 docs/android-parity.md      Android feature-parity matrix and gap list
-packaging/, systemd/        packager, smoke test, desktop entries, unit file, rethink-warp-helper, rethink-wg-helper
+packaging/, systemd/        packager, smoke test, canonical desktop entries (io.github.kusal630.Bahurupa.desktop + rethinkd-web.desktop), unit file, Tor-default/opt-in-WARP rethink-warp-helper, rethink-wg-helper
 src/, bin/, tests/          legacy Python implementation retained for reference
 ```
 
@@ -364,6 +459,7 @@ Without this, Tor's relay traffic follows the transparent proxy; while a WARP pr
 When protection and the transparent proxy are ON with Cloudflare DoH upstream:
 
 - **DNS content is encrypted** between the daemon and Cloudflare (`https://cloudflare-dns.com/dns-query`). Your local Wi-Fi/filtered network cannot read DNS names or inject plain DNS answers; it sees TLS to Cloudflare's DoH endpoint (or WARP endpoints when the tunnel carries traffic).
+- **Cloudflare WARP is optional and disclosed:** when you opt in (`--accept-tos`), traffic is encrypted in transit with TLS to Cloudflare's WARP service and decrypted there before reaching the Internet. Cloudflare can observe your source IP, destinations/DNS and traffic metadata and may log/retain it; Bahurupa does not claim Cloudflare cannot see or log it and does not present WARP as anonymity.
 - **Most TCP web traffic is transparently proxied** through the selected WARP/Tor profile, so websites see the exit public IP (not your Wi-Fi public IP) and the local network sees encrypted tunnel traffic to the proxy/WARP endpoint. QUIC/UDP 443 is blocked while the proxy is active so browsers fall back to proxied TCP/TLS.
 - **DNS blocklists and adult category** drop matching lookups and the proxy also rejects matching TLS SNI/HTTP Host names (including browser DoH endpoints when the requested site itself is blocklisted).
 - **Not a complete anonymity guarantee.** Your Wi-Fi/ISP still sees that you connect to Cloudflare/WARP endpoints, traffic volumes/timing, and any non-proxied UDP or root-owned traffic. Cloudflare (DoH/WARP) and Tor exit nodes are trusted parties with their own logging/abuse policies; Tor exits see unencrypted HTTP and destination metadata. Root-owned daemon DNS lookups may go directly to Cloudflare DoH and reveal your real IP to Cloudflare DNS. WebRTC, non-443 UDP, IPv6 edge cases, browser fingerprints and logged-in accounts can still identify you. Bahurupa cannot defeat full TLS interception with a trusted CA or default-deny egress. Toggle protection ON and verify the active proxy/exit IP before relying on it; use Tor for stronger anonymity where it is reachable.
@@ -383,6 +479,11 @@ laws that apply to you. You are responsible for how you configure and use it.
   protection, DNS, firewall and proxy state before relying on it. Blocking or
   bypass failures, misconfiguration or third-party service changes are your
   responsibility to detect and correct.
+* **No service-quota evasion.** Public-IP rotation and helper tooling are for
+  network privacy, resilience on filtered networks and managing your own proxy
+  exits. They must not be used to evade provider account quotas, free-tier
+  limits, bans or access controls. In particular, account/free-limit quota
+  errors are never bypassed by rotating the public IP.
 * **External services and blocklists.** Optional presets and helper scripts
   fetch blocklists, DoH/DoT resolvers, Cloudflare WARP/`usque`, `wireproxy` or
   Tor resources directly from third parties. Those services, lists and binaries
@@ -390,11 +491,24 @@ laws that apply to you. You are responsible for how you configure and use it.
   bundle their content (except small built-in seed lists) and is not
   responsible for their availability or content. Review list sources and helper
   terms before enabling them.
+* **Cloudflare WARP / Tor terms.** Bahurupa does not bundle the official
+  Cloudflare WARP app or Tor binaries. The optional WARP helper downloads the
+  third-party MIT-licensed `usque` client only when you run it, verifies its
+  SHA-256, and requires `--accept-tos` before registration/install. WARP is
+  opt-in and not anonymous: traffic is decrypted at Cloudflare, which can observe
+  and log source IP, destinations/DNS and metadata under its own terms. Use of
+  Cloudflare WARP/services remains subject to Cloudflare's applicable terms and
+  policies (see the WARP client legal page and Cloudflare Application Terms of
+  Service). Tor/SOCKS use is optional and remains subject to applicable law and
+  Tor/network policies. You are responsible for confirming these terms allow
+  your intended use.
 * **Trademarks and affiliation.** Bahurupa is an independent project and is not
-  affiliated with, endorsed by or sponsored by any firewall, DNS resolver, proxy or anonymity network vendor mentioned
-  Project, WireGuard, Proton, Google, Quad9, AdGuard or any other vendor or
-  service named in the documentation; names are used only to identify
-  compatibility targets or third-party services.
+  affiliated with, endorsed by, or sponsored by Cloudflare, The Tor Project,
+  WireGuard, Proton, Google, Quad9, AdGuard, or any other vendor or service
+  named in the documentation; names are used only to identify compatibility
+  targets or third-party services.
+* **Third-party notices.** See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
+  for bundled/downloaded component notices and a Rust dependency license summary.
 * **Privacy limits.** Encrypted DNS, WARP and Tor improve privacy but do not
   make you anonymous; read the [Privacy model](#privacy-model--what-bahurupa-does-and-does-not-hide).
   Never commit tokens, private keys, personal network identifiers or other

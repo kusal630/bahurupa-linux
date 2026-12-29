@@ -69,6 +69,18 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.10.0" date="2026-12-29">
+      <description>
+        <p>Tor-default exit pool, explicit WARP opt-in/data disclosure, Tailscale private-network reachability, DNS restart bind-race fix and single canonical launcher.</p>
+        <ul>
+          <li>Cloudflare WARP is now strictly opt-in: the exit-pool helper defaults to 40 credential-isolated Tor slots, its automatic mode never provisions WARP without explicit <code>--accept-tos</code>, and it prints a clear disclosure that WARP traffic is decrypted at Cloudflare, which can observe/log source IP, destinations/DNS and metadata. Tor bridge/obfs4 configuration guidance is documented for filtered networks.</li>
+          <li>Tailscale private networking stays reachable under protection: <code>tailscale0</code>, <code>100.64.0.0/10</code>, <code>fd7a:115c:a1e0::/48</code> and MagicDNS (<code>100.100.100.100:53</code>, <code>fd7a:115c:a1e0::53</code>) are exempt from DNS hijack, transparent proxy and per-app firewall; IPv4/IPv6 forwarding sysctls are enabled best-effort and persisted by the package (live sysctl changes require root approval).</li>
+          <li>Fixed DNS shutdown/restart races by joining listeners and workers, draining the queue and resetting lifecycle state, with short bind retries on <code>EADDRINUSE</code>; this resolves Unrestricted Network activation/rollback failures such as <code>cannot bind 127.0.0.1:5300</code>.</li>
+          <li>Firewall page Active applications and Recent DNS queries scroll areas are taller so at least three rows/queries are visible at once, with faster wheel scrolling.</li>
+          <li>Removed the duplicate legacy <code>rethinkd.desktop</code> launcher; the canonical <code>io.github.kusal630.Bahurupa.desktop</code> is kept and stale copies are cleaned by package scripts on upgrade/removal. Package and release artifacts now include LICENSE, NOTICE and THIRD_PARTY_NOTICES.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.9.0" date="2026-12-29">
       <description>
         <p>Per-app privacy rules, per-layer app bypass, one-click unblock, "Unrestricted Network" naming and public-IP rotation controls.</p>

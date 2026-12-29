@@ -45,6 +45,7 @@ pub struct DnsServer {
     stop: Arc<AtomicBool>,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     listeners: Mutex<Vec<JoinHandle<()>>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl DnsServer {
@@ -62,6 +63,7 @@ impl DnsServer {
             stop: Arc::new(AtomicBool::new(false)),
             queue: Arc::new((Mutex::new(Queue { jobs: VecDeque::new(), closed: false }), Condvar::new())),
             listeners: Mutex::new(Vec::new()),
+            workers: Mutex::new(Vec::new()),
         }
     }
 
@@ -74,14 +76,51 @@ impl DnsServer {
     }
 
     pub fn start(&self) -> Result<(), String> {
+        // Reset lifecycle state before binding so a stopped server instance can
+        // be started again without its loops immediately exiting.
+        self.stop.store(false, Ordering::SeqCst);
+        {
+            let (lock, _) = &*self.queue;
+            let mut g = lock.lock().unwrap();
+            g.jobs.clear();
+            g.closed = false;
+        }
         // Bind everything first so a partial failure leaves nothing running.
+        // A short retry handles the kernel/another thread dropping a just-closed
+        // socket (common when DNS restarts during bypass rollback).
         let mut sockets: Vec<(UdpSocket, TcpListener)> = Vec::new();
         for endpoint in &self.endpoints {
             let addr: SocketAddr = endpoint
                 .parse()
                 .map_err(|_| format!("bad DNS listen endpoint: {endpoint}"))?;
-            let udp = UdpSocket::bind(addr).map_err(|e| format!("bind UDP {endpoint}: {e}"))?;
-            let tcp = TcpListener::bind(addr).map_err(|e| format!("bind TCP {endpoint}: {e}"))?;
+            let mut last_err = None;
+            let mut bound = None;
+            for attempt in 0..20 {
+                match (UdpSocket::bind(addr), TcpListener::bind(addr)) {
+                    (Ok(udp), Ok(tcp)) => {
+                        bound = Some((udp, tcp));
+                        break;
+                    }
+                    (u, t) => {
+                        let err = u.err().or_else(|| t.err());
+                        let retryable = err
+                            .as_ref()
+                            .map(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+                            .unwrap_or(false);
+                        last_err = err.map(|e| e.to_string());
+                        if !retryable || attempt == 19 {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
+            let (udp, tcp) = bound.ok_or_else(|| {
+                format!(
+                    "bind {endpoint}: {}",
+                    last_err.unwrap_or_else(|| "address unavailable".into())
+                )
+            })?;
             udp.set_read_timeout(Some(Duration::from_millis(250))).ok();
             // Blocking accept serves TCP DNS queries immediately with zero idle CPU.
             tcp.set_nonblocking(false).map_err(|e| e.to_string())?;
@@ -89,13 +128,16 @@ impl DnsServer {
         }
 
         let workers = thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 4);
+        let mut worker_handles = Vec::new();
         for _ in 0..workers {
             let queue = self.queue.clone();
             let stop = self.stop.clone();
             let upstream = self.upstream.clone();
             let hooks = self.hooks.clone();
             let block_mode = self.block_mode.clone();
-            thread::spawn(move || worker_loop(queue, stop, upstream, hooks, block_mode));
+            worker_handles.push(thread::spawn(move || {
+                worker_loop(queue, stop, upstream, hooks, block_mode)
+            }));
         }
 
         let mut handles = Vec::new();
@@ -110,6 +152,7 @@ impl DnsServer {
             handles.push(thread::spawn(move || tcp_loop(tcp, stop, queue)));
         }
         *self.listeners.lock().unwrap() = handles;
+        *self.workers.lock().unwrap() = worker_handles;
         Ok(())
     }
 
@@ -119,6 +162,11 @@ impl DnsServer {
             let (lock, cvar) = &*self.queue;
             let mut g = lock.lock().unwrap();
             g.closed = true;
+            // Drop queued jobs now: a queued UDP job owns an Arc<UdpSocket>,
+            // which would otherwise keep the listen port bound after the
+            // listener thread has exited and make an immediate restart fail
+            // with EADDRINUSE.
+            g.jobs.clear();
             cvar.notify_all();
         }
         // Wake each blocking TCP accept loop with a throwaway connection.
@@ -129,6 +177,12 @@ impl DnsServer {
         }
         let handles: Vec<JoinHandle<()>> = self.listeners.lock().unwrap().drain(..).collect();
         for h in handles {
+            let _ = h.join();
+        }
+        // Workers may still hold a socket (or an in-flight blocking query).
+        // Join them too so stop() releases every listener before returning.
+        let workers: Vec<JoinHandle<()>> = self.workers.lock().unwrap().drain(..).collect();
+        for h in workers {
             let _ = h.join();
         }
     }
@@ -193,11 +247,11 @@ fn worker_loop(
             let (lock, cvar) = &*queue;
             let mut g = lock.lock().unwrap();
             loop {
-                if let Some(job) = g.jobs.pop_front() {
-                    break Some(job);
-                }
                 if g.closed || stop.load(Ordering::SeqCst) {
                     break None;
+                }
+                if let Some(job) = g.jobs.pop_front() {
+                    break Some(job);
                 }
                 // Block until work arrives or stop() closes the queue and
                 // notifies every worker; no periodic idle wakeups.
@@ -280,5 +334,62 @@ pub fn handle_query(
             (hooks.on_query)(&name, qtype, client, false, None);
             wire::build_reply(query, "servfail").ok()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn free_port() -> u16 {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.local_addr().unwrap().port()
+    }
+
+    fn test_hooks(delay_ms: u64) -> DnsHooks {
+        DnsHooks {
+            matcher: Arc::new(move |_name: &str, _uid: Option<u32>| {
+                if delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                }
+                Some("test-block".into())
+            }),
+            on_query: Arc::new(|_, _, _, _, _| {}),
+            on_answers: None,
+            rewrite: None,
+        }
+    }
+
+    #[test]
+    fn stop_joins_workers_and_releases_port_for_immediate_restart() {
+        let port = free_port();
+        let addr = format!("127.0.0.1:{port}");
+        let server = DnsServer::new(
+            vec![addr.clone()],
+            Arc::new(Upstream::new()),
+            test_hooks(350),
+            "nxdomain",
+        );
+        server.start().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let query = crate::dns::wire::build_query(0x1234, "example.com", 1);
+        client
+            .send_to(&query, addr.parse::<SocketAddr>().unwrap())
+            .unwrap();
+        thread::sleep(Duration::from_millis(80));
+        let started = Instant::now();
+        server.stop();
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "stop() must wait for in-flight workers holding a UDP socket"
+        );
+        // Both sockets must be immediately rebindable after stop().
+        let _udp = UdpSocket::bind(&addr).unwrap();
+        let _tcp = TcpListener::bind(&addr).unwrap();
+        drop((_udp, _tcp));
+        // The same instance can be started again after stop().
+        server.start().unwrap();
+        server.stop();
     }
 }

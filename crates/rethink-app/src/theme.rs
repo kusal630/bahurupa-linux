@@ -437,6 +437,10 @@ pub fn apply(ctx: &egui::Context, concrete: &str) -> Palette {
     style.visuals.window_shadow = p.elevation(3);
     style.visuals.popup_shadow = p.elevation(2);
 
+    // Scroll lists faster than egui's default 40 px per wheel line so long
+    // firewall query/app lists stay responsive.
+    ctx.options_mut(|o| o.line_scroll_speed = 80.0);
+
     let widgets = &mut style.visuals.widgets;
     widgets.noninteractive.bg_fill = p.card;
     widgets.noninteractive.weak_bg_fill = p.card;

@@ -31,6 +31,57 @@ pub const PRIVATE_V4: &[&str] = &[
     "224.0.0.0/4",
 ];
 pub const PRIVATE_V6: &[&str] = &["fc00::/7", "fe80::/10", "::1/128", "ff00::/8"];
+/// Tailscale/CGNAT and Tailscale MagicDNS ranges. These are private overlay
+/// destinations (and `100.100.100.100` is MagicDNS) and must never be captured
+/// by the DNS hijack, transparent proxy, or app firewall policy.
+pub const TAILSCALE_V4: &[&str] = &["100.64.0.0/10", "100.100.100.100/32"];
+pub const TAILSCALE_V6: &[&str] = &["fd7a:115c:a1e0::/48"];
+
+/// Rules that exempt the Tailscale interface and overlay address ranges.
+/// Returned as plain iptables argv fragments so every chain can reuse them.
+fn tailscale_exempt_rules(family: u8) -> Vec<Vec<String>> {
+    let mut rules = vec![vec!["-o".into(), "tailscale0".into(), "-j".into(), "RETURN".into()]];
+    let nets = if family == 6 { TAILSCALE_V6 } else { TAILSCALE_V4 };
+    for net in nets {
+        rules.push(vec!["-d".into(), (*net).into(), "-j".into(), "RETURN".into()]);
+    }
+    rules
+}
+
+/// Kernel forwarding switches Tailscale needs when this machine forwards
+/// traffic for a tailnet subnet router / exit node (or reaches a private
+/// subnet through Tailscale). Setting them requires root/CAP_NET_ADMIN; the
+/// `.deb` also persists them in `/etc/sysctl.d/99-bahurupa-tailscale.conf`.
+pub const TAILSCALE_FORWARDING_SYSCTLS: &[&str] = &[
+    "/proc/sys/net/ipv4/ip_forward",
+    "/proc/sys/net/ipv6/conf/all/forwarding",
+];
+
+/// Best-effort enable of IPv4/IPv6 forwarding for Tailscale private-network
+/// reachability. Idempotent; returns an error with root guidance if the
+/// process lacks permission to change a sysctl.
+pub fn ensure_tailscale_forwarding() -> Result<(), String> {
+    let mut errors = Vec::new();
+    for path in TAILSCALE_FORWARDING_SYSCTLS {
+        match std::fs::read_to_string(path) {
+            Ok(v) if v.trim() == "1" => {}
+            Ok(_) => {
+                if let Err(err) = std::fs::write(path, "1\n") {
+                    errors.push(format!("{path}: {err}"));
+                }
+            }
+            Err(err) => errors.push(format!("{path}: {err}")),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} (run as root: sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1)",
+            errors.join("; ")
+        ))
+    }
+}
 
 pub fn app_rules(policy: &str, apps: &BTreeMap<String, String>, exempt_uid: u32) -> Vec<Vec<String>> {
     app_rules_full(policy, apps, exempt_uid, &[], false, 4)
@@ -79,6 +130,10 @@ pub fn app_rules_with_bypass(
             ]);
         }
     }
+    // Tailscale overlay traffic (tailscale0, CGNAT/ULA peers and MagicDNS)
+    // bypasses app firewall policy so local/private tailnet routes stay
+    // reachable even under block-list policy or QUIC blocking.
+    rules.extend(tailscale_exempt_rules(family));
     if block_quic {
         rules.push(vec![
             "-m".into(), "comment".into(), "--comment".into(), "rethink-quic".into(),
@@ -155,6 +210,9 @@ pub fn dns_rules_with_bypass(
         }
     }
     rules.push(vec!["-d".into(), loopback(family).into(), "-j".into(), "RETURN".into()]);
+    // Tailscale MagicDNS (100.100.100.100 / fd7a:115c:a1e0::53) and tailnet
+    // peers must not be hijacked to the local DNS listener.
+    rules.extend(tailscale_exempt_rules(family));
     rules.push(vec![
         "-p".into(), "udp".into(), "--dport".into(), "53".into(),
         "-j".into(), "REDIRECT".into(), "--to-ports".into(), port.to_string(),
@@ -215,6 +273,10 @@ pub fn proxy_rules(
         }
     }
     rules.push(vec!["-o".into(), "lo".into(), "-j".into(), "RETURN".into()]);
+    // Tailnet traffic is private and must always stay direct, even if the
+    // user disables bypass_lan or tailscale0 is a default route via an exit
+    // node. The interface return avoids redirecting tailscaled's own sockets.
+    rules.extend(tailscale_exempt_rules(family));
     if bypass_lan {
         for net in if family == 6 { PRIVATE_V6 } else { PRIVATE_V4 } {
             rules.push(vec!["-d".into(), (*net).into(), "-j".into(), "RETURN".into()]);
@@ -1260,5 +1322,6 @@ pub fn is_lan_ip(ip: &str) -> bool {
         || (a == 172 && (16..=31).contains(&b))
         || (a == 192 && b == 168)
         || (a == 169 && b == 254)
+        || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 incl. Tailscale/CGNAT
         || a >= 224
 }

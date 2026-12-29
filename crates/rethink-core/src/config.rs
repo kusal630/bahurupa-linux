@@ -348,6 +348,11 @@ pub fn default_exempt_cidrs() -> Vec<String> {
         "162.159.192.0/20".into(),
         "188.114.96.0/22".into(),
         "2606:4700:103::/48".into(),
+        // Tailscale overlay/MagicDNS ranges stay directly reachable as well;
+        // firewall chains also carry explicit tailscale0 returns.
+        "100.64.0.0/10".into(),
+        "100.100.100.100/32".into(),
+        "fd7a:115c:a1e0::/48".into(),
     ]
 }
 

@@ -471,6 +471,9 @@ fn firewall_rule_generation_separates_families_and_dry_run() {
     assert!(is_lan_ip("10.0.0.5"));
     assert!(is_lan_ip("127.0.0.1"));
     assert!(is_lan_ip("::1"));
+    assert!(is_lan_ip("100.64.0.1"));
+    assert!(is_lan_ip("100.109.96.22"));
+    assert!(is_lan_ip("fd7a:115c:a1e0::947:6017"));
     assert!(!is_lan_ip("1.1.1.1"));
 
     let mut apps = BTreeMap::new();
@@ -525,6 +528,12 @@ fn firewall_rule_generation_separates_families_and_dry_run() {
     let dns4 = dns_rules(5300, 0, 4);
     assert!(dns4.iter().any(|r| r.contains(&"127.0.0.0/8".to_string())));
     assert!(dns4.iter().filter(|r| r.contains(&"--to-ports".to_string())).count() == 2);
+    // Tailscale MagicDNS and tailnet CIDRs must RETURN before DNS redirect.
+    let dns_red = dns4.iter().position(|r| r.contains(&"REDIRECT".to_string())).unwrap();
+    for needle in ["tailscale0", "100.64.0.0/10", "100.100.100.100/32"] {
+        let idx = dns4.iter().position(|r| r.contains(&needle.to_string())).unwrap();
+        assert!(idx < dns_red, "DNS Tailscale exempt {needle} must precede REDIRECT");
+    }
     let dns_bypass = dns_rules_with_bypass(5300, 0, &[2000, 0, 2000], 4);
     let uid_idx = dns_bypass
         .iter()
@@ -542,6 +551,9 @@ fn firewall_rule_generation_separates_families_and_dry_run() {
     let dns6 = dns_rules(5300, 0, 6);
     assert!(dns6.iter().any(|r| r.contains(&"::1/128".to_string())));
     assert!(!dns6.iter().any(|r| r.contains(&"127.0.0.0/8".to_string())));
+    let dns6_red = dns6.iter().position(|r| r.contains(&"REDIRECT".to_string())).unwrap();
+    let ts6_idx = dns6.iter().position(|r| r.contains(&"fd7a:115c:a1e0::/48".to_string())).unwrap();
+    assert!(ts6_idx < dns6_red);
 
     let exempt = vec!["162.159.192.0/20".to_string(), "2606:4700:103::/48".to_string(), "bogus".to_string()];
     let proxy4 = proxy_rules(8080, 0, true, &exempt, &[124, 0, 124], 4);
@@ -567,6 +579,21 @@ fn firewall_rule_generation_separates_families_and_dry_run() {
     assert!(proxy6.iter().any(|r| r.contains(&"124".to_string()) && r.contains(&"RETURN".to_string())));
     assert!(!proxy6.iter().any(|r| r.contains(&"192.168.".to_string())));
     assert!(!proxy6.iter().any(|r| r.contains(&"162.159.192.0/20".to_string())));
+    // Tailscale exemptions are always present, even with bypass_lan=false.
+    let proxy4_no_lan = proxy_rules(8080, 0, false, &[], &[], 4);
+    let no_lan_red = proxy4_no_lan.iter().position(|r| r.contains(&"REDIRECT".to_string())).unwrap();
+    for needle in ["tailscale0", "100.64.0.0/10", "100.100.100.100/32"] {
+        let idx = proxy4_no_lan.iter().position(|r| r.contains(&needle.to_string())).unwrap();
+        assert!(idx < no_lan_red, "proxy Tailscale exempt {needle} must precede REDIRECT");
+    }
+    assert!(proxy6.iter().any(|r| r.contains(&"tailscale0".to_string())));
+    assert!(proxy6.iter().any(|r| r.contains(&"fd7a:115c:a1e0::/48".to_string())));
+    // App firewall also returns tailnet traffic before policy drops/QUIC block.
+    let app4_ts = app_rules_full("block", &apps, 0, &[], true, 4);
+    let app_drop = app4_ts.iter().position(|r| r.contains(&"rethink-default".to_string())).unwrap();
+    let app_ts = app4_ts.iter().position(|r| r.contains(&"tailscale0".to_string())).unwrap();
+    assert!(app_ts < app_drop);
+    assert!(app4_ts.iter().any(|r| r.contains(&"100.64.0.0/10".to_string())));
 
     // A configured transparent proxy forces QUIC drops so browsers fall back
     // to TCP through the proxy even when firewall.block_quic is off.

@@ -3294,7 +3294,7 @@ impl RethinkApp {
             if u_apps.is_empty() {
                 ui.label(RichText::new("No active applications sampled yet.").size(12.0).color(p.dim));
             } else {
-                ScrollArea::vertical().id_salt("app_usage_scroll").max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
+                ScrollArea::vertical().id_salt("app_usage_scroll").max_height(560.0).min_scrolled_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
                     for app in u_apps.iter().take(24) {
                         let uid = app["uid"].as_u64().unwrap_or(0);
                         let meta = app_meta.get(&uid);
@@ -3355,7 +3355,7 @@ impl RethinkApp {
             if recent_queries.is_empty() {
                 ui.label(RichText::new("No DNS queries recorded yet.").size(12.0).color(p.dim));
             } else {
-                ScrollArea::vertical().id_salt("recent_queries_scroll").max_height(420.0).auto_shrink([false, true]).show(ui, |ui| {
+                ScrollArea::vertical().id_salt("recent_queries_scroll").max_height(640.0).min_scrolled_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
                     for row in recent_queries.iter().take(80) {
                         let blocked = row["blocked"].as_bool().unwrap_or(false);
                         let domain = row["name"].as_str().unwrap_or("?");
@@ -3424,7 +3424,7 @@ impl RethinkApp {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            ScrollArea::vertical().id_salt("apps_list_scroll").max_height(680.0).auto_shrink([false, true]).show(ui, |ui| {
+            ScrollArea::vertical().id_salt("apps_list_scroll").max_height(760.0).min_scrolled_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
                 let mut shown = 0;
                 for app in &apps_all {
                     let uid = app["uid"].as_u64().unwrap_or(0);

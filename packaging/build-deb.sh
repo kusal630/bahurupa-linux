@@ -20,8 +20,7 @@ CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
 if command -v desktop-file-validate >/dev/null 2>&1; then
   desktop-file-validate \
     packaging/io.github.kusal630.Bahurupa.desktop \
-    packaging/rethinkd-web.desktop \
-    packaging/rethinkd.desktop
+    packaging/rethinkd-web.desktop
 fi
 if command -v appstreamcli >/dev/null 2>&1; then
   appstreamcli validate --no-net packaging/io.github.kusal630.Bahurupa.metainfo.xml
@@ -98,6 +97,9 @@ install -m 0644 packaging/io.github.kusal630.Bahurupa.desktop "$STAGE/usr/share/
 install -m 0644 packaging/rethinkd-web.desktop "$STAGE/usr/share/applications/rethinkd-web.desktop"
 install -m 0644 packaging/io.github.kusal630.Bahurupa.metainfo.xml "$STAGE/usr/share/metainfo/io.github.kusal630.Bahurupa.metainfo.xml"
 install -m 0644 packaging/icons/io.github.kusal630.Bahurupa.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/io.github.kusal630.Bahurupa.svg"
+install -m 0644 LICENSE "$STAGE/usr/share/doc/rethinkd/LICENSE"
+install -m 0644 NOTICE "$STAGE/usr/share/doc/rethinkd/NOTICE"
+install -m 0644 THIRD_PARTY_NOTICES.md "$STAGE/usr/share/doc/rethinkd/THIRD_PARTY_NOTICES.md"
 install -m 0644 docs/api.md "$STAGE/usr/share/doc/rethinkd/api.md"
 install -m 0644 docs/research-dns-bypass.md "$STAGE/usr/share/doc/rethinkd/research-dns-bypass.md"
 install -m 0644 docs/dns-bypass-v2.md "$STAGE/usr/share/doc/rethinkd/dns-bypass-v2.md"
@@ -204,6 +206,21 @@ case "$1" in
     # new daemon starts and reinstalls only working redirects.
     cleanup_firewall
 
+    # Persist IPv4/IPv6 forwarding needed for Tailscale private networks
+    # (subnet routers / exit nodes / routed LANs). Applied now when sysctl is
+    # available; an already-running system can also apply it live with root:
+    #   sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+    if [ -d /etc/sysctl.d ]; then
+      cat > /etc/sysctl.d/99-bahurupa-tailscale.conf <<'SYSCTL'
+# Tailscale private-network forwarding for Bahurupa
+net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+SYSCTL
+      if command -v sysctl >/dev/null 2>&1; then
+        sysctl -q -p /etc/sysctl.d/99-bahurupa-tailscale.conf >/dev/null 2>&1 || true
+      fi
+    fi
+
     if command -v systemctl >/dev/null 2>&1; then
       systemctl daemon-reload >/dev/null 2>&1 || true
       systemctl enable rethinkd.service >/dev/null 2>&1 || true
@@ -222,6 +239,9 @@ case "$1" in
       fi
     fi
 
+    # Remove the legacy duplicate launcher installed by older packages; the
+    # canonical entry is io.github.kusal630.Bahurupa.desktop.
+    rm -f /usr/share/applications/rethinkd.desktop
     if command -v update-desktop-database >/dev/null 2>&1; then
       update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
     fi
@@ -304,6 +324,7 @@ cleanup_firewall() {
 case "$1" in
   remove|purge)
     cleanup_firewall
+    rm -f /usr/share/applications/rethinkd.desktop
     if command -v update-desktop-database >/dev/null 2>&1; then
       update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
     fi
@@ -320,6 +341,7 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 if [ "$1" = purge ]; then
   rm -rf /var/lib/rethinkd /etc/rethinkd
+  rm -f /etc/sysctl.d/99-bahurupa-tailscale.conf
 fi
 exit 0
 EOF
@@ -341,6 +363,8 @@ tar -czf "$TARBALL" \
   --exclude='.firecrawl' --exclude='target' \
   -C .. \
   "$(basename "$PWD")/LICENSE" \
+  "$(basename "$PWD")/NOTICE" \
+  "$(basename "$PWD")/THIRD_PARTY_NOTICES.md" \
   "$(basename "$PWD")/VERSION" \
   "$(basename "$PWD")/README.md" \
   "$(basename "$PWD")/Cargo.toml" \

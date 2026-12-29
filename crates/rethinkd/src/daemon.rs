@@ -267,6 +267,13 @@ impl Daemon {
     /// Apply kernel redirects only after DNS, proxy and the HTTP API are all
     /// bound. Any partial failure rolls back our own rules.
     pub fn apply_firewall_after_start(&self) -> Result<(), String> {
+        if !self.dry_run {
+            if let Err(err) = rethink_core::firewall::ensure_tailscale_forwarding() {
+                eprintln!(
+                    "tailscale: IPv4/IPv6 forwarding not enabled ({err}); tailnet private-subnet/exit routes may not forward"
+                );
+            }
+        }
         if let Err(err) = self.firewall.apply() {
             eprintln!("firewall: apply failed, rolling back own rules ({err})");
             if let Err(clear_err) = self.firewall.clear() {
