@@ -14,7 +14,7 @@ fn usage() {
         "rethink-app — Bahurupa native desktop app\n\n\
          USAGE:\n    rethink-app [--page NAME] [--size WxH] [--selftest [SECONDS]] [--ui] [--version] [--help]\n\n\
          OPTIONS:\n    --page NAME      Open on home|firewall|dns|bypass|proxy|logs|stats|configure|about
-    --size WxH       Initial window size (default 1180x800; adapts to tiling)\n    --selftest [N]   Run headless against the running daemon, print a report and exit\n    --ui             Print (and open) the web UI URL\n    --version        Print version and exit"
+    --size WxH       Initial window size (default 1240x900; adapts to tiling)\n    --selftest [N]   Run headless against the running daemon, print a report and exit\n    --ui             Print (and open) the web UI URL\n    --version        Print version and exit"
     );
 }
 
@@ -23,7 +23,7 @@ fn main() -> eframe::Result<()> {
     let mut selftest: Option<u64> = None;
     let mut open_ui = false;
     let mut page = std::env::var("RETHINK_APP_PAGE").unwrap_or_else(|_| "home".into());
-    let mut size = [1180.0f32, 800.0];
+    let mut size = [1240.0f32, 900.0];
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -115,7 +115,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size(size)
-            .with_min_inner_size([360.0, 320.0])
+            .with_min_inner_size([400.0, 420.0])
             .with_app_id("io.github.kusal630.Bahurupa")
             .with_icon(icons::window_icon())
             .with_title("Bahurupa"),

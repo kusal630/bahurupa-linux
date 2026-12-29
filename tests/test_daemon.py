@@ -103,8 +103,13 @@ class DaemonWiringTest(unittest.TestCase):
         from rethinkd.daemon import Daemon
 
         self.daemon = Daemon(pathlib.Path(self.tmp.name) / "config.json", dry_run=True)
+        # never touch the machine's real DNS ports (the system daemon owns them)
+        self.daemon.cfg.set("dns.listen", [f"127.0.0.1:{helpers.free_port()}"], save=False)
 
     def tearDown(self):
+        if self.daemon.dns:
+            self.daemon.dns.stop()
+            self.daemon.dns = None
         self.tmp.cleanup()
 
     def test_status_shape(self):
@@ -146,6 +151,118 @@ class DaemonWiringTest(unittest.TestCase):
             self.daemon.toggle_proxy(True)
         self.daemon.configure_proxy({"type": "http", "host": "127.0.0.1", "port": 9999})
         self.assertEqual(self.daemon.cfg.get("proxy.port"), 9999)
+
+    # -- block answer mode ------------------------------------------------
+    def test_block_mode_roundtrip(self):
+        self.assertEqual(self.daemon.dns_status()["block_mode"], "sinkhole")
+        self.daemon.set_block_mode("nxdomain")
+        self.assertEqual(self.daemon.cfg.get("dns.block_mode"), "nxdomain")
+        self.assertEqual(self.daemon.dns_status()["block_mode"], "nxdomain")
+        with self.assertRaises(ValueError):
+            self.daemon.set_block_mode("banana")
+        self.daemon.set_block_mode("sinkhole")
+
+    def test_block_mode_pushes_to_running_server(self):
+        port = helpers.free_port()
+        self.daemon.cfg.set("dns.listen", [f"127.0.0.1:{port}"], save=False)
+        self.daemon.set_mode("both")
+        self.assertIsNotNone(self.daemon.dns)
+        self.daemon.set_block_mode("refused")
+        self.assertEqual(self.daemon.dns._block_mode, "refused")  # noqa: SLF001
+
+    # -- filtering mode ---------------------------------------------------
+    def test_default_mode_is_both(self):
+        self.assertEqual(self.daemon.mode(), "both")
+        self.assertEqual(self.daemon.status()["mode"], "both")
+
+    def test_set_mode_arms_modules(self):
+        self.daemon.cfg.set("dns.listen", [f"127.0.0.1:{helpers.free_port()}"], save=False)
+        self.daemon.set_mode("firewall")
+        self.assertEqual(self.daemon.mode(), "firewall")
+        self.assertFalse(self.daemon.cfg.get("dns.enabled"))
+        self.assertTrue(self.daemon.cfg.get("firewall.enabled"))
+        self.daemon.set_mode("dns")
+        self.assertEqual(self.daemon.mode(), "dns")
+        self.assertTrue(self.daemon.cfg.get("dns.enabled"))
+        self.assertFalse(self.daemon.cfg.get("firewall.enabled"))
+        self.daemon.set_mode("both")
+        self.assertEqual(self.daemon.mode(), "both")
+        self.assertTrue(self.daemon.status()["firewall"]["enabled"])
+        self.assertIsNotNone(self.daemon.dns)
+        self.daemon.set_mode("firewall")  # dns-only switch-off stops the resolver
+        self.assertIsNone(self.daemon.dns)
+
+    def test_set_mode_rejects_unknown(self):
+        with self.assertRaises(ValueError):
+            self.daemon.set_mode("everything")
+
+    def test_mode_matrix_selects_the_right_rules(self):
+        from rethinkd.firewall import CHAIN_APPS
+
+        per_app = f"-t filter -A {CHAIN_APPS}"
+        hijack = "--dport 53"
+
+        def applied():
+            return " ".join(" ".join(a) for a in self.daemon.firewall.apply())
+
+        self.daemon.set_mode("firewall")  # per-app rules only, no port-53 hijack
+        flat = applied()
+        self.assertIn(per_app, flat)
+        self.assertNotIn(hijack, flat)
+        self.daemon.set_mode("dns")  # hijack only, per-app jump removed
+        flat = applied()
+        self.assertIn(hijack, flat)
+        self.assertNotIn(per_app, flat)
+        self.daemon.set_mode("both")
+        flat = applied()
+        self.assertIn(per_app, flat)
+        self.assertIn(hijack, flat)
+        self.daemon.set_mode("firewall")
+
+    # -- config export / import ------------------------------------------
+    def test_export_config_shape(self):
+        data = self.daemon.export_config()
+        self.assertNotIn("token", data)
+        for key in ("dns", "firewall", "proxy", "domains", "blocklists", "settings"):
+            self.assertIn(key, data)
+
+    def test_export_never_leaks_token(self):
+        self.daemon.token()  # materialise the token file
+        self.daemon.cfg.set("token", "sneaky", save=False)
+        self.assertNotIn("token", self.daemon.export_config())
+
+    def test_import_rejects_unknown_keys_and_types(self):
+        with self.assertRaises(ValueError):
+            self.daemon.import_config({"nope": 1})
+        with self.assertRaises(ValueError):
+            self.daemon.import_config({"dns": "not-a-object"})
+        with self.assertRaises(ValueError):
+            self.daemon.import_config(["not", "an", "object"])
+
+    def test_import_applies_configuration(self):
+        exported = self.daemon.export_config()
+        original_listen = self.daemon.cfg.get("settings.listen")
+        exported["domains"]["block"] = ["imported.test"]
+        exported["dns"]["block_mode"] = "nxdomain"
+        exported["dns"]["listen"] = [f"127.0.0.1:{helpers.free_port()}"]
+        exported["firewall"]["policy"] = "block"
+        exported["settings"]["listen"] = "127.0.0.1:1"  # must be ignored
+        result = self.daemon.import_config(exported)
+        self.assertEqual(result["mode"], "both")
+        self.assertEqual(self.daemon.cfg.get("domains.block"), ["imported.test"])
+        self.assertEqual(self.daemon.cfg.get("dns.block_mode"), "nxdomain")
+        self.assertEqual(self.daemon.cfg.get("firewall.policy"), "block")
+        self.assertEqual(self.daemon.matcher("imported.test"), "domain:block")
+        self.assertEqual(self.daemon.cfg.get("settings.listen"), original_listen)
+        if self.daemon.dns:
+            self.daemon.dns.stop()
+            self.daemon.dns = None
+
+    def test_import_clamps_bad_block_mode(self):
+        exported = self.daemon.export_config()
+        exported["dns"]["block_mode"] = "explode"
+        self.daemon.import_config(exported)
+        self.assertEqual(self.daemon.cfg.get("dns.block_mode"), "sinkhole")
 
 
 if __name__ == "__main__":

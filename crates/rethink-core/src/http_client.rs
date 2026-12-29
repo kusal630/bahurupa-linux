@@ -6,8 +6,8 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub struct HttpResponse {
     pub status: u16,
@@ -136,8 +136,22 @@ pub fn tls_config() -> Arc<rustls::ClientConfig> {
     Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
-pub fn tls_connect(host: &str, port: u16, timeout: Duration) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
-    let tcp = connect_tcp(host, port, timeout)?;
+/// Last bootstrap address that completed a TLS handshake. Trying it first
+/// avoids paying a failed-address timeout on every DNS query when one anycast
+/// IP is blocked/hijacked while its sibling works (e.g. 1.1.1.1 times out but
+/// 1.0.0.1 answers DoH normally).
+static LAST_TLS_ADDR: Mutex<Option<SocketAddr>> = Mutex::new(None);
+
+fn tls_connect_addr(
+    host: &str,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
+    let tcp = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+    let _ = tcp.set_nodelay(true);
     let server_name = match host.parse::<IpAddr>() {
         Ok(ip) => rustls::pki_types::ServerName::IpAddress(ip.into()),
         Err(_) => rustls::pki_types::ServerName::try_from(host.to_string())
@@ -150,8 +164,45 @@ pub fn tls_connect(host: &str, port: u16, timeout: Duration) -> Result<rustls::S
     stream
         .conn
         .complete_io(&mut stream.sock)
-        .map_err(|e| format!("TLS handshake with {host}: {e}"))?;
+        .map_err(|e| format!("TLS handshake with {host} ({addr}): {e}"))?;
     Ok(stream)
+}
+
+pub fn tls_connect(host: &str, port: u16, timeout: Duration) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
+    let mut addrs = resolve_host(host, port)?;
+    // Try the most recently working address first.
+    if let Ok(guard) = LAST_TLS_ADDR.lock() {
+        if let Some(last) = *guard {
+            if let Some(pos) = addrs.iter().position(|a| *a == last) {
+                let found = addrs.remove(pos);
+                addrs.insert(0, found);
+            }
+        }
+    }
+    // Multi-address bootstrap failover: a TCP connect can succeed while the
+    // TLS handshake is blackholed on one anycast IP. Bound each attempt so a
+    // blocked address cannot stall every DNS query for the full timeout.
+    let attempt_timeout = if addrs.len() > 1 {
+        timeout.min(Duration::from_millis(1500))
+    } else {
+        timeout
+    };
+    let mut last_error = String::from("no address");
+    for addr in addrs {
+        match tls_connect_addr(host, addr, attempt_timeout) {
+            Ok(stream) => {
+                // Restore the full timeout for the actual request/response.
+                let _ = stream.sock.set_read_timeout(Some(timeout));
+                let _ = stream.sock.set_write_timeout(Some(timeout));
+                if let Ok(mut guard) = LAST_TLS_ADDR.lock() {
+                    *guard = Some(addr);
+                }
+                return Ok(stream);
+            }
+            Err(e) => last_error = e,
+        }
+    }
+    Err(last_error)
 }
 
 fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
@@ -233,9 +284,19 @@ pub fn request(
         req.extend_from_slice(b);
     }
 
+    let deadline = Instant::now() + timeout;
     let mut raw = Vec::new();
     if parts.scheme == "https" {
         let mut stream = tls_connect(&parts.host, parts.port, timeout)?;
+        // Bound the whole request, not each phase independently: a TLS
+        // handshake that consumed most of the budget must not grant another
+        // full timeout for writing/reading.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("timeout contacting {url}"));
+        }
+        let _ = stream.sock.set_read_timeout(Some(remaining));
+        let _ = stream.sock.set_write_timeout(Some(remaining));
         stream.write_all(&req).map_err(|e| format!("write {url}: {e}"))?;
         stream.flush().ok();
         let mut buf = [0u8; 16 * 1024];

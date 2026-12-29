@@ -104,12 +104,41 @@ impl Default for DomainsConfig {
     }
 }
 
+/// Per-application layer bypasses. Each flag lets an application deliberately
+/// opt out of one protection layer while other apps stay protected:
+/// - `dns`: skip DNS blocklists/privacy presets (still uses the resolver)
+/// - `firewall`: exempt the UID from the per-app filter/QUIC/IP rules
+/// - `proxy`: exempt the UID from the transparent proxy redirect
+/// - `hijack`: exempt the UID from the port-53 DNS redirect
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct AppBypass {
+    pub dns: bool,
+    pub firewall: bool,
+    pub proxy: bool,
+    pub hijack: bool,
+}
+
+impl AppBypass {
+    pub fn all(self) -> bool {
+        self.dns && self.firewall && self.proxy && self.hijack
+    }
+    pub fn any(self) -> bool {
+        self.dns || self.firewall || self.proxy || self.hijack
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FirewallConfig {
     pub enabled: bool,
     pub policy: String,
     pub apps: BTreeMap<String, String>,
+    /// Per-UID privacy preset id sourced from Rethink Android-style curated
+    /// categories and internet privacy lists (e.g. "strict", "ads-trackers").
+    pub app_presets: BTreeMap<String, String>,
+    /// Per-UID bypass flags for the DNS, firewall and proxy layers.
+    pub app_bypass: BTreeMap<String, AppBypass>,
     /// Drop outbound QUIC (UDP/443) so applications fall back to TCP when
     /// the transparent proxy is active.
     pub block_quic: bool,
@@ -123,6 +152,8 @@ impl Default for FirewallConfig {
             enabled: true,
             policy: "allow".into(),
             apps: BTreeMap::new(),
+            app_presets: BTreeMap::new(),
+            app_bypass: BTreeMap::new(),
             block_quic: false,
             ip_denylist: Vec::new(),
         }
@@ -472,12 +503,43 @@ impl ConfigStore {
     }
 
     fn load(&self) {
-        let mut data = match fs::read_to_string(&self.path) {
-            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                Ok(value) => serde_json::from_value::<ConfigData>(value).unwrap_or_default(),
-                Err(_) => ConfigData::default(),
-            },
-            Err(_) => ConfigData::default(),
+        let backup = self.path.with_extension("json.bak");
+        let parse = |path: &Path| -> Option<ConfigData> {
+            fs::read_to_string(path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|value| serde_json::from_value::<ConfigData>(value).ok())
+        };
+        let mut data = match parse(&self.path) {
+            Some(parsed) => parsed,
+            None => {
+                if self.path.exists() {
+                    // Never silently discard a user's settings on a corrupt or
+                    // partially-written file: keep the broken copy for
+                    // inspection and recover the last known-good backup.
+                    let stamp = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let corrupt = self.path.with_extension(format!("json.corrupt-{stamp}"));
+                    let _ = fs::rename(&self.path, &corrupt);
+                    match parse(&backup) {
+                        Some(recovered) => {
+                            eprintln!(
+                                "config: recovered previous settings from {} (corrupt file kept at {})",
+                                backup.display(),
+                                corrupt.display()
+                            );
+                            recovered
+                        }
+                        None => ConfigData::default(),
+                    }
+                } else {
+                    // A package upgrade or interrupted move may leave only the
+                    // backup behind; restore it instead of resetting to defaults.
+                    parse(&backup).unwrap_or_default()
+                }
+            }
         };
         // Seed every built-in category so the UI always sees it.
         for cat in crate::blocklists::CATEGORIES {
@@ -494,6 +556,22 @@ impl ConfigStore {
             fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
         }
         let text = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+        // Keep the last valid config as a same-directory backup so an update,
+        // crash or truncated write can never reset user settings to defaults.
+        let existing_valid = fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|value| serde_json::from_value::<ConfigData>(value).ok())
+            .is_some();
+        if existing_valid {
+            let backup = self.path.with_extension("json.bak");
+            let tmp_bak = self.path.with_extension("json.bak.tmp");
+            if fs::copy(&self.path, &tmp_bak).is_ok() {
+                set_private_mode(&tmp_bak);
+                preserve_group(&self.path, &tmp_bak);
+                let _ = fs::rename(&tmp_bak, &backup);
+            }
+        }
         let tmp = self.path.with_extension("tmp");
         fs::write(&tmp, text).map_err(|e| format!("write config: {e}"))?;
         set_private_mode(&tmp);

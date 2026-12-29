@@ -98,7 +98,7 @@ jobs:
           Copy-Item target/release/rethinkctl.exe $stage
           Copy-Item target/release/rethink-app.exe $stage
           Copy-Item README.md, LICENSE, VERSION $stage
-          Copy-Item docs/api.md, docs/research-fortinet-bypass.md $stage
+          Copy-Item docs/api.md, docs/research-dns-bypass.md $stage
           @"
           Bahurupa $version for Windows x86_64
           =========================================
@@ -173,7 +173,7 @@ jobs:
           mkdir -p "$STAGE"
           cp target/release/rethinkd target/release/rethinkctl target/release/rethink-app "$STAGE/"
           cp README.md LICENSE VERSION "$STAGE/"
-          cp docs/api.md docs/research-fortinet-bypass.md "$STAGE/"
+          cp docs/api.md docs/research-dns-bypass.md "$STAGE/"
           cat > "$STAGE/MACOS-README.txt" <<EOF
           Bahurupa ${VERSION} for macOS ${ARCH}
           =========================================

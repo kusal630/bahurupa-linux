@@ -189,6 +189,249 @@ pub const BUILTIN: &[&str] = &[
     "mc.yandex.ru",
 ];
 
+/// Per-application privacy presets, inspired by the inter-app / per-app
+/// ruleset model used by Rethink (Android), curated categories and public
+/// privacy lists (StevenBlack, Spam404, AdGuard, HaGeZi, OISD). Each preset
+/// can be attached to one UID so that browser stays filtered while a banking
+/// or work app keeps working, or vice versa.
+#[derive(Debug, Clone, Copy)]
+pub struct AppPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub source: &'static str,
+    pub categories: &'static [&'static str],
+    /// Always-applied curated domains for the preset (suffix matched).
+    pub domains: &'static [&'static str],
+}
+
+const ADS_TRACKER_DOMAINS: &[&str] = &[
+    "doubleclick.net",
+    "googlesyndication.com",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "adservice.google.com",
+    "pagead2.googlesyndication.com",
+    "adnxs.com",
+    "scorecardresearch.com",
+    "quantserve.com",
+    "criteo.com",
+    "criteo.net",
+    "moatads.com",
+    "amazon-adsystem.com",
+    "taboola.com",
+    "outbrain.com",
+    "connect.facebook.net",
+    "bat.bing.com",
+    "hotjar.com",
+    "mixpanel.com",
+    "amplitude.com",
+    "segment.io",
+    "branch.io",
+    "appsflyer.com",
+    "adjust.com",
+    "app-measurement.com",
+    "crashlytics.com",
+    "sentry.io",
+    "ads.yahoo.com",
+    "advertising.com",
+    "openx.net",
+    "pubmatic.com",
+    "rubiconproject.com",
+    "casalemedia.com",
+    "smartadserver.com",
+];
+
+const TELEMETRY_DOMAINS: &[&str] = &[
+    "telemetry.microsoft.com",
+    "data.microsoft.com",
+    "arc.msn.com",
+    "v10.events.data.microsoft.com",
+    "telemetry.mozilla.org",
+    "telemetry.reddit.com",
+    "incoming.telemetry.mozilla.org",
+    "metrics.icloud.com",
+    "metrics.apple.com",
+    "device-metrics-us.amazon.com",
+];
+
+const SOCIAL_DOMAINS: &[&str] = &[
+    "facebook.com",
+    "fbcdn.net",
+    "instagram.com",
+    "threads.net",
+    "tiktok.com",
+    "x.com",
+    "twitter.com",
+    "snapchat.com",
+    "reddit.com",
+    "linkedin.com",
+    "pinterest.com",
+    "discord.com",
+];
+
+const ADULT_DOMAINS: &[&str] = &[
+    "pornhub.com",
+    "xvideos.com",
+    "xnxx.com",
+    "xhamster.com",
+    "redtube.com",
+    "youporn.com",
+    "onlyfans.com",
+    "chaturbate.com",
+];
+
+const GAMBLING_DOMAINS: &[&str] = &[
+    "bet365.com",
+    "draftkings.com",
+    "fanduel.com",
+    "pokerstars.com",
+    "1xbet.com",
+    "betway.com",
+    "williamhill.com",
+    "bovada.lv",
+];
+
+const CRYPTO_DOMAINS: &[&str] = &[
+    "coinhive.com",
+    "coin-hive.com",
+    "cryptoloot.pro",
+    "webminepool.com",
+    "authedmine.com",
+    "jsecoin.com",
+    "minero.cc",
+];
+
+pub const APP_PRESETS: &[AppPreset] = &[
+    AppPreset {
+        id: "balanced",
+        name: "Balanced privacy",
+        description: "Ads, trackers and malware blocked for this app (recommended).",
+        source: "Rethink-style curated rulesets + StevenBlack / Spam404 / AdGuard public lists",
+        categories: &["ads", "malware", "tracking"],
+        domains: ADS_TRACKER_DOMAINS,
+    },
+    AppPreset {
+        id: "strict",
+        name: "Strict privacy",
+        description: "Ads, trackers, malware, telemetry and social trackers blocked for this app.",
+        source: "Rethink-style curated rulesets + AdGuard / HaGeZi / StevenBlack public lists",
+        categories: &["ads", "malware", "tracking", "crypto"],
+        domains: &[
+            "doubleclick.net",
+            "googlesyndication.com",
+            "google-analytics.com",
+            "googletagmanager.com",
+            "facebook.net",
+            "facebook.com",
+            "instagram.com",
+            "app-measurement.com",
+            "crashlytics.com",
+            "adjust.com",
+            "appsflyer.com",
+            "branch.io",
+            "hotjar.com",
+            "mixpanel.com",
+            "amplitude.com",
+            "segment.io",
+            "scorecardresearch.com",
+            "quantserve.com",
+            "criteo.com",
+            "taboola.com",
+            "outbrain.com",
+            "adnxs.com",
+            "amazon-adsystem.com",
+            "coinhive.com",
+            "cryptoloot.pro",
+        ],
+    },
+    AppPreset {
+        id: "ads-trackers",
+        name: "Ads & trackers",
+        description: "Advertising and analytics/tracking endpoints only.",
+        source: "StevenBlack hosts + AdGuard tracking filter + curated ad networks",
+        categories: &["ads", "tracking"],
+        domains: ADS_TRACKER_DOMAINS,
+    },
+    AppPreset {
+        id: "malware",
+        name: "Malware & phishing",
+        description: "Malware, ransomware, phishing and command-and-control domains.",
+        source: "Spam404 + HaGeZi Threat Intelligence + Phishing Army public lists",
+        categories: &["malware"],
+        domains: &[],
+    },
+    AppPreset {
+        id: "telemetry",
+        name: "Telemetry & analytics",
+        description: "OS, vendor and app analytics/telemetry endpoints.",
+        source: "Rethink-style telemetry ruleset + curated vendor telemetry domains",
+        categories: &["tracking"],
+        domains: TELEMETRY_DOMAINS,
+    },
+    AppPreset {
+        id: "social",
+        name: "Social media",
+        description: "Social networking, messaging and short-video domains.",
+        source: "StevenBlack social list + curated social domains",
+        categories: &["social"],
+        domains: SOCIAL_DOMAINS,
+    },
+    AppPreset {
+        id: "adult",
+        name: "Adult content",
+        description: "Adult/pornographic domains.",
+        source: "StevenBlack porn list + HaGeZi NSFW + curated domains",
+        categories: &["adult"],
+        domains: ADULT_DOMAINS,
+    },
+    AppPreset {
+        id: "gambling",
+        name: "Gambling",
+        description: "Gambling, casino and betting domains.",
+        source: "StevenBlack gambling list + HaGeZi Gambling + curated domains",
+        categories: &["gambling"],
+        domains: GAMBLING_DOMAINS,
+    },
+    AppPreset {
+        id: "crypto",
+        name: "Crypto miners",
+        description: "Browser mining and cryptojacking domains.",
+        source: "AdGuard cryptominers filter + curated mining pools",
+        categories: &["crypto"],
+        domains: CRYPTO_DOMAINS,
+    },
+];
+
+pub fn app_preset(id: &str) -> Option<&'static AppPreset> {
+    APP_PRESETS.iter().find(|p| p.id == id)
+}
+
+/// JSON catalog for the app UI: names, descriptions, provenance and rule
+/// counts so users know exactly where each per-app privacy preset comes from.
+pub fn app_preset_catalog() -> Vec<Value> {
+    APP_PRESETS
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "description": p.description,
+                "source": p.source,
+                "categories": p.categories,
+                "domains": p.domains.len(),
+            })
+        })
+        .collect()
+}
+
+fn suffix_hit(name: &str, suffix: &str) -> bool {
+    name == suffix
+        || (name.len() > suffix.len()
+            && name.ends_with(suffix)
+            && name.as_bytes()[name.len() - suffix.len() - 1] == b'.')
+}
+
 const HOST_ALIASES: &[&str] = &[
     "localhost",
     "localhost.localdomain",
@@ -755,36 +998,82 @@ impl BlocklistManager {
         let _ = std::fs::remove_file(self.cache_dir.join(format!("custom-{cid}.txt")));
     }
 
-    pub fn check(&self, name: &str) -> Option<String> {
-        let d = normalise(name)?;
-        let g = self.inner.lock().unwrap();
-        if walk_hit(&d, &g.domain_allow)
-            || wildcard_match(&g.allow_wildcards, &d)
-            || regex_match(&g.allow_regex, &d)
-        {
-            return None;
-        }
-        if walk_hit(&d, &g.domain_block)
-            || wildcard_match(&g.block_wildcards, &d)
-            || regex_match(&g.block_regex, &d)
+    fn allowed(g: &Inner, d: &str) -> bool {
+        walk_hit(d, &g.domain_allow)
+            || wildcard_match(&g.allow_wildcards, d)
+            || regex_match(&g.allow_regex, d)
+    }
+
+    fn global_reason(g: &Inner, d: &str) -> Option<String> {
+        if walk_hit(d, &g.domain_block)
+            || wildcard_match(&g.block_wildcards, d)
+            || regex_match(&g.block_regex, d)
         {
             return Some("domain:block".into());
         }
-        if walk_hit(&d, &g.builtin) {
+        if walk_hit(d, &g.builtin) {
             return Some("builtin".into());
         }
         for cid in &g.enabled_categories {
             if let Some(set) = g.categories.get(cid) {
-                if walk_hit(&d, set) {
+                if walk_hit(d, set) {
                     return Some(format!("category:{cid}"));
                 }
             }
         }
         for cid in &g.enabled_custom {
             if let Some(set) = g.custom.get(cid) {
-                if walk_hit(&d, set) {
+                if walk_hit(d, set) {
                     let url = g.meta.get(cid).map(|m| m.url.clone()).unwrap_or_else(|| cid.clone());
                     return Some(format!("custom:{url}"));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn check(&self, name: &str) -> Option<String> {
+        let d = normalise(name)?;
+        let g = self.inner.lock().unwrap();
+        if Self::allowed(&g, &d) {
+            return None;
+        }
+        Self::global_reason(&g, &d)
+    }
+
+    /// Per-application DNS decision.
+    ///
+    /// Global allow rules always win (so "Unblock" works for every app).
+    /// When `dns_bypass` is set the app skips all DNS filtering. Otherwise the
+    /// app is subject to global blocklists *and* its optional per-app privacy
+    /// preset (whose categories are enforced even when disabled globally).
+    pub fn check_for_app(
+        &self,
+        name: &str,
+        preset: Option<&str>,
+        dns_bypass: bool,
+    ) -> Option<String> {
+        let d = normalise(name)?;
+        let g = self.inner.lock().unwrap();
+        if Self::allowed(&g, &d) {
+            return None;
+        }
+        if dns_bypass {
+            return None;
+        }
+        if let Some(reason) = Self::global_reason(&g, &d) {
+            return Some(reason);
+        }
+        let preset = preset.and_then(app_preset)?;
+        for domain in preset.domains {
+            if suffix_hit(&d, domain) {
+                return Some(format!("preset:{}", preset.id));
+            }
+        }
+        for cid in preset.categories {
+            if let Some(set) = g.categories.get(*cid) {
+                if walk_hit(&d, set) {
+                    return Some(format!("preset:{}:category:{cid}", preset.id));
                 }
             }
         }

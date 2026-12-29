@@ -17,13 +17,13 @@ Errors everywhere else: `{"error": "<message>"}` with 4xx/5xx.
 ## Endpoints
 
 ### GET /api/session
-`{"authed": true|false, "version": "0.8.0"}` — no auth required; lets the UI decide
+`{"authed": true|false, "version": "0.9.0"}` — no auth required; lets the UI decide
 whether to show the token screen.
 
 ### GET /api/status
 ```json
 {
-  "authed": true, "version": "0.8.0", "uptime_s": 1234,
+  "authed": true, "version": "0.9.0", "uptime_s": 1234,
   "protected": true, "mode": "both",
   "privileged": false, "limited": true, "admin_available": false,
   "dry_run": true, "platform": "linux",
@@ -102,7 +102,13 @@ Powers the Stats world map + contacted-provider rows.
  "apps": [{"uid": 1000, "name": "Firefox", "exe": "/usr/bin/firefox",
            "processes": 12, "conns": 5, "action": "allow", "explicit": false,
            "running": true, "installed": true,
-           "packets": 123, "dropped": 4}]}
+           "packets": 123, "dropped": 4, "blocked_queries": 7,
+           "preset": "balanced",
+           "bypass": {"dns": false, "firewall": false, "proxy": false, "hijack": false,
+                      "all": false, "any": false},
+           "recent_blocked": [{"t": 1690000000, "name": "ads.example.com", "uid": 1000}]}],
+ "presets": [{"id": "balanced", "name": "Balanced privacy", "description": "…",
+              "source": "Rethink-style curated rulesets + public lists", "domains": 40}]}
 ```
 `policy`: `allow` = everything allowed except apps explicitly `block`ed;
 `block` = everything blocked except apps explicitly `allow`ed.
@@ -115,7 +121,16 @@ resetting an action applies to that application's UID (`firewall.apps`), includi
 of its processes and installed entry.
 
 * `POST /api/apps` `{"uid":1000,"action":"block"}` → updated `{"ok":true}`
-* `DELETE /api/apps/<uid>` → remove the explicit rule → `{"ok":true}`
+* `POST /api/apps` or `POST /api/apps/config` with `{"uid":1000,"preset":"balanced"}`,
+  `{"uid":1000,"bypass":{"dns":true}}` or `{"uid":1000,"bypass":{"all":true}}` → updated
+  apps status. `preset: null` clears the per-app preset; bypass layers (`dns`,
+  `firewall`, `proxy`, `hijack`) are updated atomically and preserved across partial
+  layer changes. Unknown presets/layers → `400`. Bypassed apps are exempted from
+  firewall policy/denylist/QUIC drops, DNS filtering (per-app preset + global
+  blocklists), DNS port-53 hijack and transparent proxy redirection as selected.
+* `DELETE /api/apps/<uid>` → remove the explicit rule, preset and bypass layers → `{"ok":true}`
+* `POST /api/dns/unblock` `{"domain":"ads.example.com"}` → `{"ok":true,"action":"allow",…}`
+  adds a global allow rule so the blocked query is immediately allowed for every app.
 * `POST /api/policy` `{"policy":"block"}` → `{"ok":true}`
 * `POST /api/apps/refresh` → `{"ok":true}` (rescan /proc for sockets/processes)
 
@@ -133,6 +148,12 @@ running processes only.
 ```
 `packets`/`bytes` come from the `RETHINK_APPS` iptables counters when available; the
 socket/process counts show live sampled activity for all discovered applications.
+
+Per-app privacy presets (`GET /api/apps` `presets`): `balanced`, `strict`,
+`ads-trackers`, `malware`, `telemetry`, `social`, `adult`, `gambling`, `crypto`.
+Preset domains/categories are curated from Rethink-style categories and public
+blocklists (StevenBlack, AdGuard, HaGeZi, Spam404, Phishing Army); provenance is
+reported in `source`.
 
 ### Advanced firewall filters
 * `POST /api/firewall` accepts `block_quic` (boolean — drop outbound UDP/443 so browsers
@@ -250,6 +271,8 @@ records a `system` event (“Filtering mode set to …”) in `/api/activity`.
 * `POST /api/config` `<partial config>` → `{"ok":true,"mode":"…"}`.
   Only known top-level keys (`protected`, `dns`, `blocklists`, `domains`,
   `firewall`, `proxy`, `bypass`, `settings` — `settings.listen` is ignored) are accepted;
+  `firewall` includes `apps`, `app_presets` (UID → preset id) and `app_bypass`
+  (UID → `{dns, firewall, proxy, hijack}`), preserving per-app rules across restarts;
   anything else or a wrong type → `400`. Applied live: blocklists reload, DNS
   lifecycle follows the imported `dns.enabled`, proxy/firewall are re-applied,
   and `dns.block_mode` is clamped to a known value.
@@ -371,7 +394,7 @@ records a `system` event (“Filtering mode set to …”) in `/api/activity`.
 ```json
 {"theme":"dark","start_protected":true,"log_level":"info",
  "listen":"127.0.0.1:8777","token_hint":"a1b2c3d4",
- "version":"0.8.0","uptime_s":120,"dry_run":false}
+ "version":"0.9.0","uptime_s":120,"dry_run":false}
 ```
 * `POST /api/settings` → `{"ok":true}`
 
@@ -384,7 +407,10 @@ Blocked connections are recorded as `proxy` `blocked` activity events and appear
 DNS query logs, blocked logs, activity events, statistics and app-usage samples are
 persisted across daemon restarts and package updates in private `0600` files under
 `/var/lib/rethinkd` for the system config, or the config directory for unprivileged
-configs (`activity-state.json`, `usage-state.json`). The Logs page offers inline
+configs (`activity-state.json`, `usage-state.json`). Configuration is written atomically with
+a validity-checked `config.json.bak` backup; a corrupt or missing main config recovers
+the last valid settings/rules from the backup (corrupt files are kept as
+`config.json.corrupt-<stamp>`). The Logs page offers inline
 **Block domain** actions for DNS/proxy rows (calling `POST /api/dns/domain`) and Home's
 **All logs** opens Logs scoped to that single query.
 
@@ -402,7 +428,7 @@ permissions deny lookup, or when the source is ambiguous). `blocked_events` is a
 retained ring (newest first) of blocked DNS, proxy and firewall events so blocks
 remain discoverable even after many allowed queries or proxy relays fill `events`.
 
-### Fortinet / filtered-network bypass
+### Encrypted DNS / filtered-network bypass (Unrestricted Network)
 * `GET /api/bypass` →
   `{"config": {…BypassConfig…}, "active": false, "configured": false,
   "probed_this_session": false, "dns_listening": true,

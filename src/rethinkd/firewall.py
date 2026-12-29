@@ -280,24 +280,35 @@ class Firewall:
                 executed += self._run_all(self._chain_argv(binary, "filter"))
                 executed += self._run_all(self._chain_argv(binary, "nat"))
 
-            if not protected or not conf["firewall"].get("enabled", True):
+            if not protected:
                 executed += self._remove_jumps()
                 self._applied = False
                 return executed
 
             # filter: per-app (owner matches are family-independent)
-            rules = app_rules(conf["firewall"].get("policy", "allow"), conf["firewall"].get("apps", {}), own_uid)
-            for binary in (self.iptables, self.ip6tables):
-                for rule in rules:
-                    executed += self._run_all([[binary, "-w", "-t", "filter", "-A", CHAIN_APPS, *rule]])
-                executed += self._set_jump(binary, "filter", CHAIN_APPS, True)
+            fw_on = bool(conf["firewall"].get("enabled", True))
+            if fw_on:
+                rules = app_rules(conf["firewall"].get("policy", "allow"),
+                                  conf["firewall"].get("apps", {}), own_uid)
+                for binary in (self.iptables, self.ip6tables):
+                    for rule in rules:
+                        executed += self._run_all(
+                            [[binary, "-w", "-t", "filter", "-A", CHAIN_APPS, *rule]])
+                    executed += self._set_jump(binary, "filter", CHAIN_APPS, True)
+            else:
+                # firewall module off: keep the chain empty and unreachable
+                for binary in (self.iptables, self.ip6tables):
+                    executed += self._set_jump(binary, "filter", CHAIN_APPS, False)
 
             # nat: DNS hijack + proxy redirect (IPv4 and IPv6 need their own
             # loopback/LAN ranges — ip6tables rejects IPv4 CIDRs)
             dns_port = _listen_port(conf["dns"].get("listen", []), 5300)
+            # the DNS module may run on its own: hijack only while it is on
+            hijack = bool(conf["dns"].get("hijack", True)) and \
+                bool(conf["dns"].get("enabled", True))
             for binary in (self.iptables, self.ip6tables):
                 family = family_of(binary)
-                if conf["dns"].get("hijack", True):
+                if hijack:
                     for rule in dns_rules(dns_port, own_uid, family):
                         executed += self._run_all([[binary, "-w", "-t", "nat", "-A", CHAIN_DNS, *rule]])
                     executed += self._set_jump(binary, "nat", CHAIN_DNS, True)

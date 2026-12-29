@@ -1,8 +1,8 @@
-# Fortinet / filtered-network bypass v2 — 2025–2026 research, limits, filtered-network test plan, Rust roadmap
+# Encrypted DNS / filtered-network bypass v2 — 2025–2026 research, limits, filtered-network test plan, Rust roadmap
 
 Status: design/research note (2026-12-22, updated 2026-12-24 with live filtered-network
 verification). Supersedes the mechanism survey in
-`docs/research-fortinet-bypass.md`; that document remains the record of what v0.2.0
+`docs/research-dns-bypass.md`; that document remains the record of what v0.2.0
 implements, while v0.3.0 adds the verified WARP MASQUE HTTP/2 helper path,
 redirect-exempt tunnel CIDRs and live-tested timed public-IP rotation. **This note does
 not claim that unrestricted bypass is possible.** It maps
@@ -18,7 +18,7 @@ and what to build in the Rust workspace.
 
 ## 1. Executive summary
 
-Fortinet bypass is not a single protocol; it is **reachability + DNS correctness +
+DNS bypass is not a single protocol; it is **reachability + DNS correctness +
 traffic camouflage + exit selection** in layers:
 
 1. **DNS correctness (implemented, keep as baseline).** DoH over TCP/443 with bootstrap
@@ -155,7 +155,7 @@ provider ordering solely from past runs.
 
 ### 6.2 Expected outcome by firewall posture
 
-| Fortinet posture | Likely viable mechanisms | Honest expectation |
+| Network posture | Likely viable mechanisms | Honest expectation |
 | --- | --- | --- |
 | DNS-only filtering (port 53 redirected; DoH not blocked) | DoH + bootstrap + port-53 hijack; custom DoH if public resolvers blocked | High success (this is the main shipped feature) |
 | DNS + DoH blocklist + port/app control on 853/known VPN ports | Working public/custom DoH, TLS-wrapped proxy on 443, external Xray REALITY/Vision on 443; Hysteria2 only if UDP 443 passes | Network-specific; probe and fail over; DoT/obfs4/QUIC may be blocked |

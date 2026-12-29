@@ -2,20 +2,21 @@
 
 use rethink_core::activity::Activity;
 use rethink_core::blocklists::{
-    normalise, normalise_domain_rule, normalise_rewrite_domain, normalise_rewrite_target,
-    parse_auto, parse_list, BlocklistManager, BUILTIN, CATEGORIES, PRESETS,
+    app_preset_catalog, normalise, normalise_domain_rule, normalise_rewrite_domain,
+    normalise_rewrite_target, parse_auto, parse_list, BlocklistManager, BUILTIN, CATEGORIES,
+    PRESETS,
 };
 use rethink_core::bypass::{candidates, BypassManager};
 use rethink_core::config::{
-    rotation_cooldown_secs, BypassConfig, ConfigStore, CustomList, ProxyRotationConfig,
+    rotation_cooldown_secs, AppBypass, BypassConfig, ConfigStore, CustomList, ProxyRotationConfig,
 };
 use rethink_core::dns::wire::{
     answer_ips, build_query, build_reply, parse_query, qtype_id, qtype_name, rcode_of,
     rewrite_reply,
 };
 use rethink_core::firewall::{
-    app_rules, app_rules_full, dns_rules, family_of, is_lan_ip, listen_port, proxy_rules,
-    Firewall,
+    app_rules, app_rules_full, app_rules_with_bypass, dns_rules, dns_rules_with_bypass, family_of,
+    is_lan_ip, listen_port, proxy_rules, Firewall,
 };
 use rethink_core::proxy::{
     domain_matches, fetch_public_ip_via_proxy, is_public_ip, is_transport_proxy_error,
@@ -87,6 +88,121 @@ fn config_corrupt_file_falls_back_to_defaults() {
     std::fs::write(&path, "{not json").unwrap();
     let store = ConfigStore::new(&path, None);
     assert_eq!(store.snapshot().firewall.policy, "allow");
+    assert!(std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains(".json.corrupt-")));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn config_backup_recovers_settings_presets_bypasses_and_missing_main() {
+    let dir = temp_dir("backup");
+    let path = dir.join("config.json");
+    let store = ConfigStore::new(&path, None);
+    // First save: backed-up state A.
+    store
+        .update(|c| {
+            c.settings.theme = "light".into();
+            c.settings.start_protected = false;
+            c.protected = false;
+            c.firewall.policy = "block".into();
+            c.firewall.apps.insert("1234".into(), "allow".into());
+            c.firewall.app_presets.insert("1234".into(), "balanced".into());
+            c.firewall
+                .app_bypass
+                .insert("1234".into(), AppBypass { dns: true, ..Default::default() });
+            c.proxy.rotation.enabled = false;
+            c.bypass.enabled = false;
+        })
+        .unwrap();
+    assert!(!path.with_extension("json.bak").exists());
+    // Second save: A becomes the backup, B is the live file.
+    store
+        .update(|c| {
+            c.settings.theme = "dark".into();
+            c.settings.start_protected = true;
+            c.protected = true;
+            c.firewall.apps.insert("1234".into(), "block".into());
+        })
+        .unwrap();
+    let backup = path.with_extension("json.bak");
+    assert!(backup.exists(), "last valid config backed up");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&backup).unwrap()).unwrap();
+    assert_eq!(parsed["settings"]["theme"], "light");
+    assert_eq!(parsed["firewall"]["app_presets"]["1234"], "balanced");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o640);
+    }
+
+    // Corrupt main file: settings recover from the backup, corrupt copy kept.
+    std::fs::write(&path, "{\"protected\": tru").unwrap();
+    let recovered = ConfigStore::new(&path, None);
+    let snap = recovered.snapshot();
+    assert_eq!(snap.settings.theme, "light");
+    assert!(!snap.settings.start_protected);
+    assert!(!snap.protected);
+    assert_eq!(snap.firewall.policy, "block");
+    assert_eq!(snap.firewall.apps.get("1234").map(String::as_str), Some("allow"));
+    assert_eq!(snap.firewall.app_presets.get("1234").map(String::as_str), Some("balanced"));
+    let bypass = snap.firewall.app_bypass.get("1234").copied().unwrap();
+    assert!(bypass.dns);
+    assert!(!bypass.firewall && !bypass.proxy && !bypass.hijack);
+    assert!(!bypass.all() && bypass.any());
+    assert!(std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains(".json.corrupt-")));
+
+    // Missing main file (interrupted move/upgrade): restore from backup.
+    let _ = std::fs::remove_file(&path);
+    let restored = ConfigStore::new(&path, None);
+    let snap = restored.snapshot();
+    assert_eq!(snap.settings.theme, "light");
+    assert_eq!(snap.firewall.app_presets.get("1234").map(String::as_str), Some("balanced"));
+    assert!(snap.firewall.app_bypass.get("1234").unwrap().dns);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn blocklist_per_app_presets_and_dns_bypass() {
+    let catalog = app_preset_catalog();
+    assert!(catalog.iter().any(|p| p["id"] == "balanced" && p["domains"].as_u64().unwrap() > 0));
+    assert!(catalog.iter().all(|p| p["source"].as_str().unwrap_or("").len() > 8));
+
+    let dir = temp_dir("app-presets");
+    let mgr = BlocklistManager::new(dir.join("cache"));
+    let mut cats = BTreeMap::new();
+    for cat in CATEGORIES {
+        cats.insert(cat.id.to_string(), false);
+    }
+    let block = vec!["blocked.test".to_string()];
+    let allow = vec!["ok.tiktok.com".to_string(), "allowed.test".to_string()];
+    mgr.configure(&cats, &[], &block, &allow, &BTreeMap::new());
+    // No global list blocks social domains when categories are off and no preset is set.
+    assert_eq!(mgr.check_for_app("tiktok.com", None, false), None);
+    // A per-app preset blocks its curated domains without enabling global categories.
+    assert_eq!(
+        mgr.check_for_app("tiktok.com", Some("social"), false).as_deref(),
+        Some("preset:social")
+    );
+    // Global allow rules (the Unblock action) win for every app and preset.
+    assert_eq!(mgr.check_for_app("ok.tiktok.com", Some("social"), false), None);
+    assert_eq!(mgr.check_for_app("sub.ok.tiktok.com", Some("social"), false), None);
+    // Global rules still apply to apps with a preset.
+    assert_eq!(
+        mgr.check_for_app("x.blocked.test", Some("balanced"), false).as_deref(),
+        Some("domain:block")
+    );
+    // DNS bypass skips global blocklists and per-app presets.
+    assert_eq!(mgr.check_for_app("x.blocked.test", Some("social"), true), None);
+    assert_eq!(mgr.check_for_app("tiktok.com", Some("social"), true), None);
+    // Unknown presets are harmless (global filtering only).
+    assert_eq!(mgr.check_for_app("x.blocked.test", Some("no-such-preset"), false).as_deref(), Some("domain:block"));
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -178,6 +294,13 @@ fn activity_attributes_blocked_domains_to_source_apps() {
 
     let log = act.blocked_log(10);
     assert!(log.iter().any(|e| e["name"] == "tracker.test" && e["app"] == "firefox" && e["uid"] == 1000));
+    assert_eq!(act.blocked_counts_by_uid().get(&1000).copied(), Some(3));
+    let recent = act.recent_blocked_by_uid(2);
+    assert_eq!(recent.get(&1000).map(Vec::len), Some(2));
+    assert!(recent[&1000].iter().all(|e| e["uid"] == 1000));
+    let queries = act.recent_queries(5);
+    assert_eq!(queries.len(), 5);
+    assert!(queries.iter().any(|q| q["name"] == "allowed.test" && q["blocked"] == false));
     let events = act.blocked_events(10);
     assert!(events.iter().any(|e| e["kind"] == "dns" && e["app"] == "firefox"));
     assert!(events.iter().any(|e| e["kind"] == "proxy" && e["app"] == "chrome"));
@@ -379,9 +502,43 @@ fn firewall_rule_generation_separates_families_and_dry_run() {
         .iter()
         .any(|r| r.iter().any(|x| x == "rethink-quic")));
 
+    // Per-app firewall bypass UIDs RETURN before QUIC/IP/policy drops.
+    let bypass_rules = app_rules_with_bypass("block", &apps, 0, &[1000, 0], &denylist, true, 4);
+    let bypass_idx = bypass_rules
+        .iter()
+        .position(|r| r.contains(&"rethink-app-bypass".to_string()) && r.contains(&"1000".to_string()))
+        .expect("bypassed UID rule present");
+    let drop_idx = bypass_rules
+        .iter()
+        .position(|r| r.contains(&"DROP".to_string()))
+        .expect("policy drop present");
+    assert!(bypass_idx < drop_idx);
+    assert_eq!(
+        bypass_rules
+            .iter()
+            .filter(|r| r.iter().any(|x| x == "rethink-app-bypass"))
+            .count(),
+        1,
+        "own UID is not duplicated as a bypass rule"
+    );
+
     let dns4 = dns_rules(5300, 0, 4);
     assert!(dns4.iter().any(|r| r.contains(&"127.0.0.0/8".to_string())));
     assert!(dns4.iter().filter(|r| r.contains(&"--to-ports".to_string())).count() == 2);
+    let dns_bypass = dns_rules_with_bypass(5300, 0, &[2000, 0, 2000], 4);
+    let uid_idx = dns_bypass
+        .iter()
+        .position(|r| r.contains(&"2000".to_string()))
+        .expect("DNS hijack bypass UID present");
+    let redirect_idx = dns_bypass
+        .iter()
+        .position(|r| r.contains(&"REDIRECT".to_string()))
+        .unwrap();
+    assert!(uid_idx < redirect_idx);
+    assert_eq!(
+        dns_bypass.iter().filter(|r| r.contains(&"2000".to_string())).count(),
+        1
+    );
     let dns6 = dns_rules(5300, 0, 6);
     assert!(dns6.iter().any(|r| r.contains(&"::1/128".to_string())));
     assert!(!dns6.iter().any(|r| r.contains(&"127.0.0.0/8".to_string())));

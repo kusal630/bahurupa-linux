@@ -10,13 +10,13 @@
 #          services on loopback ports 18081..18100.
 #   both — provisions WARP exits and writes a combined WARP + Tor profile
 #          list. rethinkd rotation skips an endpoint that fails at the
-#          transport level, so on Fortinet/filtered Wi-Fi it moves past the
+#          transport level, so on filtered Wi-Fi it moves past the
 #          blocked Tor listener to working WARP exits, while Tor exits remain
 #          available on networks where Tor works.
 #
 # `--backend auto` (the default) probes Tor through its SOCKS listener. With
 # `--accept-tos` it preserves both working Tor exits and WARP exits so a later
-# move to a Fortinet/filtered network cannot strand the pool on blocked Tor;
+# move to a filtered network cannot strand the pool on blocked Tor;
 # otherwise it selects tor when a real Tor exit works and warp when it does not.
 # A user timer watches the active network and restarts WARP tunnels after a
 # Wi-Fi/route change so they reconnect instead of staying on a stale socket.
@@ -70,7 +70,7 @@ Backends:
          networks that block Tor, rotation skips the dead Tor endpoint and
          switches to WARP; on open networks either kind of exit can be used.
   auto   Probe a real Tor exit. With --accept-tos, keep both Tor and WARP
-         when Tor works (so moving to Fortinet/filtered Wi-Fi still has WARP);
+         when Tor works (so moving to filtered Wi-Fi still has WARP);
          otherwise use tor when it works and warp when it does not.
 
 Options:
@@ -557,7 +557,7 @@ TOR_PORT=${TOR_PORT}
 CONF
   echo
   echo "Combined exit pool ready: ${wcount} WARP + ${tcount} Tor profiles."
-  echo "On Fortinet/filtered networks where Tor is blocked, rotation skips the"
+  echo "On filtered networks where Tor is blocked, rotation skips the"
   echo "dead Tor endpoint after the first transport failure and uses WARP exits."
   echo
   echo "Next steps:"
@@ -604,7 +604,7 @@ cmd_install() {
           echo "auto: Tor exit probe succeeded; keeping both Tor and WARP (--accept-tos)"
         else
           BACKEND=tor
-          echo "auto: Tor exit probe succeeded (pass --accept-tos to also provision WARP for Fortinet networks)"
+          echo "auto: Tor exit probe succeeded (pass --accept-tos to also provision WARP for filtered networks)"
         fi
       else
         BACKEND=warp

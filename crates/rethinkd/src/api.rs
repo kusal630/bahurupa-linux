@@ -371,12 +371,28 @@ fn route(
                     _ => None,
                 })
                 .ok_or_else(|| bad("uid required"))?;
+            if payload.contains_key("preset") || payload.contains_key("bypass") {
+                daemon.set_app_config(uid, payload).map_err(bad)?;
+                return Ok(daemon.apps());
+            }
             let action = payload
                 .get("action")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| bad("action must be allow|block"))?;
             daemon.set_app_rule(uid, action).map_err(bad)?;
             Ok(json!({"ok": true}))
+        }
+        ("POST", ["api", "apps", "config"]) => {
+            let uid = payload
+                .get("uid")
+                .and_then(|v| match v {
+                    Value::Number(n) => n.as_u64().map(|x| x as u32),
+                    Value::String(s) => s.trim().parse::<u32>().ok(),
+                    _ => None,
+                })
+                .ok_or_else(|| bad("uid required"))?;
+            daemon.set_app_config(uid, payload).map_err(bad)?;
+            Ok(daemon.apps())
         }
         ("DELETE", ["api", "apps", uid]) => {
             let uid: u32 = uid.parse().map_err(|_| bad("bad uid"))?;
@@ -445,6 +461,18 @@ fn route(
         ("DELETE", ["api", "dns", "domain", domain]) => {
             daemon.remove_domain_rule(&percent_decode(domain));
             Ok(json!({"ok": true}))
+        }
+        ("POST", ["api", "dns", "unblock"]) => {
+            let domain = payload
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if domain.is_empty() {
+                return Err(bad("domain required"));
+            }
+            daemon.add_domain_rule(domain, "allow").map_err(bad)?;
+            Ok(json!({"ok": true, "domain": domain, "action": "allow", "message": format!("Unblocked {domain}")}))
         }
         ("POST", ["api", "dns", "rewrite"]) => {
             let domain = payload.get("domain").and_then(|v| v.as_str()).unwrap_or("").trim();

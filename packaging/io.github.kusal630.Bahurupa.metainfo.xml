@@ -28,7 +28,7 @@
       IP checks.
     </p>
     <p>
-      The Fortinet bypass profile probes DoH/DoT endpoints over TCP/443 and TCP/853,
+      The Unrestricted Network mode probes DoH/DoT endpoints over TCP/443 and TCP/853,
       selects the first working encrypted resolver, and enables encrypted DNS plus
       DNS hijack. This is standards-based circumvention, not exploit code; it cannot
       defeat full TLS deep inspection, default-deny egress or ECH blocking.
@@ -61,7 +61,7 @@
     <keyword>proxy</keyword>
     <keyword>doh</keyword>
     <keyword>dot</keyword>
-    <keyword>fortinet</keyword>
+    <keyword>bypass</keyword>
   </keywords>
   <provides>
     <binary>rethink-app</binary>
@@ -69,6 +69,18 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.9.0" date="2026-12-29">
+      <description>
+        <p>Per-app privacy rules, per-layer app bypass, one-click unblock, "Unrestricted Network" naming and public-IP rotation controls.</p>
+        <ul>
+          <li>Applications on the Firewall page now have privacy presets sourced from curated Rethink-style categories and public lists (StevenBlack, AdGuard, HaGeZi, Spam404, Phishing Army), showing what each app has blocked and its recent blocked queries with a one-click Unblock action.</li>
+          <li>Each application can bypass DNS filtering, firewall policy, the transparent proxy and DNS port-53 hijack individually or all at once; bypassed apps are exempted end-to-end in iptables rules and the DNS matcher.</li>
+          <li>The DNS bypass page is now called "Unrestricted Network" throughout the desktop app, and the embedded web UI gains per-app privacy controls plus public-IP check, change-IP-now and auto-rotation buttons.</li>
+          <li>Configuration is saved atomically with a validated backup copy; corrupt or missing config files recover the last valid settings, per-app rules and bypass choices instead of resetting to defaults.</li>
+          <li>Firewall per-app monitor and Applications list panes are enlarged so more queries and apps are visible at once.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.8.0" date="2026-12-27">
       <description>
         <p>Logs actions, full application visibility, persistent history, larger firewall panes and exit-pool parity.</p>
@@ -97,8 +109,8 @@
         <ul>
           <li>Statistics adds a “Top requested domains — allowed &amp; blocked” section showing every top domain with allowed/blocked counts and the applications that requested it, using best-effort local /proc socket attribution for allowed and blocked DNS queries and proxy rejects alike.</li>
           <li>Logs query rows now show source-app attribution for allowed DNS lookups too, so the user can see which applications are sending which requests.</li>
-          <li>Fortinet Bypass “Working probes” no longer shows stale reachable counts after bypass is turned off; it displays “—” with “bypass is off” instead.</li>
-          <li>Tor exit rotation automatically enables Fortinet Bypass when needed, and loopback Tor profile probes get the longer handshake budget; per-profile probes warn when bypass is off.</li>
+          <li>Unrestricted Network “Working probes” no longer shows stale reachable counts after bypass is turned off; it displays “—” with “bypass is off” instead.</li>
+          <li>Tor exit rotation automatically enables Unrestricted Network when needed, and loopback Tor profile probes get the longer handshake budget; per-profile probes warn when bypass is off.</li>
         </ul>
       </description>
     </release>
@@ -108,9 +120,9 @@
         <ul>
           <li>Configure theme previews (including true black) now stay applied across background status polls and in-flight snapshots until the daemon confirms saved settings, instead of snapping back to dark before or during save.</li>
           <li>Statistics “Top blocked domains” and blocked Logs rows now show which application originated each blocked DNS query or blocked proxy TLS SNI/HTTP Host request using best-effort local /proc socket attribution, with an honest “Unknown app” fallback; the packaged root service grants CAP_SYS_PTRACE only for this local process lookup.</li>
-          <li>The Fortinet Bypass page no longer shows “BYPASS ARMED” with “0 / 0 reachable resolvers”: a fresh daemon session reports configured-but-unprobed status, an empty probe list shows “—” instead of zero reachability, and a failed probe no longer leaves an inactive bypass marked armed.</li>
+          <li>The Unrestricted Network page no longer shows “BYPASS ARMED” with “0 / 0 reachable resolvers”: a fresh daemon session reports configured-but-unprobed status, an empty probe list shows “—” instead of zero reachability, and a failed probe no longer leaves an inactive bypass marked armed.</li>
           <li>Local SOCKS5/Tor endpoints now receive the full loopback handshake budget (up to 12 s) during per-profile public-IP probes and rotation, avoiding false “socks5 connect reply: timed out” failures while Tor builds a fresh circuit; genuinely blocked exits still report the real error.</li>
-          <li>Public-IP rotation through a local Tor exit now automatically activates the Fortinet Bypass profile first if it is not already effective; per-profile probing and the Proxy page show a clear “Tor exit needs Fortinet Bypass active” warning when bypass is off.</li>
+          <li>Public-IP rotation through a local Tor exit now automatically activates the Unrestricted Network profile first if it is not already effective; per-profile probing and the Proxy page show a clear “Tor exit needs Unrestricted Network active” warning when bypass is off.</li>
           <li>Added API fields for probe-session state and per-domain application breakdowns, plus tests for theme draft persistence, blocked-domain app aggregation, socket attribution and bypass status.</li>
         </ul>
       </description>
@@ -119,7 +131,7 @@
       <description>
         <p>Bypass state accuracy fix and official Windows x86_64 release.</p>
         <ul>
-          <li>Fortinet bypass now reports “armed” only when it is truly active: its saved flag is on, protection and the DNS module are enabled, its selected resolver matches the live DNS upstream, and the DNS listener is running.</li>
+          <li>DNS bypass now reports “armed” only when it is truly active: its saved flag is on, protection and the DNS module are enabled, its selected resolver matches the live DNS upstream, and the DNS listener is running.</li>
           <li>Turning protection or the DNS module off, switching to a different DNS upstream, or a failed activation now disarms the bypass profile instead of leaving a stale “BYPASS ARMED” indicator.</li>
           <li>Activation is transactional: if restarting DNS or the proxy fails, the previous config and runtime are restored so the UI never claims an inactive bypass is armed.</li>
           <li>Fixed a proxy profile-probe status race where a poll could briefly report a partial result snapshot with the probe marked idle; the CI flaky test is resolved.</li>
@@ -132,7 +144,7 @@
         <p>Bahurupa — many forms. Renamed and rebranded from NetFence with a new logo and refreshed navigation icons.</p>
         <ul>
           <li>New Bahurupa name and app identity (io.github.kusal630.Bahurupa): “many forms” for many forms of network protection and many rotating public-IP exit forms.</li>
-          <li>New Bahurupa app logo and newly illustrated Home, Firewall, DNS &amp; Blocklists, Fortinet Bypass, Proxy, Logs &amp; Activity, Statistics, Configure and About icons.</li>
+          <li>New Bahurupa app logo and newly illustrated Home, Firewall, DNS &amp; Blocklists, Unrestricted Network, Proxy, Logs &amp; Activity, Statistics, Configure and About icons.</li>
           <li>Kept single contacted-country heat map with explicit legend, compact multi-row Logs feeds, adult blocking, 50-profile WARP+Tor exit pool, strict fresh-IP rotation, DoH/QUIC bypass and root lifecycle safety.</li>
           <li>Fixed embedded app/window logo rendering, made Tor-profile rotation reliable on filtered Wi-Fi (Tor upstream via local WARP SOCKS proxy, longer loopback handshake timeout), and capped rotation cooldown at 2.5 hours.</li>
         </ul>
@@ -207,19 +219,19 @@
     </release>
     <release version="0.3.1" date="2026-12-24">
       <description>
-        <p>Public-IP rotation reliability on Fortinet/filtered Wi-Fi: profiles sharing a failed endpoint (for example Tor slots on 127.0.0.1:9050 when Tor is blocked) are skipped after the first transport failure so the rotation reaches working WARP exits within its time budget, with clearer timeout diagnostics.</p>
+        <p>Public-IP rotation reliability on filtered Wi-Fi: profiles sharing a failed endpoint (for example Tor slots on 127.0.0.1:9050 when Tor is blocked) are skipped after the first transport failure so the rotation reaches working WARP exits within its time budget, with clearer timeout diagnostics.</p>
         <p>Combined WARP + Tor exit-pool helper mode, WireGuard .conf import, local-helper redirect-exempt UIDs, and rotation history/cooldown. Rotation still verifies every new exit IP and reports real errors.</p>
       </description>
     </release>
     <release version="0.3.0" date="2026-12-24">
       <description>
-        <p>Verified Fortinet/filtered-Wi-Fi bypass: local WARP/MASQUE helper support, redirect-exempt tunnel endpoint CIDRs, and live verified transparent proxy bypass with timed public-IP rotation across distinct exits.</p>
+        <p>Verified filtered-network bypass: local WARP/MASQUE helper support, redirect-exempt tunnel endpoint CIDRs, and live verified transparent proxy bypass with timed public-IP rotation across distinct exits.</p>
         <p>Modern responsive native UI redesign, HTTP/1.1 DoH provider fallback to DoT, dedicated transparent proxy listener port, setup/autostart help fixes, and refreshed Linux packaging.</p>
       </description>
     </release>
     <release version="0.2.0" date="2026-12-22">
       <description>
-        <p>Native Rust rewrite: DNS firewall, per-app firewall, transparent proxy, Fortinet bypass, analytics, adaptive egui UI, CLI and embedded web UI.</p>
+        <p>Native Rust rewrite: DNS firewall, per-app firewall, transparent proxy, DNS bypass, analytics, adaptive egui UI, CLI and embedded web UI.</p>
         <p>Adds privileged system install with admin prompt, standard-mode fallback, login autostart, responsive tiling down to 360x320, lazy GeoIP loading, proxy profile import plus public-IP rotation, refreshed native UI, and release packaging.</p>
       </description>
     </release>

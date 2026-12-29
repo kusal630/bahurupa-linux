@@ -2,7 +2,7 @@
 //!
 //! Everything in this crate is synchronous, std-thread based and dependency-light
 //! so the daemon stays small in memory while still offering encrypted DNS,
-//! per-app firewalling, a transparent proxy and a Fortinet-bypass profile.
+//! per-app firewalling, a transparent proxy and a DNS-bypass profile.
 
 pub mod activity;
 pub mod blocklists;

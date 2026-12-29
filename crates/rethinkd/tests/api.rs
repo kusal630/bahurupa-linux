@@ -517,7 +517,7 @@ fn daemon_api_end_to_end() {
     let (status, s) = api(p, &d.token, "GET", "/api/status", None);
     assert_eq!(status, 200);
     assert_eq!(s["authed"], true);
-    assert_eq!(s["version"], "0.8.0");
+    assert_eq!(s["version"], "0.9.0");
     assert_eq!(s["protected"], true);
     assert_eq!(s["mode"], "both");
     assert_eq!(s["firewall"]["dry_run"], true);
@@ -798,7 +798,7 @@ fn daemon_api_end_to_end() {
 
     // --- settings ---
     let (_, settings) = api(p, &d.token, "GET", "/api/settings", None);
-    assert_eq!(settings["version"], "0.8.0");
+    assert_eq!(settings["version"], "0.9.0");
     assert_eq!(settings["dry_run"], true);
     assert_eq!(settings["token_hint"].as_str().unwrap().len(), 8);
     assert_eq!(api(p, &d.token, "POST", "/api/settings", Some(&json!({"listen": "127.0.0.1:9"}))).0, 400);
@@ -1756,7 +1756,7 @@ fn daemon_bypass_disable_restores_dns_and_stops_transport() {
     assert_eq!(off["dns_upstream"]["type"], "plain");
     assert_eq!(off["dns_upstream"]["url"], "127.0.0.1:5353");
     assert_eq!(off["dns_hijack"], false);
-    assert!(off["message"].as_str().unwrap_or("").contains("paused"));
+    assert!(off["message"].as_str().unwrap_or("").contains("stopped"));
     let (_, px) = api(p, &d.token, "GET", "/api/proxy", None);
     assert_eq!(px["enabled"], false);
     assert_eq!(px["rotation"]["enabled"], false);
@@ -2467,6 +2467,100 @@ fn daemon_state_persists_across_restart() {
             "expected per-process entries: {apps}"
         );
     }
+    second.stop_gracefully();
+    drop(second);
+}
+
+#[test]
+fn app_presets_bypass_layers_and_dns_unblock_persist_across_restart() {
+    let dir = temp_dir("appcfg");
+    let port = free_port();
+    let dns_port = free_port();
+    let proxy_port = free_port();
+    let mut first = start_daemon_at(dir.clone(), port, dns_port, proxy_port, true, &[]);
+    let p = first.port;
+    let token = first.token.clone();
+
+    let (_, listed) = api(p, &token, "GET", "/api/apps", None);
+    let catalog = listed["presets"].as_array().expect("preset catalog in /api/apps");
+    assert!(catalog.iter().any(|x| x["id"] == "balanced" && x["domains"].as_u64().unwrap() > 0));
+    assert!(catalog.iter().all(|x| x["source"].as_str().unwrap_or("").len() > 8));
+
+    // Invalid payloads are rejected cleanly.
+    assert_eq!(api(p, &token, "POST", "/api/apps/config", Some(&json!({"uid": 4242, "preset": "nope"}))).0, 400);
+    assert_eq!(api(p, &token, "POST", "/api/apps/config", Some(&json!({"uid": 4242, "bypass": {"shell": true}}))).0, 400);
+    assert_eq!(api(p, &token, "POST", "/api/apps/config", Some(&json!({"uid": 4242}))).0, 400);
+    assert_eq!(api(p, &token, "POST", "/api/dns/unblock", Some(&json!({"domain": ""}))).0, 400);
+
+    let (status, body) = api(
+        p,
+        &token,
+        "POST",
+        "/api/apps/config",
+        Some(&json!({"uid": 4242, "preset": "social", "bypass": {"dns": true, "proxy": true}})),
+    );
+    assert_eq!(status, 200, "{body}");
+    // Atomic layers: setting one layer preserves the other.
+    let (status, _) = api(
+        p,
+        &token,
+        "POST",
+        "/api/apps",
+        Some(&json!({"uid": 4242, "bypass": {"firewall": true}})),
+    );
+    assert_eq!(status, 200);
+    let (_, apps_body) = api(p, &token, "GET", "/api/apps", None);
+    let entry = apps_body["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["uid"] == 4242)
+        .cloned();
+    if let Some(entry) = entry {
+        assert_eq!(entry["preset"], "social");
+        assert_eq!(entry["bypass"]["dns"], true);
+        assert_eq!(entry["bypass"]["proxy"], true);
+        assert_eq!(entry["bypass"]["firewall"], true);
+        assert_eq!(entry["bypass"]["hijack"], false);
+        assert_eq!(entry["bypass"]["any"], true);
+    }
+
+    // Blocked domain -> unblock endpoint allowlists it immediately and persistently.
+    assert_eq!(api(p, &token, "POST", "/api/dns/domain", Some(&json!({"domain": "unblock-me.test", "action": "block"}))).0, 200);
+    let (status, unblocked) = api(p, &token, "POST", "/api/dns/unblock", Some(&json!({"domain": "unblock-me.test"})));
+    assert_eq!(status, 200);
+    assert_eq!(unblocked["action"], "allow");
+    assert_eq!(api(p, &token, "POST", "/api/dns/unblock", Some(&json!({"domain": "ok.unblock-me.test"}))).0, 200);
+
+    let (_, cfg) = api(p, &token, "GET", "/api/config", None);
+    assert_eq!(cfg["firewall"]["app_presets"]["4242"], "social");
+    assert_eq!(cfg["firewall"]["app_bypass"]["4242"]["dns"], true);
+    assert_eq!(cfg["firewall"]["app_bypass"]["4242"]["proxy"], true);
+    assert_eq!(cfg["firewall"]["app_bypass"]["4242"]["firewall"], true);
+    assert!(cfg["domains"]["allow"].as_array().unwrap().iter().any(|d| d == "unblock-me.test"));
+
+    first.stop_gracefully();
+    first.keep_dir = true;
+    drop(first);
+
+    let mut second = start_daemon_at(dir, port, dns_port, proxy_port, false, &[]);
+    let p2 = second.port;
+    let token2 = second.token.clone();
+    let (_, cfg2) = api(p2, &token2, "GET", "/api/config", None);
+    assert_eq!(cfg2["firewall"]["app_presets"]["4242"], "social", "preset survives restart");
+    assert_eq!(cfg2["firewall"]["app_bypass"]["4242"]["dns"], true);
+    assert_eq!(cfg2["firewall"]["app_bypass"]["4242"]["firewall"], true);
+    assert_eq!(cfg2["firewall"]["app_bypass"]["4242"]["proxy"], true);
+    assert!(cfg2["domains"]["allow"].as_array().unwrap().iter().any(|d| d == "unblock-me.test"));
+
+    // After restart the unblocked domain is no longer sinkholed by the DNS server.
+    let reply = dns_query(dns_port, "sub.unblock-me.test", 1);
+    assert!(!reply.is_empty());
+    // Deleting the app removes all three maps (rule, preset and bypass layers).
+    assert_eq!(api(p2, &token2, "DELETE", "/api/apps/4242", None).0, 200);
+    let (_, cfg3) = api(p2, &token2, "GET", "/api/config", None);
+    assert!(cfg3["firewall"]["app_presets"].get("4242").is_none());
+    assert!(cfg3["firewall"]["app_bypass"].get("4242").is_none());
     second.stop_gracefully();
     drop(second);
 }

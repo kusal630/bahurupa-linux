@@ -151,6 +151,75 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.daemon.activity.log(), [])
 
+    def test_block_answer_mode_endpoint(self):
+        body, _ = helpers.api(self.base, self.token, "GET", "/api/dns")
+        self.assertEqual(body.get("block_mode"), "sinkhole")
+
+        _, status = helpers.api(self.base, self.token, "POST", "/api/dns/blockmode", {"mode": "nxdomain"})
+        self.assertEqual(status, 200)
+        body, _ = helpers.api(self.base, self.token, "GET", "/api/dns")
+        self.assertEqual(body["block_mode"], "nxdomain")
+        self.assertEqual(self.daemon.cfg.get("dns.block_mode"), "nxdomain")
+
+        _, status = helpers.api(self.base, self.token, "POST", "/api/dns/blockmode", {"mode": "explode"})
+        self.assertEqual(status, 400)
+        helpers.api(self.base, self.token, "POST", "/api/dns/blockmode", {"mode": "sinkhole"})
+
+    # -- filtering mode --------------------------------------------------
+    def test_mode_endpoint_switches_modules(self):
+        # the smoke daemon starts with dns.enabled=False → mode "firewall"
+        self.assertEqual(self.daemon.cfg.get("dns.enabled"), False)
+        body, _ = helpers.api(self.base, self.token, "GET", "/api/status")
+        self.assertEqual(body["mode"], "firewall")
+
+        self.daemon.cfg.set("dns.listen", [f"127.0.0.1:{helpers.free_port()}"], save=False)
+        body, status = helpers.api(self.base, self.token, "POST", "/api/mode", {"mode": "dns"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["mode"], "dns")
+        self.assertTrue(self.daemon.dns is not None)
+        dns, _ = helpers.api(self.base, self.token, "GET", "/api/dns")
+        self.assertTrue(dns["enabled"])
+
+        body, status = helpers.api(self.base, self.token, "POST", "/api/mode", {"mode": "both"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["mode"], "both")
+        status_body, _ = helpers.api(self.base, self.token, "GET", "/api/status")
+        self.assertTrue(status_body["firewall"]["enabled"])
+
+        _, status = helpers.api(self.base, self.token, "POST", "/api/mode", {"mode": "sideways"})
+        self.assertEqual(status, 400)
+
+        helpers.api(self.base, self.token, "POST", "/api/mode", {"mode": "firewall"})
+        self.assertIsNone(self.daemon.dns)
+        self.assertFalse(self.daemon.cfg.get("dns.enabled"))
+
+    # -- config export / import -----------------------------------------
+    def test_config_export_and_import(self):
+        body, status = helpers.api(self.base, self.token, "GET", "/api/config")
+        self.assertEqual(status, 200)
+        self.assertIn("dns", body)
+        self.assertIn("firewall", body)
+        self.assertNotIn("token", body)
+
+        _, status = helpers.api(self.base, self.token, "GET", "/api/config")
+        self.assertEqual(status, 200)
+        _, status = helpers.api(self.base, self.token, "POST", "/api/config", {"nope": 1})
+        self.assertEqual(status, 400)
+        _, status = helpers.api(self.base, self.token, "POST", "/api/config", {"proxy": "socks"})
+        self.assertEqual(status, 400)
+
+        payload = {"domains": {"block": ["via-import.test"], "allow": []}}
+        body, status = helpers.api(self.base, self.token, "POST", "/api/config", payload)
+        self.assertEqual(status, 200)
+        self.assertIn("mode", body)
+        self.assertEqual(self.daemon.cfg.get("domains.block"), ["via-import.test"])
+        check, _ = helpers.api(self.base, self.token, "POST", "/api/blocklists/test", {"domain": "x.via-import.test"})
+        self.assertTrue(check["blocked"])
+
+        # leave the shared daemon tidy
+        helpers.api(self.base, self.token, "POST", "/api/config",
+                    {"domains": {"block": [], "allow": []}})
+
     # -- proxy -----------------------------------------------------------
     def test_proxy_configure_and_toggle(self):
         body, _ = helpers.api(self.base, self.token, "GET", "/api/proxy")

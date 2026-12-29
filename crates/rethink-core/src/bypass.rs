@@ -1,9 +1,9 @@
-//! Fortinet / "14-net" firewall bypass support.
+//! Encrypted DNS / filtered-network bypass support.
 //!
 //! This is standards-based censorship circumvention: encrypted DNS (DoH/DoT)
 //! with bootstrap IPs, endpoint health probing with automatic fallback, and
 //! user-controlled TLS-wrapped proxies. It does not exploit any FortiGate
-//! vulnerability. See `docs/research-fortinet-bypass.md` for what can and
+//! vulnerability. See `docs/research-dns-bypass.md` for what can and
 //! cannot be bypassed.
 
 use crate::config::BypassConfig;
@@ -203,17 +203,45 @@ pub fn probe_all(cfg: &BypassConfig, full: bool, timeout: Duration) -> ProbeRepo
     let started_at = crate::util::now_secs();
     let start = Instant::now();
     let list = candidates(cfg);
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, ProbeResult)>();
+    let total = list.len();
+    // Probe endpoints concurrently: one filtered/blackholed resolver must not
+    // delay activation by seconds per candidate. The first working resolver
+    // wins for activation; full probes wait for every endpoint for the UI.
+    for (idx, endpoint) in list.into_iter().enumerate() {
+        let tx = tx.clone();
+        let _ = std::thread::spawn(move || {
+            let result = probe_one(&endpoint, timeout);
+            let _ = tx.send((idx, result));
+        });
+    }
+    drop(tx);
+    let mut ordered: Vec<Option<ProbeResult>> = vec![None; total];
     let mut probes = Vec::new();
     let mut selected: Option<ProbeResult> = None;
-    for endpoint in &list {
-        let result = probe_one(endpoint, timeout);
+    let mut received = 0usize;
+    while received < total {
+        let (idx, result) = match rx.recv() {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        received += 1;
         if result.ok && selected.is_none() {
             selected = Some(result.clone());
         }
-        probes.push(result);
-        if selected.is_some() && !full {
-            break;
+        if full {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = Some(result);
+            }
+        } else {
+            probes.push(result);
+            if selected.is_some() {
+                break;
+            }
         }
+    }
+    if full {
+        probes = ordered.into_iter().flatten().collect();
     }
     ProbeReport {
         probes,

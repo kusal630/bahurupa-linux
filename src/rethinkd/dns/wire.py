@@ -134,6 +134,39 @@ def build_reply(query: bytes, mode: str = "sinkhole") -> bytes:
     return header + query[12:qend] + answers
 
 
+def answer_ips(reply: bytes) -> list[str]:
+    """IPv4/IPv6 addresses in the answer section of an upstream reply.
+
+    Used for the "contacted countries" statistics (the Android app shows the
+    same thing on its Stats screen). Never raises: a malformed reply just
+    yields fewer addresses.
+    """
+    out: list[str] = []
+    if len(reply) < 12:
+        return out
+    try:
+        _ident, _flags, qd, an, _ns, _ar = struct.unpack("!HHHHHH", reply[:12])
+        offset = 12
+        for _ in range(qd):
+            _name, offset = read_name(reply, offset)
+            offset += 4
+        for _ in range(an):
+            _name, offset = read_name(reply, offset)
+            if offset + 10 > len(reply):
+                break
+            rtype, _rclass, _ttl, rdlen = struct.unpack("!HHIH", reply[offset:offset + 10])
+            offset += 10
+            rdata = reply[offset:offset + rdlen]
+            offset += rdlen
+            if rtype == 1 and rdlen == 4:
+                out.append(str(ipaddress.IPv4Address(rdata)))
+            elif rtype == 28 and rdlen == 16:
+                out.append(str(ipaddress.IPv6Address(rdata)))
+    except Exception:
+        return out
+    return out
+
+
 def rcode_of(reply: bytes) -> int:
     if len(reply) < 4:
         return -1

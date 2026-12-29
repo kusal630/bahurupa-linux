@@ -19,6 +19,7 @@ from .dns.blocklists import BlocklistManager, CATEGORIES, normalise
 from .dns.server import DNSServer
 from .dns.upstream import Upstream
 from .firewall import Firewall, FirewallError, discover_apps
+from .geo import Geo
 from .proxy import TransparentProxy
 
 FALLBACK_DIR = Path("/etc/rethinkd")
@@ -34,6 +35,7 @@ class Daemon:
         self._lock = threading.RLock()
 
         self.activity = Activity(int(self.cfg.get("dns.log_size", 500)))
+        self.geo = Geo()
         # state lives outside /etc: /var/lib/rethinkd when installed system-wide
         data_dir = Path("/var/lib/rethinkd") if str(config_path).startswith("/etc/") else config_path.parent
         cache_dir = data_dir / "cache"
@@ -113,6 +115,7 @@ class Daemon:
             self.matcher,
             self._on_dns_query,
             self.cfg.get("dns.block_mode", "sinkhole"),
+            on_answers=self._on_dns_answers,
         )
         try:
             self.dns.start()
@@ -137,6 +140,9 @@ class Daemon:
 
     def _on_dns_query(self, name: str, qtype: int, client: str, blocked: bool, reason: str | None) -> None:
         self.activity.dns_query(name, wire.qtype_name(qtype), client, blocked, reason)
+
+    def _on_dns_answers(self, _name: str, ips: list[str]) -> None:
+        self.geo.record(ips)
 
     def matcher(self, name: str) -> str | None:
         """Block decision for one domain (None → resolve it)."""
@@ -282,10 +288,15 @@ class Daemon:
         )
 
     # -- dns ------------------------------------------------------------
+    BLOCK_MODES = ("sinkhole", "nxdomain", "servfail", "refused")
+    MODES = ("both", "dns", "firewall")
+
     def dns_status(self) -> dict[str, Any]:
         stats = self.activity.dns_stats()
         conf = self.cfg.get("dns", {})
         return {
+            "enabled": bool(conf.get("enabled", True)),
+            "block_mode": str(conf.get("block_mode", "sinkhole")),
             "upstream": self.cfg.get("dns.upstream", {"type": "system", "url": ""}),
             "hijack": bool(conf.get("hijack", True)),
             "listen": (self.dns.endpoints[0] if self.dns else (conf.get("listen") or [""])[0]),
@@ -295,6 +306,49 @@ class Daemon:
             "allow": self.cfg.get("domains.allow", []),
             "block": self.cfg.get("domains.block", []),
         }
+
+    def set_block_mode(self, mode: str) -> None:
+        """Choose the reply sent for blocked queries; takes effect immediately."""
+        mode = str(mode).strip().lower()
+        if mode not in self.BLOCK_MODES:
+            raise ValueError(f"block mode must be one of {', '.join(self.BLOCK_MODES)}")
+        with self._lock:
+            self.cfg.set("dns.block_mode", mode)
+            if self.dns:
+                self.dns.set_block_mode(mode)
+
+    def mode(self) -> str:
+        """Which protection modules are armed: both | dns | firewall | off."""
+        dns_on = bool(self.cfg.get("dns.enabled", True))
+        fw_on = bool(self.cfg.get("firewall.enabled", True))
+        if dns_on and fw_on:
+            return "both"
+        if dns_on:
+            return "dns"
+        if fw_on:
+            return "firewall"
+        return "off"
+
+    def set_mode(self, mode: str) -> None:
+        """Arm the DNS module, the firewall module, or both."""
+        mode = str(mode).strip().lower()
+        if mode not in self.MODES:
+            raise ValueError(f"mode must be one of {', '.join(self.MODES)}")
+        dns_on = mode in ("both", "dns")
+        fw_on = mode in ("both", "firewall")
+        with self._lock:
+            self.cfg.set("dns.enabled", dns_on, save=False)
+            self.cfg.set("firewall.enabled", fw_on)
+            if dns_on:
+                if self.dns is None:
+                    self._start_dns()
+            elif self.dns is not None:
+                self.dns.stop()
+                self.dns = None
+            try:
+                self.firewall.apply()
+            except FirewallError as exc:
+                print(f"firewall: {exc}", file=sys.stderr)
 
     def set_upstream(self, kind: str, url: str) -> None:
         with self._lock:
@@ -394,6 +448,56 @@ class Daemon:
         except FirewallError as exc:
             print(f"firewall: {exc}", file=sys.stderr)
 
+    # -- config backup --------------------------------------------------
+    CONFIG_KEYS = ("protected", "dns", "blocklists", "domains", "firewall", "proxy")
+
+    def export_config(self) -> dict[str, Any]:
+        """The whole configuration as JSON (never carries the API token)."""
+        data = self.cfg.data
+        data.pop("token", None)
+        return data
+
+    def import_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Merge an exported configuration back in and re-apply everything."""
+        if not isinstance(payload, dict):
+            raise ValueError("config must be a JSON object")
+        unknown = [k for k in payload if k not in self.CONFIG_KEYS and k != "settings"]
+        if unknown:
+            raise ValueError(f"unknown config keys: {', '.join(sorted(unknown))}")
+        for key in self.CONFIG_KEYS:
+            if key in payload:
+                want = bool if key == "protected" else dict
+                if not isinstance(payload[key], want):
+                    raise ValueError(f"{key} must be a {'boolean' if want is bool else 'JSON object'}")
+        if "settings" in payload and not isinstance(payload["settings"], dict):
+            raise ValueError("settings must be a JSON object")
+        with self._lock:
+            for key in self.CONFIG_KEYS:
+                if key in payload:
+                    self.cfg.set(key, payload[key], save=False)
+            incoming = payload.get("settings") or {}
+            settings = dict(self.cfg.get("settings", {}))
+            # listen stays put: an API address change needs a daemon restart
+            for field in ("theme", "log_level", "start_protected"):
+                if field in incoming:
+                    settings[field] = incoming[field]
+            self.cfg.set("settings", settings, save=False)
+            if str(self.cfg.get("dns.block_mode", "sinkhole")).lower() not in self.BLOCK_MODES:
+                self.cfg.set("dns.block_mode", "sinkhole", save=False)
+            self.cfg.save()
+            self._sync_from_config()
+            self._reconfigure_blocklists()
+            if self.cfg.get("dns.enabled", True):
+                if self.dns is None:
+                    self._start_dns()
+                else:
+                    self.dns.set_block_mode(str(self.cfg.get("dns.block_mode", "sinkhole")))
+            elif self.dns is not None:
+                self.dns.stop()
+                self.dns = None
+            self._apply_proxy()  # proxy + firewall apply live in one place
+            return {"ok": True, "mode": self.mode()}
+
     # -- settings -------------------------------------------------------
     def settings(self) -> dict[str, Any]:
         settings = self.cfg.get("settings", {})
@@ -433,10 +537,13 @@ class Daemon:
             "version": self.version,
             "uptime_s": int(time.time() - self.started),
             "protected": bool(self.cfg.get("protected", True)),
+            "mode": self.mode(),
             "running_as": f"{'root' if self._euid() == 0 else 'user'} (uid {self._euid()})",
             "dns": {
+                "enabled": bool(conf.get("enabled", True)),
                 "listening": self.dns.endpoints if self.dns else [],
                 "hijack": bool(conf.get("hijack", True)) and bool(self.cfg.get("protected", True)),
+                "block_mode": str(conf.get("block_mode", "sinkhole")),
                 "upstream": self.cfg.get("dns.upstream.type", "system"),
                 "upstream_url": self.upstream.endpoint,
                 "queries": stats["queries"],
@@ -445,7 +552,7 @@ class Daemon:
                 "last_hour": stats["last_hour"],
             },
             "firewall": {
-                "enabled": bool(self.firewall.applied) and bool(self.cfg.get("protected", True)),
+                "enabled": bool(firewall.get("enabled", True)) and bool(self.cfg.get("protected", True)),
                 "policy": firewall.get("policy", "allow"),
                 "apps_blocked": sum(1 for a in firewall.get("apps", {}).values() if a == "block"),
                 "dropped_packets": counters["dropped_packets"] + sum(

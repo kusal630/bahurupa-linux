@@ -1,9 +1,9 @@
-# Fortinet / filtered-network bypass — research & implementation notes
+# Encrypted DNS / filtered-network bypass — research & implementation notes
 
 Status: researched and implemented in the Rust edition (v0.2.0). This document records
 what FortiGate-style networks actually enforce, which standard mechanisms help, what is
 built into `rethinkd`, and what this tool cannot defeat. See
-[`fortinet-bypass-v2.md`](fortinet-bypass-v2.md) for the deeper 2026 research update
+[`dns-bypass-v2.md`](dns-bypass-v2.md) for the deeper 2026 research update
 (FortiOS 7.6/8.x DoH/DoQ/ECH controls, DPI-resistant tunnel comparison, and the roadmap
 for external Xray/VLESS+REALITY, Hysteria2, WireGuard and diagnostics integration).
 
@@ -152,7 +152,7 @@ Config fields (`bypass`): `enabled`, `auto_select`, `prefer` (`doh|dot|plain|sys
   `doh cloudflare https://cloudflare-dns.com/dns-query` succeeded (~25 ms);
   `rethinkctl bypass activate` persisted the DoH upstream and a UDP query to the local
   resolver for `example.com` returned `A 172.66.147.243, 104.20.23.154` via DoH.
-- The Fortinet-specific network conditions (port-53 filtering, DoH blocklist, deep
+- The filter-specific network conditions (port-53 filtering, DoH blocklist, deep
   inspection) cannot be reproduced in this test environment; conclusions about FortiOS are
   taken from the cited documentation and research above, not from live FortiGate testing.
   Full `iptables` enforcement also requires root/CAP_NET_ADMIN and is only tested via rule

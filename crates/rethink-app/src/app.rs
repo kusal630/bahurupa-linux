@@ -49,7 +49,7 @@ impl Page {
             Page::Home => "Home",
             Page::Firewall => "Firewall",
             Page::Dns => "DNS & Blocklists",
-            Page::Bypass => "Fortinet Bypass",
+            Page::Bypass => "Unrestricted Network",
             Page::Proxy => "Proxy",
             Page::Logs => "Logs & Activity",
             Page::Stats => "Statistics",
@@ -63,7 +63,7 @@ impl Page {
             Page::Home => "Live overview of DNS filtering, firewall and tunnel state",
             Page::Firewall => "Per-application network rules enforced with iptables",
             Page::Dns => "Resolvers, blocked-domain behaviour, rules and blocklists",
-            Page::Bypass => "Probe encrypted resolvers and route around filtered Wi-Fi",
+            Page::Bypass => "Encrypted DNS and port-53 bypass for filtered Wi-Fi and networks",
             Page::Proxy => "Transparent outbound proxy, imported profiles and tunnel tests",
             Page::Logs => "Recent activity and the live DNS query log",
             Page::Stats => "Query volume, block rate, top domains and contacted networks",
@@ -3006,19 +3006,19 @@ impl RethinkApp {
                     self.page = Page::Proxy;
                 }
             }),
-            _ => section(ui, "Fortinet / filtered-network bypass", |ui| {
+            _ => section(ui, "Unrestricted Network", |ui| {
                 ui.add(
                     egui::Label::new(
                         RichText::new(if bypass_on {
                             if !bypass_probed {
-                                "Bypass resolver is configured and active, but it has not been probed this session. Run a probe to verify reachability."
+                                "Unrestricted Network is configured and active, but it has not been probed this session. Run a probe to verify reachability."
                             } else if bypass_hijack {
-                                "Bypass profile is active — encrypted DNS + port-53 hijack verified."
+                                "Unrestricted Network is active — encrypted DNS + port-53 hijack verified."
                             } else {
-                                "Bypass profile is active — encrypted DNS verified, port-53 hijack inactive."
+                                "Unrestricted Network is active — encrypted DNS verified, port-53 hijack inactive."
                             }
                         } else {
-                            "Bypass is off. Probe DoH/DoT resolvers to route around port-53 filtering."
+                            "Unrestricted Network is off. Probe DoH/DoT resolvers to route around port-53 filtering."
                         })
                         .color(p.dim)
                         .size(12.5),
@@ -3033,7 +3033,7 @@ impl RethinkApp {
                     kv(ui, "Last selected", cfg["last_selected"].as_str().unwrap_or("—"));
                 });
                 ui.add_space(8.0);
-                if ui.add(secondary_button("Open bypass controls")).clicked() {
+                if ui.add(secondary_button("Open Unrestricted Network")).clicked() {
                     self.page = Page::Bypass;
                 }
             }),
@@ -3239,10 +3239,19 @@ impl RethinkApp {
             });
         });
 
-        // Per-app monitor: /proc socket + process sample history from daemon.
+        // Per-app monitor: /proc socket + process sample history from daemon,
+        // plus the recent per-app DNS query feed with inline Unblock actions.
         let usage = self.snapshot.usage.clone();
         let u_samples = usage["samples"].as_array().cloned().unwrap_or_default();
         let u_apps = usage["apps"].as_array().cloned().unwrap_or_default();
+        let recent_queries = usage["recent_queries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let app_meta: HashMap<u64, Value> = apps_all
+            .iter()
+            .filter_map(|a| a["uid"].as_u64().map(|u| (u, a.clone())))
+            .collect();
         let conn_series: Vec<f32> = u_samples
             .iter()
             .filter_map(|s| s["total_conns"].as_f64().map(|v| v as f32))
@@ -3252,7 +3261,11 @@ impl RethinkApp {
             .last()
             .and_then(|s| s["app_count"].as_u64())
             .unwrap_or(u_apps.len() as u64);
-        section_sub(ui, "Per-app network monitor", Some("Live connection/process sampling from /proc with a rolling 10-minute history"), |ui| {
+        let recent_blocked = recent_queries
+            .iter()
+            .filter(|q| q["blocked"].as_bool().unwrap_or(false))
+            .count();
+        section_sub(ui, "Per-app network monitor", Some("Live connection/process sampling from /proc with a rolling 10-minute history and recent per-app DNS queries"), |ui| {
             ui.add(
                 egui::Label::new(
                     RichText::new(usage["note"].as_str().unwrap_or("Connections/processes sampled from /proc; packets/bytes are iptables counters for apps with explicit rules."))
@@ -3265,19 +3278,35 @@ impl RethinkApp {
             ui.horizontal_wrapped(|ui| {
                 pill_dot(ui, &format!("{latest_apps} active apps"), p.accent);
                 pill_dot(ui, &format!("{latest_conns} sockets"), p.accent2);
-                pill_dot(ui, &format!("{} samples buffered", u_samples.len()), p.dim);
+                pill_dot(ui, &format!("{} queries in feed", recent_queries.len()), p.dim);
+                if recent_blocked > 0 {
+                    pill_dot(ui, &format!("{recent_blocked} blocked"), p.warn);
+                }
                 ui.label(RichText::new(format!("sample every {}s", usage["sample_interval_s"].as_u64().unwrap_or(5))).size(11.0).color(p.mute));
             });
             if conn_series.len() > 1 {
                 ui.add_space(4.0);
-                sparkline(ui, &conn_series, p.accent, ui.available_width().min(520.0), 42.0);
+                sparkline(ui, &conn_series, p.accent, ui.available_width().min(520.0), 34.0);
             }
-            ui.add_space(6.0);
+            ui.add_space(8.0);
+            ui.label(RichText::new(format!("Active applications ({})", u_apps.len())).size(12.5).strong().color(p.text));
+            ui.add_space(4.0);
             if u_apps.is_empty() {
                 ui.label(RichText::new("No active applications sampled yet.").size(12.0).color(p.dim));
             } else {
-                ScrollArea::vertical().id_salt("app_usage_scroll").max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+                ScrollArea::vertical().id_salt("app_usage_scroll").max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
                     for app in u_apps.iter().take(24) {
+                        let uid = app["uid"].as_u64().unwrap_or(0);
+                        let meta = app_meta.get(&uid);
+                        let blocked_q = meta
+                            .and_then(|m| m["blocked_queries"].as_u64())
+                            .unwrap_or(0);
+                        let preset = meta
+                            .and_then(|m| m["preset"].as_str())
+                            .unwrap_or("");
+                        let bypass_all = meta
+                            .and_then(|m| m["bypass"]["all"].as_bool())
+                            .unwrap_or(false);
                         Frame::new()
                             .fill(p.card2)
                             .corner_radius(theme::RADIUS_SM)
@@ -3287,8 +3316,17 @@ impl RethinkApp {
                                 ui.horizontal_wrapped(|ui| {
                                     let name = app["name"].as_str().unwrap_or("?");
                                     let action = app["action"].as_str().unwrap_or("allow");
-                                    ui.label(RichText::new(format!("{} ({})", name, app["uid"].as_u64().unwrap_or(0))).size(12.0).strong().color(p.text));
+                                    ui.label(RichText::new(format!("{name} ({uid})")).size(12.0).strong().color(p.text));
                                     pill(ui, action, if action == "block" { p.bad } else { p.good });
+                                    if !preset.is_empty() {
+                                        pill(ui, &format!("preset: {preset}"), p.accent);
+                                    }
+                                    if bypass_all {
+                                        pill(ui, "all layers bypassed", p.warn);
+                                    }
+                                    if blocked_q > 0 {
+                                        pill(ui, &format!("{blocked_q} blocked queries"), p.bad);
+                                    }
                                     ui.label(
                                         RichText::new(format!(
                                             "{} conns · {} procs · {} packets · {} bytes",
@@ -3305,6 +3343,61 @@ impl RethinkApp {
                         ui.add_space(4.0);
                     }
                 });
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("Recent DNS queries ({})", recent_queries.len())).size(12.5).strong().color(p.text));
+                ui.label(RichText::new("blocked queries have an Unblock button that allowlists the domain for every app").size(11.0).color(p.mute));
+            });
+            ui.add_space(4.0);
+            let mut unblock_domain: Option<String> = None;
+            if recent_queries.is_empty() {
+                ui.label(RichText::new("No DNS queries recorded yet.").size(12.0).color(p.dim));
+            } else {
+                ScrollArea::vertical().id_salt("recent_queries_scroll").max_height(420.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for row in recent_queries.iter().take(80) {
+                        let blocked = row["blocked"].as_bool().unwrap_or(false);
+                        let domain = row["name"].as_str().unwrap_or("?");
+                        let app_name = row["app"].as_str().filter(|s| !s.is_empty()).unwrap_or("Unknown app");
+                        let uid = row["uid"].as_u64();
+                        let source = match uid {
+                            Some(u) => format!("{app_name} ({u})"),
+                            None => app_name.to_string(),
+                        };
+                        let reason = row["reason"].as_str().unwrap_or("");
+                        Frame::new()
+                            .fill(if blocked { alpha(p.bad, 8) } else { p.card2 })
+                            .stroke(Stroke::new(1.0, if blocked { alpha(p.bad, 60) } else { p.border }))
+                            .corner_radius(theme::RADIUS_SM)
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(fmt_time(row["t"].as_i64().unwrap_or(0))).monospace().size(11.0).color(p.mute));
+                                    pill(ui, if blocked { "blocked" } else { "allowed" }, if blocked { p.bad } else { p.good });
+                                    ui.label(RichText::new(row["type"].as_str().unwrap_or("?")).monospace().size(11.0).color(p.dim));
+                                    ui.add(egui::Label::new(RichText::new(domain).strong().size(12.0).color(if blocked { p.bad } else { p.text })).wrap());
+                                    ui.label(RichText::new(format!("· {source}")).size(11.0).color(p.dim));
+                                    if !reason.is_empty() {
+                                        ui.label(RichText::new(format!("· {reason}")).size(11.0).color(p.mute));
+                                    }
+                                    if blocked && !domain.is_empty() {
+                                        if ui.add(secondary_button("Unblock").compact())
+                                            .on_hover_text(format!("Allow {domain} everywhere (persisted DNS allow rule)"))
+                                            .clicked()
+                                        {
+                                            unblock_domain = Some(domain.to_string());
+                                        }
+                                    }
+                                });
+                            });
+                        ui.add_space(3.0);
+                    }
+                });
+            }
+            if let Some(domain) = unblock_domain {
+                self.send("POST", "/api/dns/unblock", Some(json!({"domain": domain})));
             }
         });
 
@@ -3327,7 +3420,11 @@ impl RethinkApp {
             });
             ui.add_space(6.0);
             let needle = self.app_filter.trim().to_ascii_lowercase();
-            ScrollArea::vertical().id_salt("apps_list_scroll").max_height(620.0).auto_shrink([false, true]).show(ui, |ui| {
+            let presets_catalog = self.snapshot.apps["presets"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            ScrollArea::vertical().id_salt("apps_list_scroll").max_height(680.0).auto_shrink([false, true]).show(ui, |ui| {
                 let mut shown = 0;
                 for app in &apps_all {
                     let uid = app["uid"].as_u64().unwrap_or(0);
@@ -3335,6 +3432,16 @@ impl RethinkApp {
                     let action = app["action"].as_str().unwrap_or("allow").to_string();
                     let explicit = app["explicit"].as_bool().unwrap_or(false);
                     let exe = app["exe"].as_str().unwrap_or("").to_string();
+                    let preset = app["preset"].as_str().unwrap_or("").to_string();
+                    let b_dns = app["bypass"]["dns"].as_bool().unwrap_or(false);
+                    let b_firewall = app["bypass"]["firewall"].as_bool().unwrap_or(false);
+                    let b_proxy = app["bypass"]["proxy"].as_bool().unwrap_or(false);
+                    let b_hijack = app["bypass"]["hijack"].as_bool().unwrap_or(false);
+                    let b_all = app["bypass"]["all"].as_bool().unwrap_or(false);
+                    let any_bypass = app["bypass"]["any"].as_bool().unwrap_or(false);
+                    let blocked_queries = app["blocked_queries"].as_u64().unwrap_or(0);
+                    let recent_blocked = app["recent_blocked"].as_array().cloned().unwrap_or_default();
+                    let dropped_packets = app["dropped"].as_u64().unwrap_or(0);
                     if !needle.is_empty()
                         && !name.to_ascii_lowercase().contains(&needle)
                         && !uid.to_string().contains(&needle)
@@ -3344,9 +3451,10 @@ impl RethinkApp {
                     }
                     shown += 1;
                     let eff_color = if action == "block" { p.bad } else { p.good };
+                    let customized = explicit || !preset.is_empty() || any_bypass;
                     Frame::new()
-                        .fill(if explicit { alpha(eff_color, 12) } else { p.card2 })
-                        .stroke(Stroke::new(1.0, if explicit { alpha(eff_color, 80) } else { p.border }))
+                        .fill(if explicit { alpha(eff_color, 12) } else if customized { alpha(p.accent, 8) } else { p.card2 })
+                        .stroke(Stroke::new(1.0, if explicit { alpha(eff_color, 80) } else if customized { alpha(p.accent, 60) } else { p.border }))
                         .corner_radius(theme::RADIUS_MD)
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
@@ -3375,6 +3483,12 @@ impl RethinkApp {
                                             if explicit {
                                                 pill(ui, "custom rule", p.accent);
                                             }
+                                            if !preset.is_empty() {
+                                                pill(ui, &format!("privacy: {preset}"), p.accent2);
+                                            }
+                                            if any_bypass {
+                                                pill(ui, if b_all { "all layers bypassed" } else { "layer bypass" }, p.warn);
+                                            }
                                             if app["running"].as_bool().unwrap_or(false) {
                                                 pill(ui, "running", p.accent2);
                                             } else if app["installed"].as_bool().unwrap_or(false) {
@@ -3384,10 +3498,12 @@ impl RethinkApp {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(format!(
-                                                    "uid {} · {} processes · {} conns · {}",
+                                                    "uid {} · {} processes · {} conns · {} blocked DNS queries · {} dropped packets · {}",
                                                     uid,
                                                     app["processes"].as_u64().unwrap_or(0),
                                                     app["conns"].as_u64().unwrap_or(0),
+                                                    blocked_queries,
+                                                    dropped_packets,
                                                     exe
                                                 ))
                                                 .size(11.0)
@@ -3399,7 +3515,7 @@ impl RethinkApp {
                                 });
                             };
                             let actions = |ui: &mut Ui| {
-                                if explicit && ui.add(danger_button("Reset")).clicked() {
+                                if customized && ui.add(danger_button("Reset")).on_hover_text("Remove this app's rule, privacy preset and bypasses").clicked() {
                                     self.send("DELETE", format!("/api/apps/{uid}"), None);
                                 }
                                 let allow_btn = egui::Button::new(RichText::new("Allow").size(12.0).color(if action == "allow" && explicit { p.good } else { p.dim }))
@@ -3423,6 +3539,144 @@ impl RethinkApp {
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| actions(ui));
+                                });
+                            }
+
+                            // Per-app privacy ruleset (Rethink-style categories + public lists).
+                            ui.add_space(6.0);
+                            let mut preset_choice: Option<Option<&str>> = None;
+                            let preset_label = if preset.is_empty() {
+                                "Global blocklists only".to_string()
+                            } else {
+                                presets_catalog
+                                    .iter()
+                                    .find(|p| p["id"].as_str() == Some(preset.as_str()))
+                                    .and_then(|p| p["name"].as_str())
+                                    .unwrap_or(preset.as_str())
+                                    .to_string()
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Privacy preset").size(11.5).color(p.dim));
+                                egui::ComboBox::from_id_salt(("app_preset", uid))
+                                    .selected_text(RichText::new(preset_label).size(11.5))
+                                    .width(190.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(preset.is_empty(), "Global blocklists only")
+                                            .clicked()
+                                        {
+                                            preset_choice = Some(None);
+                                        }
+                                        for p in &presets_catalog {
+                                            let id = p["id"].as_str().unwrap_or("");
+                                            let name = p["name"].as_str().unwrap_or(id);
+                                            let desc = p["description"].as_str().unwrap_or("");
+                                            if ui
+                                                .selectable_label(preset == id, name)
+                                                .on_hover_text(format!(
+                                                    "{desc}\nSource: {}",
+                                                    p["source"].as_str().unwrap_or("curated public lists")
+                                                ))
+                                                .clicked()
+                                            {
+                                                preset_choice = Some(Some(id));
+                                            }
+                                        }
+                                    });
+                                if let Some(pre) = presets_catalog.iter().find(|p| p["id"].as_str() == Some(preset.as_str())) {
+                                    ui.label(RichText::new(pre["source"].as_str().unwrap_or("")).size(10.5).color(p.mute));
+                                }
+                            });
+                            if let Some(choice) = preset_choice {
+                                let value = choice.map(|s| json!(s)).unwrap_or(Value::Null);
+                                self.send(
+                                    "POST",
+                                    "/api/apps/config",
+                                    Some(json!({"uid": uid, "preset": value})),
+                                );
+                            }
+
+                            // Layer bypass toggles: DNS filtering, firewall, proxy, port-53 hijack.
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Bypass layers").size(11.5).color(p.dim));
+                                for (layer, on, label, hint) in [
+                                    ("dns", b_dns, "DNS filtering", "Allow this app's domains past DNS blocklists and privacy presets"),
+                                    ("firewall", b_firewall, "Firewall", "Exempt this UID from per-app filter, QUIC and IP denylist rules"),
+                                    ("proxy", b_proxy, "Proxy", "Send this app's TCP traffic direct instead of through the transparent proxy"),
+                                    ("hijack", b_hijack, "DNS hijack", "Let this app keep its own port-53 DNS path"),
+                                ] {
+                                    let btn = egui::Button::new(
+                                        RichText::new(format!("{label}: {}", if on { "bypassed" } else { "protected" }))
+                                            .size(11.0)
+                                            .color(if on { p.warn } else { p.dim }),
+                                    )
+                                    .fill(if on { alpha(p.warn, 22) } else { p.card })
+                                    .stroke(Stroke::new(1.0, if on { alpha(p.warn, 120) } else { p.border }));
+                                    if ui.add(btn).on_hover_text(hint).clicked() {
+                                        let mut flags = serde_json::Map::new();
+                                        flags.insert(layer.to_string(), json!(!on));
+                                        self.send(
+                                            "POST",
+                                            "/api/apps/config",
+                                            Some(json!({"uid": uid, "bypass": Value::Object(flags)})),
+                                        );
+                                    }
+                                }
+                                let all_btn = egui::Button::new(
+                                    RichText::new(if b_all { "Bypass all layers: ON" } else { "Bypass all layers" })
+                                        .size(11.0)
+                                        .strong()
+                                        .color(if b_all { p.bad } else { p.accent }),
+                                )
+                                .fill(if b_all { alpha(p.bad, 20) } else { alpha(p.accent, 14) })
+                                .stroke(Stroke::new(1.0, if b_all { alpha(p.bad, 120) } else { alpha(p.accent, 80) }));
+                                if ui.add(all_btn).on_hover_text("Let this app bypass DNS, firewall, proxy and port-53 hijack at once").clicked() {
+                                    self.send(
+                                        "POST",
+                                        "/api/apps/config",
+                                        Some(json!({"uid": uid, "bypass": {"all": !b_all}})),
+                                    );
+                                }
+                            });
+
+                            if blocked_queries > 0 || !recent_blocked.is_empty() {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Blocked so far: {blocked_queries} DNS queries · {dropped_packets} packets dropped"
+                                        ))
+                                        .size(11.0)
+                                        .color(p.bad),
+                                    );
+                                    for q in recent_blocked.iter().take(4) {
+                                        let domain = q["name"].as_str().unwrap_or("");
+                                        if domain.is_empty() {
+                                            continue;
+                                        }
+                                        let reason = q["reason"].as_str().unwrap_or("");
+                                        ui.label(
+                                            RichText::new(if reason.is_empty() {
+                                                domain.to_string()
+                                            } else {
+                                                format!("{domain} ({reason})")
+                                            })
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(p.dim),
+                                        );
+                                        if ui.add(secondary_button("Unblock").compact())
+                                            .on_hover_text(format!("Allow {domain} everywhere (persisted DNS allow rule)"))
+                                            .clicked()
+                                        {
+                                            self.send(
+                                                "POST",
+                                                "/api/dns/unblock",
+                                                Some(json!({"domain": domain})),
+                                            );
+                                        }
+                                    }
                                 });
                             }
                         });
@@ -3943,10 +4197,10 @@ impl RethinkApp {
         });
 
         let _ = stats;
-        section(ui, "Filtered-network bypass", |ui| {
-            ui.label(RichText::new("Encrypted DNS + bootstrap IPs bypass port-53 DNS filtering. Configure providers or probe the best resolver.").color(p.dim).size(12.5));
+        section(ui, "Unrestricted Network", |ui| {
+            ui.label(RichText::new("Encrypted DNS + bootstrap IPs bypass port-53 DNS filtering while keeping internet access working. Configure providers or probe the best resolver.").color(p.dim).size(12.5));
             ui.add_space(6.0);
-            if ui.add(primary_button("Open Fortinet Bypass")).clicked() {
+            if ui.add(primary_button("Open Unrestricted Network")).clicked() {
                 self.page = Page::Bypass;
             }
         });
@@ -3999,13 +4253,13 @@ impl RethinkApp {
         let pill_text = if busy {
             "PROBING RESOLVERS…"
         } else if active && !probed_this_session {
-            "BYPASS ACTIVE · UNPROBED"
+            "UNRESTRICTED ACTIVE · UNPROBED"
         } else if active {
-            "BYPASS ACTIVE"
+            "UNRESTRICTED ACTIVE"
         } else if configured {
-            "BYPASS INACTIVE"
+            "UNRESTRICTED OFF"
         } else {
-            "BYPASS IDLE"
+            "NOT CONFIGURED"
         };
         Frame::new()
             .fill(alpha(hero_color, 18))
@@ -4023,10 +4277,10 @@ impl RethinkApp {
                         ui.set_max_width(ui.available_width());
                         pill_dot(ui, pill_text, hero_color);
                         ui.add_space(4.0);
-                        ui.add(egui::Label::new(RichText::new("Fortinet / filtered-network bypass").size(18.0).strong().color(p.text)).wrap());
+                        ui.add(egui::Label::new(RichText::new("Unrestricted Network").size(18.0).strong().color(p.text)).wrap());
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Probes DoH (TCP/443) and DoT (TCP/853) endpoints, selects the first working resolver, and enables encrypted DNS + port-53 hijack.")
+                                RichText::new("Keeps the internet working on filtered Wi-Fi: probes DoH (TCP/443) and DoT (TCP/853) resolvers, selects the first working one, and enables encrypted DNS + port-53 hijack without touching the proxy or IP rotation.")
                                     .color(p.dim)
                                     .size(12.5),
                             )
@@ -4036,10 +4290,10 @@ impl RethinkApp {
                 });
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    if !busy && ui.add(primary_button("Activate bypass")).clicked() {
+                    if !busy && ui.add(primary_button("Turn on Unrestricted Network")).clicked() {
                         self.bypass_busy = Some(Instant::now());
                         self.send_tagged("POST", "/api/bypass/activate", Some(json!({})), "bypass", Some(120));
-                        self.toast("Probing resolvers and activating bypass…", true);
+                        self.toast("Probing resolvers and turning on Unrestricted Network…", true);
                     }
                     if !busy && ui.add(secondary_button("Probe & apply")).clicked() {
                         self.bypass_busy = Some(Instant::now());
@@ -4052,7 +4306,7 @@ impl RethinkApp {
                         let timeout = if self.bypass_full_probe { 180 } else { 90 };
                         self.send_tagged("POST", "/api/bypass/probe", Some(json!({"apply": false, "full": self.bypass_full_probe})), "bypass", Some(timeout));
                     }
-                    if !busy && (active || configured) && ui.add(danger_button("Disable bypass")).clicked() {
+                    if !busy && (active || configured) && ui.add(danger_button("Turn off")).clicked() {
                         self.send("POST", "/api/bypass/disable", Some(json!({})));
                     }
                 });
@@ -4154,7 +4408,7 @@ impl RethinkApp {
         });
         ui.add_space(12.0);
 
-        section(ui, "Bypass preferences", |ui| {
+        section(ui, "Unrestricted Network preferences", |ui| {
             let w = ui.available_width();
             let mut save = false;
             ui.horizontal_wrapped(|ui| {
@@ -4501,6 +4755,94 @@ impl RethinkApp {
                                 );
                             }
                         });
+                        ui.add_space(8.0);
+                        let can_change_ip = profile_count >= 2 && !rotation_busy;
+                        let toggle_rotation = ui
+                            .horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let change = ui
+                                    .add_enabled(
+                                        can_change_ip,
+                                        primary_button(if rotation_busy {
+                                            "Changing public IP…"
+                                        } else {
+                                            "Change public IP now"
+                                        })
+                                        .icon(Icon::Rotate),
+                                    )
+                                    .on_disabled_hover_text(if profile_count < 2 {
+                                        "Add at least two saved proxy profiles first"
+                                    } else {
+                                        "A rotation is already in progress"
+                                    });
+                                if change.clicked() {
+                                    self.proxy_rotate_busy = Some(Instant::now());
+                                    self.send_tagged(
+                                        "POST",
+                                        "/api/proxy/rotate",
+                                        Some(json!({})),
+                                        "rotate",
+                                        Some(120),
+                                    );
+                                }
+                                let toggle_enabled = (profile_count >= 2 || current_rot_enabled)
+                                    && !rotation_busy;
+                                let label = if current_rot_enabled {
+                                    "Turn off auto IP rotation"
+                                } else {
+                                    "Turn on auto IP rotation"
+                                };
+                                let toggle = ui
+                                    .add_enabled(
+                                        toggle_enabled,
+                                        if current_rot_enabled {
+                                            secondary_button(label)
+                                        } else {
+                                            tonal_button(label).icon(Icon::Rotate)
+                                        },
+                                    )
+                                    .on_disabled_hover_text(if profile_count < 2 {
+                                        "Add at least two saved proxy profiles to enable rotation"
+                                    } else {
+                                        "Rotation is already in progress"
+                                    });
+                                if toggle.clicked() {
+                                    let raw = self.rotation_interval.trim().replace(',', ".");
+                                    let minutes = raw
+                                        .parse::<f64>()
+                                        .ok()
+                                        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 43200.0)
+                                        .unwrap_or(30.0);
+                                    let next = !current_rot_enabled;
+                                    self.rotation_enabled = next;
+                                    self.rotation_dirty = false;
+                                    self.send(
+                                        "POST",
+                                        "/api/proxy/rotation",
+                                        Some(json!({
+                                            "enabled": next,
+                                            "interval_minutes": minutes
+                                        })),
+                                    );
+                                }
+                                toggle.clicked()
+                            })
+                            .inner;
+                        if profile_count < 2 {
+                            ui.add_space(3.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "Add at least two saved proxy profiles to change or rotate the public IP (currently {profile_count})."
+                                    ))
+                                    .size(11.0)
+                                    .color(p.warn),
+                                )
+                                .wrap(),
+                            );
+                        } else if toggle_rotation && !current_rot_enabled {
+                            self.toast("Auto IP rotation enabled", true);
+                        }
                         ui.add_space(5.0);
                         if via_proxy && !endpoint.is_empty() {
                             ui.add(
@@ -5335,7 +5677,7 @@ impl RethinkApp {
         });
 
         // WireGuard import
-        section_sub(ui, "Import WireGuard .conf", Some("Imported WireGuard profiles run through the pinned wireproxy helper on loopback SOCKS5 and can be selected or rotated like any proxy. The private key is stored only in a 0600 file under the daemon's wireguard directory — never in JSON, status, exports or CLI output. Activation is verified end-to-end through the tunnel first: if a Fortinet/college firewall blocks WireGuard UDP, the profile is saved inactive and the working exit is kept untouched (use Cloudflare WARP MASQUE via rethink-warp-helper on that network)."), |ui| {
+        section_sub(ui, "Import WireGuard .conf", Some("Imported WireGuard profiles run through the pinned wireproxy helper on loopback SOCKS5 and can be selected or rotated like any proxy. The private key is stored only in a 0600 file under the daemon's wireguard directory — never in JSON, status, exports or CLI output. Activation is verified end-to-end through the tunnel first: if a filtered-network/college firewall blocks WireGuard UDP, the profile is saved inactive and the working exit is kept untouched (use Cloudflare WARP MASQUE via rethink-warp-helper on that network)."), |ui| {
             let w = ui.available_width();
             let wg_status = px["wireguard"].clone();
             let helper_ok = wg_status["available"].as_bool().unwrap_or(false);
@@ -7099,7 +7441,7 @@ impl RethinkApp {
                 for (page, label) in [
                     (Page::Firewall, "Firewall & apps"),
                     (Page::Dns, "DNS & blocklists"),
-                    (Page::Bypass, "Fortinet bypass"),
+                    (Page::Bypass, "Unrestricted Network"),
                     (Page::Proxy, "Proxy & tunnels"),
                     (Page::Stats, "Statistics"),
                     (Page::About, "About"),
@@ -7221,7 +7563,7 @@ impl RethinkApp {
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Bypass stays standards-based: encrypted DNS + user-controlled proxy. It does not exploit FortiGate vulnerabilities and cannot defeat full TLS deep inspection or default-deny egress.")
+                RichText::new("Unrestricted Network stays standards-based: encrypted DNS + user-controlled proxy. It does not exploit router vulnerabilities and cannot defeat full TLS deep inspection or default-deny egress.")
                     .size(11.5)
                     .color(p.warn),
             );

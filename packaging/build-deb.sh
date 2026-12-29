@@ -99,8 +99,8 @@ install -m 0644 packaging/rethinkd-web.desktop "$STAGE/usr/share/applications/re
 install -m 0644 packaging/io.github.kusal630.Bahurupa.metainfo.xml "$STAGE/usr/share/metainfo/io.github.kusal630.Bahurupa.metainfo.xml"
 install -m 0644 packaging/icons/io.github.kusal630.Bahurupa.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/io.github.kusal630.Bahurupa.svg"
 install -m 0644 docs/api.md "$STAGE/usr/share/doc/rethinkd/api.md"
-install -m 0644 docs/research-fortinet-bypass.md "$STAGE/usr/share/doc/rethinkd/research-fortinet-bypass.md"
-install -m 0644 docs/fortinet-bypass-v2.md "$STAGE/usr/share/doc/rethinkd/fortinet-bypass-v2.md"
+install -m 0644 docs/research-dns-bypass.md "$STAGE/usr/share/doc/rethinkd/research-dns-bypass.md"
+install -m 0644 docs/dns-bypass-v2.md "$STAGE/usr/share/doc/rethinkd/dns-bypass-v2.md"
 
 SIZE=$(du -sk "$STAGE" | cut -f1)
 cat > "$STAGE/DEBIAN/control" <<EOF
@@ -120,7 +120,7 @@ Description: system-wide DNS firewall, per-app blocker and proxy for Linux
  outbound traffic through your own HTTP/SOCKS5 or TLS-wrapped proxy. A native
  Rust app ("Bahurupa" in your app grid), a local web UI and the rethinkctl
  command drive every feature, including encrypted-DNS bypass for restrictive
- Fortinet-style networks. The daemon is a small Rust binary with no Python
+ filtered networks. The daemon is a small Rust binary with no Python
  runtime dependency.
 EOF
 

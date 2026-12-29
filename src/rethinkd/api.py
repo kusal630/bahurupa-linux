@@ -162,6 +162,18 @@ def get_stats(core, _payload, _query):
     return core.stats()
 
 
+@route(r"/api/stats/countries", "GET")
+def get_countries(core, _payload, _query):
+    """Contacted countries / providers — powers the Stats world map."""
+    return core.geo.stats()
+
+
+@route(r"/api/geo/refresh", "POST")
+def refresh_geo(core, _payload, _query):
+    started = core.geo.refresh(force=bool(_payload.get("force")))
+    return {"ok": True, "started": started, **core.geo.stats()}
+
+
 # --- protected ---------------------------------------------------------
 @route(r"/api/protected", "POST")
 def set_protected(core, payload, _query):
@@ -286,6 +298,12 @@ def set_hijack(core, payload, _query):
     return {"ok": True}
 
 
+@route(r"/api/dns/blockmode", "POST")
+def set_block_mode(core, payload, _query):
+    core.set_block_mode(str(payload.get("mode") or ""))
+    return {"ok": True, "block_mode": core.cfg.get("dns.block_mode", "sinkhole")}
+
+
 @route(r"/api/dns/clearlog", "POST")
 def clear_log(core, _payload, _query):
     core.activity.clear_log()
@@ -311,6 +329,22 @@ def toggle_proxy(core, payload, _query):
 
 
 # --- settings / activity ----------------------------------------------
+@route(r"/api/mode", "POST")
+def set_mode(core, payload, _query):
+    core.set_mode(str(payload.get("mode") or ""))
+    return {"ok": True, "mode": core.mode()}
+
+
+@route(r"/api/config", "GET")
+def get_config(core, _payload, _query):
+    return core.export_config()
+
+
+@route(r"/api/config", "POST")
+def save_config(core, payload, _query):
+    return core.import_config(payload)
+
+
 @route(r"/api/settings", "GET")
 def get_settings(core, _payload, _query):
     return core.settings()

@@ -1,13 +1,13 @@
 # Bahurupa — Linux edition (Rust)
 
-**System-wide DNS firewall, per-app blocker, transparent proxy and Fortinet/filtered-network bypass toolkit for Linux desktops — a native Rust workspace inspired by modern Android DNS firewall apps.**
+**System-wide DNS firewall, per-app blocker, transparent proxy and encrypted DNS / filtered-network bypass toolkit for Linux desktops — a native Rust workspace inspired by modern Android DNS firewall apps.**
 
 > ☕ **Support Bahurupa:** [Buy Me a Coffee](https://buymeacoffee.com/kusal630)
 
 Bahurupa runs one small daemon that can own DNS for the whole system, installs dedicated `iptables`/`ip6tables` chains for per-app policy, and transparently routes outbound TCP through your own HTTP/SOCKS5 or TLS-wrapped proxy. Everything is controlled from the native desktop app, the local web UI on `127.0.0.1:8777`, or the `rethinkctl` CLI.
 
 * **Daemon**: `rethinkd` — Rust binary (std threads + blocking I/O, no async runtime), ~2.7 MB stripped, about 4 MB idle RSS in standard mode; the GeoIP range table loads lazily only while the Statistics page is open.
-* **Desktop app**: `rethink-app` — native `eframe`/`egui` window (no browser, no Python/GTK bindings needed) with bundled Inter and JetBrains Mono typography: Home, Firewall, DNS & Blocklists, Fortinet Bypass, Proxy, Logs & Activity, Statistics, Configure, About. Layouts adapt from a 360×320 tile through half/quarter/stacked COSMIC/Pop!_OS tilings to full screen.
+* **Desktop app**: `rethink-app` — native `eframe`/`egui` window (no browser, no Python/GTK bindings needed) with bundled Inter and JetBrains Mono typography: Home, Firewall, DNS & Blocklists, Unrestricted Network, Proxy, Logs & Activity, Statistics, Configure, About. Layouts adapt from a 360×320 tile through half/quarter/stacked COSMIC/Pop!_OS tilings to full screen.
 * **Web UI**: embedded vanilla HTML/CSS/JS served by the daemon itself — no CDN, no build step, works offline.
 * **CLI**: `rethinkctl` — terminal parity for every feature including `bypass`.
 * **Packaging**: `.deb` + systemd unit running with only `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, `CAP_NET_RAW`, `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` (the last two only for local `/proc` socket→application attribution, including other desktop users’ processes and systemd-resolved varlink clients), AppStream metainfo, desktop/icon assets, `rethink-warp-helper` for the verified WARP HTTP/2 exit pool, `rethink-wg-helper` auto-install for WireGuard `.conf` imports, and a Flatpak standard-mode manifest for COSMIC Store/Flathub metadata review.
@@ -23,7 +23,7 @@ Bahurupa runs one small daemon that can own DNS for the whole system, installs d
 | --- | --- | --- |
 | **DNS filtering** | UDP+TCP server on `127.0.0.1:5300` (+ `127.0.0.42:53` when privileged), all port-53 traffic nat-redirected into it | ad / tracker / malware / social / gambling / adult / crypto lists with descriptions, auto-fetch when enabled or missing at startup, one-click preset lists (HaGeZi, OISD, Phishing Army, StevenBlack), custom URL lists with format auto-detection, per-domain block & allow with `*.wildcard` and `re:<regex>` rules, local DNS rewrites, sinkhole / NXDOMAIN / SERVFAIL / REFUSED replies, live query log |
 | **Encrypted DNS** | DoH (RFC 8484) + DoT (RFC 7858) over rustls with bootstrap IPs for well-known resolvers | system / plain / DoH / DoT upstreams; custom resolvers |
-| **Fortinet bypass** | Probes DoH/DoT/plain candidates, auto-selects the first working resolver, enables encrypted DNS + port-53 hijack; optional WARP/MASQUE HTTP/2 helper (`rethink-warp-helper`) supplies verified exits over TCP/443 when SNI/category filtering blocks sites | `rethinkctl bypass probe\|activate`, API and UI page; distinguishes configured-but-unprobed state from verified probe results instead of claiming “armed” with no reachable resolver; helper setup for filtered Wi-Fi; honest limitations listed in the app |
+| **Unrestricted Network** | Probes DoH/DoT/plain candidates, auto-selects the first working resolver, enables encrypted DNS + port-53 hijack; optional WARP/MASQUE HTTP/2 helper (`rethink-warp-helper`) supplies verified exits over TCP/443 when SNI/category filtering blocks sites | `rethinkctl bypass probe\|activate`, API and UI page; distinguishes configured-but-unprobed state from verified probe results instead of claiming “armed” with no reachable resolver; helper setup for filtered Wi-Fi; honest limitations listed in the app |
 | **Per-app firewall** | `RETHINK_APPS` chain jumped from `OUTPUT`, matched on `owner --uid-owner` | allow-list or block-list policy, per-app counters, full application discovery from `/proc` plus installed system/user/Flatpak/Snap `.desktop` entries (enforcement stays per UID), optional QUIC/UDP-443 block, IPv4/IPv6 destination denylist, per-app connection/process monitor (`/api/apps/usage`) with larger 3+ row scroll panes |
 | **Transparent proxy** | `RETHINK_PROXY` chain REDIRECTs outbound TCP to a local listener which dials via your proxy | HTTP CONNECT, SOCKS5, and TLS-wrapped `https` / `socks5s` on TCP/443; LAN/domain bypass rules; configurable redirect-exempt CIDRs (defaults cover WARP endpoints so local tunnel helpers never loop) |
 | **Public-IP rotation** | Cycles round-robin through saved proxy profiles and verifies the exit public IP through each tunnel | Manual “Rotate IP” action + timed automatic rotation (1 s–30 days); **strict**: rotation selects only a genuinely fresh public IP that differs from the current IP and whose profile/IP is not in the cooldown pool — it probes cooled-down profiles too (so changed WARP IPs are noticed) but never silently reuses a previous IP and fails honestly when none is fresh; skips dead endpoints/siblings; probes every saved profile to list its observed public IP and report duplicate/shared IPs honestly; per-exit **Use again / Clear cooldown / Clear all cooldowns** controls (API `POST /api/proxy/rotation/release`, CLI `proxy-release`) let you explicitly make an IP/profile available again |
@@ -78,7 +78,7 @@ RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --ui          # p
 
 ```bash
 make deb
-sudo dpkg -i dist/bahurupa_0.8.0_amd64.deb
+sudo dpkg -i dist/bahurupa_0.9.0_amd64.deb
 sudo apt-get install -f        # pulls in iptables / xdg-utils if needed
 ```
 
@@ -224,7 +224,7 @@ rethinkctl proxy-rotate                 # rotate to next verified proxy exit
 rethinkctl proxy-release <ip|profile> [--use] | --all  # release a cooldown entry (optionally switch now)
 rethinkctl proxy-auto on|off|status [--every-min N | --every-sec N]
 rethinkctl log [-n N]                   # tail the DNS query log
-rethinkctl bypass status                # Fortinet bypass status + probe results
+rethinkctl bypass status                # DNS bypass status + probe results
 rethinkctl bypass probe [--full] [--apply]
 rethinkctl bypass activate              # probe if needed, apply encrypted DNS + hijack
 rethinkctl bypass on | off
@@ -233,11 +233,11 @@ rethinkctl ui [--open]
 rethinkctl token [--rotate]
 ```
 
-## Fortinet / filtered-network bypass (honest scope)
+## Encrypted DNS / filtered-network bypass (honest scope)
 
 `rethinkd` probes DoH endpoints over TCP/443 and DoT over TCP/853, picks the first working encrypted resolver, and switches the system resolver to it while keeping DNS filtering + port-53 hijack active. Bootstrap IPs let it reach well-known resolvers even when local DNS is poisoned; custom DoH/DoT endpoints can be configured when public ones are blocklisted. The proxy's `https`/`socks5s` modes wrap the proxy handshake in TLS on port 443.
 
-This is standards-based circumvention (encrypted DNS + user-controlled proxy/tunnel), **not** exploit code. It **cannot** defeat full TLS deep inspection with a trusted CA, default-deny egress, all encrypted-DNS/tunnel endpoints being blocked, or ECH stripping/blocking (the client does not use ECH). Fortinet CVEs are not used. See [`docs/research-fortinet-bypass.md`](docs/research-fortinet-bypass.md) for sources, mechanisms and limitations, and [`docs/fortinet-bypass-v2.md`](docs/fortinet-bypass-v2.md) for the 2026 FortiOS control review, design notes and roadmap. Use it only on networks you own or are authorized to use; see [Responsible use, legal and third-party notices](#responsible-use-legal-and-third-party-notices).
+This is standards-based circumvention (encrypted DNS + user-controlled proxy/tunnel), **not** exploit code. It **cannot** defeat full TLS deep inspection with a trusted CA, default-deny egress, all encrypted-DNS/tunnel endpoints being blocked, or ECH stripping/blocking (the client does not use ECH). vendor-specific exploits or CVEs are not used. See [`docs/research-dns-bypass.md`](docs/research-dns-bypass.md) for sources, mechanisms and limitations, and [`docs/dns-bypass-v2.md`](docs/dns-bypass-v2.md) for the 2026 FortiOS control review, design notes and roadmap. Use it only on networks you own or are authorized to use; see [Responsible use, legal and third-party notices](#responsible-use-legal-and-third-party-notices).
 
 ### Verified on filtered Wi-Fi with WARP (MASQUE over HTTP/2)
 
@@ -274,7 +274,7 @@ Wi-Fi/route change and restarts stalled slots. Enable `sudo loginctl enable-ling
 "$USER"` if you want the helpers to start at boot before login.
 
 **Duplicate IPs are honest reality:** Cloudflare may give several WARP devices the same
-public IP (on one filtered network, 50 WARP slots collapsed to only 5 distinct exit IPs). **Tor over the bypass path:** because the transparent proxy carries the local Tor daemon's TCP through the Fortinet-bypass/WARP tunnel, Tor works over the bypass path too; using Tor's SOCKS username/password circuit isolation (`socks5://torN:isolate@127.0.0.1:9050#Tor-N`) gives one distinct Tor exit per saved profile (20 Tor profiles + 30 WARP profiles = **50 saved profiles / 24 distinct public IPs observed live**). Tor profiles share the single low-RAM `tor` daemon (no extra processes per profile). The helper and `GET /api/proxy` report the distinct count, each saved profile's
+public IP (on one filtered network, 50 WARP slots collapsed to only 5 distinct exit IPs). **Tor over the bypass path:** because the transparent proxy carries the local Tor daemon's TCP through the Unrestricted Network/WARP tunnel, Tor works over the bypass path too; using Tor's SOCKS username/password circuit isolation (`socks5://torN:isolate@127.0.0.1:9050#Tor-N`) gives one distinct Tor exit per saved profile (20 Tor profiles + 30 WARP profiles = **50 saved profiles / 24 distinct public IPs observed live**). Tor profiles share the single low-RAM `tor` daemon (no extra processes per profile). The helper and `GET /api/proxy` report the distinct count, each saved profile's
 observed public IP, and duplicate/shared-IP groups (`rethinkctl proxy-check-ips` lists
 the pool from the terminal; the Proxy page probes automatically and shows per-row
 `public IP` / `duplicate` badges); they never claim unique exits when the network
@@ -323,7 +323,7 @@ The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.5). All 
 ## Repository layout
 
 ```text
-Cargo.toml                  Rust workspace (version 0.8.0)
+Cargo.toml                  Rust workspace (version 0.9.0)
 crates/rethink-core/        library: config, activity, dns (wire/upstream/server),
                             blocklists, http_client (rustls), firewall, proxy, geo,
                             bypass, client, util
@@ -332,8 +332,8 @@ crates/rethinkctl/          CLI binary
 crates/rethink-app/         native eframe/egui GUI + headless --selftest
 src/rethinkd/ui/            web UI assets embedded into rethinkd
 docs/api.md                 HTTP API contract
-docs/research-fortinet-bypass.md  research, sources, limitations
-docs/fortinet-bypass-v2.md  deeper Fortinet/FortiOS bypass research + tunnel roadmap
+docs/research-dns-bypass.md  research, sources, limitations
+docs/dns-bypass-v2.md  deeper filtered-network bypass research + tunnel roadmap
 docs/android-parity.md      Android feature-parity matrix and gap list
 packaging/, systemd/        packager, smoke test, desktop entries, unit file, rethink-warp-helper, rethink-wg-helper
 src/, bin/, tests/          legacy Python implementation retained for reference
@@ -346,7 +346,7 @@ src/, bin/, tests/          legacy Python implementation retained for reference
 * Configure theme selection previews immediately and survives background status polls and in-flight snapshots until the daemon confirms the saved settings, so choosing “true black” (or any theme) no longer snaps back to dark before/while saving.
 * Source-app attribution for allowed and blocked DNS queries and blocked proxy requests is computed locally from `/proc` socket inodes and, for desktop apps using `systemd-resolved`, its varlink AF_UNIX peers (`NETLINK_SOCK_DIAG`), stored only in the daemon's local private (`0600`) state files, and never uploaded; it is best-effort and shows “Unknown app” when the process cannot be determined (for example due to permissions or an ambiguous concurrent lookup).
 * Local SOCKS5 endpoints such as Tor (`127.0.0.1:9050`) get a longer handshake budget (up to 12 s) for public-IP/profile probes instead of the 4 s remote-endpoint cap, so slow circuit setup no longer surfaces as a spurious “socks5 connect reply: timed out” error; genuinely unreachable or blocked exits still report the real transport error.
-* Rotation through a local Tor exit automatically activates the Fortinet Bypass profile first when it is not already effective (and reports the real activation error if that fails); background per-profile probing and the Proxy page warn “Tor exit needs Fortinet Bypass active…” instead of silently reconfigure the system or showing a misleading timeout.
+* Rotation through a local Tor exit automatically activates the Unrestricted Network profile first when it is not already effective (and reports the real activation error if that fails); background per-profile probing and the Proxy page warn “Tor exit needs Unrestricted Network active…” instead of silently reconfigure the system or showing a misleading timeout.
 
 
 ### Tor profiles on filtered Wi-Fi (avoiding a Tor loop)
@@ -363,7 +363,7 @@ Without this, Tor's relay traffic follows the transparent proxy; while a WARP pr
 
 When protection and the transparent proxy are ON with Cloudflare DoH upstream:
 
-- **DNS content is encrypted** between the daemon and Cloudflare (`https://cloudflare-dns.com/dns-query`). Your local Wi-Fi/Fortinet network cannot read DNS names or inject plain DNS answers; it sees TLS to Cloudflare's DoH endpoint (or WARP endpoints when the tunnel carries traffic).
+- **DNS content is encrypted** between the daemon and Cloudflare (`https://cloudflare-dns.com/dns-query`). Your local Wi-Fi/filtered network cannot read DNS names or inject plain DNS answers; it sees TLS to Cloudflare's DoH endpoint (or WARP endpoints when the tunnel carries traffic).
 - **Most TCP web traffic is transparently proxied** through the selected WARP/Tor profile, so websites see the exit public IP (not your Wi-Fi public IP) and the local network sees encrypted tunnel traffic to the proxy/WARP endpoint. QUIC/UDP 443 is blocked while the proxy is active so browsers fall back to proxied TCP/TLS.
 - **DNS blocklists and adult category** drop matching lookups and the proxy also rejects matching TLS SNI/HTTP Host names (including browser DoH endpoints when the requested site itself is blocklisted).
 - **Not a complete anonymity guarantee.** Your Wi-Fi/ISP still sees that you connect to Cloudflare/WARP endpoints, traffic volumes/timing, and any non-proxied UDP or root-owned traffic. Cloudflare (DoH/WARP) and Tor exit nodes are trusted parties with their own logging/abuse policies; Tor exits see unencrypted HTTP and destination metadata. Root-owned daemon DNS lookups may go directly to Cloudflare DoH and reveal your real IP to Cloudflare DNS. WebRTC, non-443 UDP, IPv6 edge cases, browser fingerprints and logged-in accounts can still identify you. Bahurupa cannot defeat full TLS interception with a trusted CA or default-deny egress. Toggle protection ON and verify the active proxy/exit IP before relying on it; use Tor for stronger anonymity where it is reachable.
@@ -391,7 +391,7 @@ laws that apply to you. You are responsible for how you configure and use it.
   responsible for their availability or content. Review list sources and helper
   terms before enabling them.
 * **Trademarks and affiliation.** Bahurupa is an independent project and is not
-  affiliated with, endorsed by or sponsored by Fortinet, Cloudflare, the Tor
+  affiliated with, endorsed by or sponsored by any firewall, DNS resolver, proxy or anonymity network vendor mentioned
   Project, WireGuard, Proton, Google, Quad9, AdGuard or any other vendor or
   service named in the documentation; names are used only to identify
   compatibility targets or third-party services.

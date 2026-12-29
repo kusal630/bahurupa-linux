@@ -12,6 +12,7 @@ from . import wire
 
 QueryHook = Callable[[str, int, str, bool, str | None], None]
 Matcher = Callable[[str], str | None]
+AnswersHook = Callable[[str, list[str]], None]
 
 
 class DNSServer:
@@ -22,12 +23,14 @@ class DNSServer:
         matcher: Matcher,
         on_query: QueryHook,
         block_mode: str = "sinkhole",
+        on_answers: AnswersHook | None = None,
     ) -> None:
         self._endpoints = [self._parse(ep) for ep in listen]
         self._upstream = upstream
         self._matcher = matcher
         self._on_query = on_query
         self._block_mode = block_mode
+        self._on_answers = on_answers
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._sockets: list[socket.socket] = []
@@ -73,6 +76,10 @@ class DNSServer:
     @property
     def endpoints(self) -> list[str]:
         return [f"{h}:{p}" for h, p in self._endpoints]
+
+    def set_block_mode(self, mode: str) -> None:
+        """Swap the reply built for blocked queries (applies to new queries)."""
+        self._block_mode = mode
 
     # -- loops -----------------------------------------------------------
     def _udp_loop(self, sock: socket.socket) -> None:
@@ -162,6 +169,11 @@ class DNSServer:
         except Exception:
             self._emit(name, qtype, client, False, None)
             return wire.build_reply(query, "servfail")
+        if self._on_answers is not None:
+            try:
+                self._on_answers(name, wire.answer_ips(reply))
+            except Exception:
+                pass
         self._emit(name, qtype, client, False, None)
         return reply
 

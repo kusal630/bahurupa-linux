@@ -48,11 +48,37 @@ pub fn app_rules_full(
     block_quic: bool,
     family: u8,
 ) -> Vec<Vec<String>> {
+    app_rules_with_bypass(policy, apps, exempt_uid, &[], ip_denylist, block_quic, family)
+}
+
+/// Like [`app_rules_full`] plus per-app firewall bypass UIDs. Bypassed UIDs
+/// return before QUIC/IP/policy drops so a whitelisted app is never caught by
+/// default-deny policy or global filters.
+#[allow(clippy::too_many_arguments)]
+pub fn app_rules_with_bypass(
+    policy: &str,
+    apps: &BTreeMap<String, String>,
+    exempt_uid: u32,
+    exempt_uids: &[u32],
+    ip_denylist: &[String],
+    block_quic: bool,
+    family: u8,
+) -> Vec<Vec<String>> {
     let mut rules: Vec<Vec<String>> = vec![vec![
         "-m".into(), "comment".into(), "--comment".into(), "rethink-exempt".into(),
         "-m".into(), "owner".into(), "--uid-owner".into(), exempt_uid.to_string(),
         "-j".into(), "RETURN".into(),
     ]];
+    let mut seen = HashSet::new();
+    for uid in exempt_uids {
+        if *uid != exempt_uid && seen.insert(*uid) {
+            rules.push(vec![
+                "-m".into(), "comment".into(), "--comment".into(), "rethink-app-bypass".into(),
+                "-m".into(), "owner".into(), "--uid-owner".into(), uid.to_string(),
+                "-j".into(), "RETURN".into(),
+            ]);
+        }
+    }
     if block_quic {
         rules.push(vec![
             "-m".into(), "comment".into(), "--comment".into(), "rethink-quic".into(),
@@ -104,21 +130,40 @@ fn loopback(family: u8) -> &'static str {
 }
 
 pub fn dns_rules(port: u16, exempt_uid: u32, family: u8) -> Vec<Vec<String>> {
-    vec![
-        vec![
-            "-m".into(), "owner".into(), "--uid-owner".into(), exempt_uid.to_string(),
-            "-j".into(), "RETURN".into(),
-        ],
-        vec!["-d".into(), loopback(family).into(), "-j".into(), "RETURN".into()],
-        vec![
-            "-p".into(), "udp".into(), "--dport".into(), "53".into(),
-            "-j".into(), "REDIRECT".into(), "--to-ports".into(), port.to_string(),
-        ],
-        vec![
-            "-p".into(), "tcp".into(), "--dport".into(), "53".into(),
-            "-j".into(), "REDIRECT".into(), "--to-ports".into(), port.to_string(),
-        ],
-    ]
+    dns_rules_with_bypass(port, exempt_uid, &[], family)
+}
+
+/// Port-53 redirect rules with additional per-app bypass UIDs that keep their
+/// own plain/DoH DNS path (for example an app with its own encrypted resolver).
+pub fn dns_rules_with_bypass(
+    port: u16,
+    exempt_uid: u32,
+    exempt_uids: &[u32],
+    family: u8,
+) -> Vec<Vec<String>> {
+    let mut rules = vec![vec![
+        "-m".into(), "owner".into(), "--uid-owner".into(), exempt_uid.to_string(),
+        "-j".into(), "RETURN".into(),
+    ]];
+    let mut seen = HashSet::new();
+    for uid in exempt_uids {
+        if *uid != exempt_uid && seen.insert(*uid) {
+            rules.push(vec![
+                "-m".into(), "owner".into(), "--uid-owner".into(), uid.to_string(),
+                "-j".into(), "RETURN".into(),
+            ]);
+        }
+    }
+    rules.push(vec!["-d".into(), loopback(family).into(), "-j".into(), "RETURN".into()]);
+    rules.push(vec![
+        "-p".into(), "udp".into(), "--dport".into(), "53".into(),
+        "-j".into(), "REDIRECT".into(), "--to-ports".into(), port.to_string(),
+    ]);
+    rules.push(vec![
+        "-p".into(), "tcp".into(), "--dport".into(), "53".into(),
+        "-j".into(), "REDIRECT".into(), "--to-ports".into(), port.to_string(),
+    ]);
+    rules
 }
 
 /// Validate an IPv4/IPv6 CIDR (or bare IP, treated as /32 or /128).
@@ -987,15 +1032,28 @@ impl Firewall {
             return Ok(executed);
         }
 
+        let bypass_uids = |enabled: fn(&crate::config::AppBypass) -> bool| -> Vec<u32> {
+            conf.firewall
+                .app_bypass
+                .iter()
+                .filter(|(_, b)| enabled(b))
+                .filter_map(|(uid, _)| uid.parse::<u32>().ok())
+                .collect()
+        };
+        let firewall_bypass = bypass_uids(|b| b.firewall);
+        let hijack_bypass = bypass_uids(|b| b.hijack);
+        let proxy_bypass = bypass_uids(|b| b.proxy);
+
         if conf.firewall.enabled {
             for binary in [&self.iptables, &self.ip6tables] {
                 // When the transparent TCP proxy is armed, drop QUIC (UDP/443)
                 // so browsers fall back to TCP and pass through the proxy,
                 // where SNI blocklist enforcement and the exit apply.
-                let rules = app_rules_full(
+                let rules = app_rules_with_bypass(
                     &conf.firewall.policy,
                     &conf.firewall.apps,
                     own_uid,
+                    &firewall_bypass,
                     &conf.firewall.ip_denylist,
                     conf.firewall.block_quic || conf.proxy.enabled,
                     family_of(binary),
@@ -1021,7 +1079,7 @@ impl Firewall {
         for binary in [&self.iptables, &self.ip6tables] {
             let family = family_of(binary);
             if hijack {
-                for rule in dns_rules(dns_port, own_uid, family) {
+                for rule in dns_rules_with_bypass(dns_port, own_uid, &hijack_bypass, family) {
                     let mut argv: Vec<String> = vec![
                         binary.clone(), "-w".into(), "-t".into(), "nat".into(),
                         "-A".into(), CHAIN_DNS.into(),
@@ -1035,12 +1093,18 @@ impl Firewall {
             }
 
             if conf.proxy.enabled && conf.proxy.listen_port() != 0 && proxy_ready {
+                let mut exempt_uids = conf.proxy.exempt_uids.clone();
+                for uid in &proxy_bypass {
+                    if !exempt_uids.contains(uid) {
+                        exempt_uids.push(*uid);
+                    }
+                }
                 for rule in proxy_rules(
                     conf.proxy.listen_port(),
                     own_uid,
                     conf.proxy.bypass_lan,
                     &conf.proxy.exempt_cidrs,
-                    &conf.proxy.exempt_uids,
+                    &exempt_uids,
                     family,
                 ) {
                     let mut argv: Vec<String> = vec![

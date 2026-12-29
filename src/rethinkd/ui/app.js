@@ -854,14 +854,14 @@ function paintApps() {
   const table = el('table', { class: 'table' });
   table.appendChild(el('thead', null, el('tr', null,
     th('App'), th('UID'), th('Executable'), th('Proc', true), th('Conns', true),
-    th('Packets', true), th('Dropped', true), th('Rule'))));
+    th('Blocked', true), th('Dropped', true), th('Rule'), th('Privacy rules'))));
 
   const tbody = el('tbody');
   apps.slice()
     .sort((a, b) => String(a.name).localeCompare(String(b.name)) || a.uid - b.uid)
     .forEach((app) => tbody.appendChild(appRow(app)));
   table.appendChild(tbody);
-  body.appendChild(table);
+  body.appendChild(el('div', { class: 'table-wrap' }, table));
 }
 
 function th(label, num) {
@@ -895,10 +895,65 @@ function appRow(app) {
       el('span', { class: 'truncate', title: app.exe || '—' }, app.exe || '—')),
     el('td', { class: 'num', 'data-label': 'Proc' }, fmtInt(app.processes)),
     el('td', { class: 'num', 'data-label': 'Conns' }, fmtInt(app.conns)),
-    el('td', { class: 'num', 'data-label': 'Packets' }, fmtInt(app.packets)),
+    el('td', { class: 'num', 'data-label': 'Blocked' },
+      el('span', { class: app.blocked_queries > 0 ? 'num-bad' : 'num-ok',
+        title: 'DNS queries blocked for this application' }, fmtInt(app.blocked_queries))),
     el('td', { class: 'num', 'data-label': 'Dropped' },
       el('span', { class: app.dropped > 0 ? 'num-bad' : 'num-ok' }, fmtInt(app.dropped))),
-    el('td', { class: 'cell-action', 'data-label': 'Rule' }, control));
+    el('td', { class: 'cell-action', 'data-label': 'Rule' }, control),
+    el('td', { 'data-label': 'Privacy rules' }, privacyCell(app)));
+}
+
+function privacyCell(app) {
+  const presets = (state.apps && state.apps.presets) || [];
+  const select = el('select', {
+    class: 'input input-sm', 'aria-label': 'Privacy preset for ' + app.name,
+    onchange: (e) => setAppPreset(app.uid, e.target.value)
+  },
+    el('option', { value: '' }, 'Global blocklists only'),
+    presets.map((p) => el('option', { value: p.id, title: p.description || '' },
+      (p.name || p.id) + (p.domains ? ' · ' + fmtInt(p.domains) : ''))));
+  select.value = app.preset || '';
+
+  const bypass = app.bypass || {};
+  const layerBtn = (key, label) => {
+    const on = !!bypass[key];
+    return el('button', {
+      class: 'btn btn-ghost btn-sm bypass-btn' + (on ? ' is-active' : ''),
+      type: 'button', 'aria-pressed': String(on),
+      title: on ? 'App bypasses ' + label + ' — click to stop' : 'Let this app bypass ' + label,
+      onclick: () => setAppBypass(app.uid, key, !on)
+    }, label + (on ? ' ✓' : ''));
+  };
+  const allOn = !!bypass.all;
+  const layers = el('div', { class: 'bypass-row' },
+    layerBtn('dns', 'DNS'),
+    layerBtn('firewall', 'Firewall'),
+    layerBtn('proxy', 'Proxy'),
+    layerBtn('hijack', 'Hijack'),
+    el('button', {
+      class: 'btn btn-ghost btn-sm bypass-btn' + (allOn ? ' is-active' : ''),
+      type: 'button', 'aria-pressed': String(allOn),
+      title: 'Bypass every layer (DNS filters, firewall policy, proxy and DNS hijack)',
+      onclick: () => setAppBypass(app.uid, 'all', !allOn)
+    }, allOn ? 'All layers ✓' : 'Bypass all'));
+
+  const recent = (app.recent_blocked || []).slice(0, 4).map((entry) => {
+    const domain = entry.name || entry.domain || '';
+    if (!domain) return null;
+    return el('div', { class: 'recent-blocked' },
+      el('span', { class: 'truncate', title: entry.reason || domain }, domain),
+      el('button', {
+        class: 'btn btn-ghost btn-sm', type: 'button',
+        title: 'Allow this domain everywhere',
+        onclick: () => unblockDomain(domain)
+      }, 'Unblock'));
+  }).filter(Boolean);
+
+  return el('div', { class: 'app-privacy' },
+    select,
+    layers,
+    recent.length ? el('div', { class: 'recent-blocked-list' }, recent) : null);
 }
 
 async function setPolicy(value) {
@@ -926,6 +981,30 @@ async function resetAppRule(uid) {
   paintApps();
   await act('/api/apps/' + uid, { method: 'DELETE' }, 'Rule removed');
   await loadApps();
+}
+
+async function setAppPreset(uid, preset) {
+  const ok = await act('/api/apps/config', {
+    method: 'POST', body: { uid: uid, preset: preset || null }
+  }, preset ? 'Privacy preset saved' : 'Privacy preset cleared');
+  if (ok) await loadApps();
+  else await loadApps();
+}
+
+async function setAppBypass(uid, layer, on) {
+  const bypass = {};
+  bypass[layer] = !!on;
+  const ok = await act('/api/apps/config', {
+    method: 'POST', body: { uid: uid, bypass: bypass }
+  }, on ? 'Bypass layer enabled' : 'Bypass layer disabled');
+  if (ok) await loadApps();
+}
+
+async function unblockDomain(domain) {
+  const ok = await act('/api/dns/unblock', {
+    method: 'POST', body: { domain: domain }
+  }, 'Unblocked ' + domain);
+  if (ok) await loadApps();
 }
 
 async function rescanApps(btn) {
@@ -956,7 +1035,7 @@ function renderBlocklists() {
 
   const urlInput = el('input', {
     class: 'input', type: 'url', id: 'custom-url', autocomplete: 'off', spellcheck: 'false',
-    placeholder: 'https://example.com/hosts.txt'
+    placeholder: 'Paste a hosts or domain-list URL'
   });
   const addBtn = el('button', { class: 'btn btn-primary', type: 'submit' }, icon('plus'), 'Add list');
   const addForm = el('form', {
@@ -969,7 +1048,7 @@ function renderBlocklists() {
 
   const testInput = el('input', {
     class: 'input', type: 'text', id: 'test-domain', autocomplete: 'off', spellcheck: 'false',
-    placeholder: 'ads.example.com'
+    placeholder: 'Enter domain'
   });
   const testBtn = el('button', { class: 'btn btn-primary', type: 'submit' }, icon('flask'), 'Test');
   const testForm = el('form', {
@@ -1180,7 +1259,7 @@ function renderDns() {
 
   const domainInput = el('input', {
     class: 'input', type: 'text', id: 'dns-domain', autocomplete: 'off', spellcheck: 'false',
-    placeholder: 'ads.example.com'
+    placeholder: 'Enter domain'
   });
   const domainSeg = seg(
     [{ value: 'block', label: 'Block' }, { value: 'allow', label: 'Allow' }],
@@ -1463,13 +1542,35 @@ function renderProxy() {
     saveBtn);
 
   const stats = el('div', { class: 'kv-list' }, skeleton(4));
+  const ipValue = el('span', { class: 'mono' }, '—');
+  const ipSub = el('p', { class: 'field-hint' }, 'Check your current public IP, change it now, or rotate automatically.');
+  const ipCheckBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, icon('refresh'), 'Check IP');
+  const ipRotateBtn = el('button', { class: 'btn btn-primary btn-sm', type: 'button' }, icon('refresh'), 'Change public IP now');
+  const autoRotBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, 'Turn on auto IP rotation');
+  const rotationNote = el('p', { class: 'card-sub' }, '');
+  ipCheckBtn.addEventListener('click', () => proxyAction('/api/proxy/public-ip', {}, 'Public IP checked', ipCheckBtn));
+  ipRotateBtn.addEventListener('click', () => proxyAction('/api/proxy/rotate', {}, 'Public IP rotated', ipRotateBtn));
+  autoRotBtn.addEventListener('click', () => {
+    const cur = state.proxy && state.proxy.rotation ? !!state.proxy.rotation.enabled : false;
+    proxyAction('/api/proxy/rotation', { enabled: !cur },
+      cur ? 'Auto IP rotation turned off' : 'Auto IP rotation turned on', autoRotBtn);
+  });
+  const ipCard = el('section', { class: 'card' },
+    el('header', { class: 'card-head' },
+      el('div', null, el('h2', null, 'Public IP & rotation'), ipSub),
+      ipValue),
+    el('div', { class: 'btn-row' }, ipCheckBtn, ipRotateBtn, autoRotBtn),
+    rotationNote);
   state.refs.proxy = {
     enableSw: enableSw, typeSeg: typeSeg, host: hostInput, port: portInput,
     user: userInput, pass: passInput, passHint: passHint, lan: lanInput,
-    bypass: bypassInput, preview: preview, stats: stats, passDirty: false
+    bypass: bypassInput, preview: preview, stats: stats, passDirty: false,
+    ipValue: ipValue, ipRotateBtn: ipRotateBtn, autoRotBtn: autoRotBtn,
+    rotationNote: rotationNote
   };
   passInput.addEventListener('input', () => { state.refs.proxy.passDirty = true; });
 
+  page.appendChild(ipCard);
   page.appendChild(el('div', { class: 'grid-2' },
     el('section', { class: 'card' },
       el('header', { class: 'card-head' },
@@ -1515,6 +1616,28 @@ function paintProxy() {
     : 'Write-only — sent only when you type a value.';
   paintBypassPreview(refs.bypass.value, refs.preview);
 
+  const pub = p.public_ip || {};
+  const rot = p.rotation || {};
+  refs.ipValue.textContent = pub.ip
+    ? pub.ip + (pub.cached ? ' (cached)' : '') + (pub.via_proxy ? ' · via proxy' : '')
+    : 'not checked';
+  refs.ipValue.title = pub.error ? String(pub.error) : (pub.endpoint || '');
+  if (rot.busy) {
+    refs.rotationNote.textContent = 'Rotation in progress…';
+  } else if (rot.enabled) {
+    const mins = rot.interval_minutes || Math.round((rot.interval_secs || 0) / 60);
+    const next = rot.next_at ? ' · next ' + new Date(rot.next_at * 1000).toLocaleTimeString() : '';
+    refs.rotationNote.textContent = 'Auto rotation is ON every ' + mins + ' min' + next +
+      (rot.last_profile ? ' · last exit ' + rot.last_profile : '') +
+      (rot.last_error ? ' · last error: ' + rot.last_error : '');
+  } else {
+    refs.rotationNote.textContent = 'Auto rotation is OFF' +
+      (rot.last_error ? ' · last error: ' + rot.last_error : '') +
+      ' · ' + fmtInt(p.profile_count || (p.profiles || []).length) + ' saved profiles';
+  }
+  refs.autoRotBtn.textContent = rot.enabled ? 'Turn off auto IP rotation' : 'Turn on auto IP rotation';
+  refs.autoRotBtn.classList.toggle('is-active', !!rot.enabled);
+
   const stats = clear(refs.stats);
   setKids(stats, [
     kv('Enabled', p.enabled ? pill('allowed', 'on') : pill('muted', 'off')),
@@ -1545,6 +1668,20 @@ function paintBypassPreview(value, node) {
     return;
   }
   items.forEach((item) => node.appendChild(el('span', { class: 'chip-tag' }, item)));
+}
+
+async function proxyAction(path, body, okMsg, btn) {
+  if (btn) busy(btn, true);
+  try {
+    const out = await api(path, { method: 'POST', body: body || {} });
+    if (out && out.ok === false) toast(out.error || out.message || 'Request failed', 'err');
+    else if (okMsg) toast(okMsg);
+    await loadProxy();
+  } catch (e) {
+    if (e.status !== 401) toast(e.message || 'Request failed', 'err');
+  } finally {
+    if (btn) busy(btn, false);
+  }
 }
 
 async function setProxyEnabled(on) {

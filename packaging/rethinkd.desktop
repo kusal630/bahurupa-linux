@@ -10,5 +10,5 @@ Terminal=false
 StartupNotify=true
 StartupWMClass=io.github.kusal630.Bahurupa
 Categories=Network;Security;Settings;
-Keywords=firewall;dns;adblock;tracker;privacy;proxy;root;fortinet;doh;dot;
+Keywords=firewall;dns;adblock;tracker;privacy;proxy;root;doh;dot;bypass;
 X-GNOME-UsesNotifications=true

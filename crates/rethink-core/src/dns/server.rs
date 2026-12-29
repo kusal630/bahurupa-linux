@@ -11,7 +11,9 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-pub type Matcher = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Returns a block reason for the queried name, given the best-effort
+/// originating UID (from `/proc` socket attribution) when available.
+pub type Matcher = Arc<dyn Fn(&str, Option<u32>) -> Option<String> + Send + Sync>;
 pub type QueryHook = Arc<dyn Fn(&str, u16, &str, bool, Option<&str>) + Send + Sync>;
 pub type AnswersHook = Arc<dyn Fn(&str, Vec<String>) + Send + Sync>;
 pub type RewriteHook = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -257,7 +259,10 @@ pub fn handle_query(
             }
         }
     }
-    let reason = (hooks.matcher)(&name);
+    // Attribute the query to its local process so per-app DNS bypass and
+    // per-app privacy presets can make different decisions for each UID.
+    let uid = crate::procfs::app_for_client(client).and_then(|a| a.uid);
+    let reason = (hooks.matcher)(&name, uid);
     if let Some(reason) = reason {
         (hooks.on_query)(&name, qtype, client, true, Some(&reason));
         let mode = block_mode.read().unwrap().clone();

@@ -1252,3 +1252,20 @@ textarea.input { min-height: 76px; resize: vertical; font-family: var(--mono); f
   .inline-form .grow { flex-basis: 100%; }
   .custom-row { flex-wrap: wrap; }
 }
+
+/* Per-app privacy rules and public-IP rotation controls */
+.table-wrap { overflow-x: auto; }
+.app-privacy { display: flex; flex-direction: column; gap: 7px; min-width: 250px; }
+.bypass-row { display: flex; flex-wrap: wrap; gap: 5px; }
+.bypass-btn.is-active, .btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+.recent-blocked-list { display: flex; flex-direction: column; gap: 4px; }
+.recent-blocked {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 12px; color: var(--text-mute);
+}
+.input-sm { min-height: 29px; padding: 0 8px; font-size: 12.5px; }
+.btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }

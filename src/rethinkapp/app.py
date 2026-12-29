@@ -7,6 +7,7 @@ Logs, Stats, Proxy and Settings pages — all driven by the local HTTP API.
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import sys
@@ -28,6 +29,8 @@ if "rethinkd" not in sys.modules:
             sys.path.insert(0, str(candidate))
             break
 
+from rethinkapp import worldmap
+
 try:
     from rethinkd.client import ApiError, call, ui_url
 except ImportError:  # pragma: no cover - exercised only on broken installs
@@ -47,64 +50,315 @@ ICONS = {
     "logs": "view-list-symbolic",
     "stats": "utilities-system-monitor-symbolic",
     "proxy": "network-transmit-receive-symbolic",
-    "settings": "preferences-system-symbolic",
+    "about": "preferences-system-symbolic",
+    "configure": "emblem-system-symbolic",
 }
-PAGE_ORDER = ("home", "firewall", "dns", "logs", "stats", "proxy", "settings")
+# Android-style bottom navigation: five tabs; firewall / dns / proxy hang off
+# the Configure hub and are reached as sub-pages (with a back button).
+TAB_ORDER = ("home", "stats", "logs", "configure", "about")
+SUBPAGES = frozenset({"firewall", "dns", "proxy"})
+PAGE_ORDER = ("home", "firewall", "dns", "logs", "stats", "proxy",
+              "configure", "about")
+PARENT_TAB = {name: ("configure" if name in SUBPAGES else name) for name in PAGE_ORDER}
 
-CSS = """
-.rt-card { padding: 15px 17px 17px 17px; border-radius: 16px;
-           background-color: alpha(@view_fg_color, 0.055);
-           border: 1px solid alpha(@view_fg_color, 0.11); }
-.rt-card.tight { padding: 11px 14px 13px 14px; min-height: 64px; }
-.rt-head { font-weight: 700; font-size: 10pt; letter-spacing: 1.1px;
-           opacity: 0.72; }
-.rt-title { font-weight: 600; font-size: 11pt; }
-.rt-num { font-size: 27px; font-weight: 800; letter-spacing: -0.6px;
-          margin-top: 2px; }
-.rt-num.small { font-size: 18px; }
-.rt-sub { opacity: 0.62; font-size: 9.5pt; }
-.rt-muted { opacity: 0.6; }
-.ok { color: @success_color; }
-.bad { color: @error_color; }
-.rt-bar { padding: 14px 18px; border-radius: 14px; font-size: 12.5pt;
-          font-weight: 800; letter-spacing: 2.4px; }
-.rt-bar.ok { background-color: alpha(@success_color, 0.16);
-             color: @success_color;
-             border: 1px solid alpha(@success_color, 0.42); }
-.rt-bar.off { background-color: alpha(@error_color, 0.14);
-              color: @error_color;
-              border: 1px solid alpha(@error_color, 0.40); }
-.rt-pill { padding: 3px 10px; border-radius: 999px; font-size: 8.5pt;
-           font-weight: 700; letter-spacing: 0.3px; }
-.rt-pill.ok { background-color: alpha(@success_color, 0.18); color: @success_color; }
-.rt-pill.bad { background-color: alpha(@error_color, 0.18); color: @error_color; }
-.rt-pill.warn { background-color: alpha(@warning_color, 0.18); color: @warning_color; }
-.rt-pill.dim { background-color: alpha(@view_fg_color, 0.10); opacity: 0.85; }
-.rt-pill.accent { background-color: alpha(@accent_color, 0.20); color: @accent_color; }
-.rt-row { padding: 9px 4px; border-radius: 9px; }
-.rt-row:hover { background-color: alpha(@view_fg_color, 0.05); }
-.rt-sep { margin: 0; opacity: 0.45; }
-.rt-nav row { padding: 9px 8px; min-height: 38px; border-radius: 11px;
-              margin: 1px 6px; }
-.rt-nav row:hover { background-color: alpha(@view_fg_color, 0.07); }
-.rt-nav row:selected { background-color: alpha(@accent_color, 0.22); }
-.rt-nav row:selected .rt-nav-label { font-weight: 700; color: @accent_color; }
-.rt-nav-label { font-size: 11.5pt; }
-.rt-nav-count { font-size: 8.5pt; opacity: 0.65; letter-spacing: 0.2px; }
-.rt-bigbtn { font-size: 14pt; font-weight: 800; letter-spacing: 3px;
-             padding: 15px 26px; border-radius: 15px; }
-.rt-section { font-size: 9.5pt; font-weight: 700; opacity: 0.62;
-              letter-spacing: 1px; margin-top: 8px; }
-.rt-dock { padding: 12px 16px;
-           border-top: 1px solid alpha(@view_fg_color, 0.12);
-           background-color: alpha(@view_bg_color, 0.92); }
-.rt-link { font-weight: 700; color: @accent_color; }
-.rt-chart-rest { background-color: alpha(@view_fg_color, 0.20);
-                 border-radius: 3px; min-width: 4px; }
-.rt-chart-blocked { background-color: #e64553; border-radius: 3px; min-width: 4px; }
-.rt-brand { font-weight: 800; letter-spacing: 1.4px; }
+
+# --------------------------------------------------------------------------- #
+# design tokens (ported from the Android app's colors.xml / styles.xml)
+# --------------------------------------------------------------------------- #
+def _rgb(hex_value: str) -> tuple[int, int, int]:
+    h = hex_value.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))  # type: ignore[return-value]
+
+
+def _rgba(c: tuple[int, int, int], a: float = 1.0) -> str:
+    return f"rgba({c[0]},{c[1]},{c[2]},{a})"
+
+
+def _tint(c: tuple[int, int, int], f: float) -> tuple[int, int, int]:
+    """Mix a colour towards white — M3 state layers are a light overlay."""
+    return tuple(int(round(v + (255 - v) * f)) for v in c)  # type: ignore[return-value]
+
+
+# accentGood #18ffff · accentBad #ff4081 · accentWarning #ffd149 ·
+# colorPrimary #2d2f33 · navBarColor #1a1b1e · border #3f4145 ·
+# primaryLightColorText #cac4d0 · buttonBackground #006f67
+PALETTES: dict[str, dict] = {
+    "dark": dict(bg=_rgb("121316"), surface=_rgb("2d2f33"), surface2=_rgb("3a3c41"),
+                 nav=_rgb("1a1b1e"), border=_rgb("3f4145"), text=_rgb("ececee"),
+                 dim=_rgb("cac4d0"), accent=_rgb("18ffff"), on_accent=_rgb("071012"),
+                 bad=_rgb("ff4081"), warn=_rgb("ffd149"), chip=_rgb("006f67"),
+                 chip_fg=_rgb("ffffff")),
+    "light": dict(bg=_rgb("f4f4f6"), surface=_rgb("ffffff"), surface2=_rgb("ececed"),
+                  nav=_rgb("ffffff"), border=_rgb("dcdce1"), text=_rgb("1a1b1e"),
+                  dim=_rgb("5f6068"), accent=_rgb("005cb2"), on_accent=_rgb("ffffff"),
+                  bad=_rgb("d81b60"), warn=_rgb("b27400"), chip=_rgb("006f67"),
+                  chip_fg=_rgb("ffffff")),
+    # AMOLED: Android's black theme keeps the container pair from the app
+    # (colorSurfaceAmoled #121212 / container #1e1e1e) on a pure-black canvas
+    "true-black": dict(bg=_rgb("000000"), surface=_rgb("121212"), surface2=_rgb("1e1e1e"),
+                       nav=_rgb("000000"), border=_rgb("2c2d31"), text=_rgb("ececee"),
+                       dim=_rgb("9d9da6"), accent=_rgb("4fc3f7"), on_accent=_rgb("001014"),
+                       bad=_rgb("ff4081"), warn=_rgb("ffd149"), chip=_rgb("005751"),
+                       chip_fg=_rgb("ffffff")),
+    "light-plus": dict(bg=_rgb("f2f6f5"), surface=_rgb("ffffff"), surface2=_rgb("e8efee"),
+                       nav=_rgb("ffffff"), border=_rgb("d5e0de"), text=_rgb("12211f"),
+                       dim=_rgb("54625f"), accent=_rgb("21a095"), on_accent=_rgb("ffffff"),
+                       bad=_rgb("d81b60"), warn=_rgb("b27400"), chip=_rgb("006f67"),
+                       chip_fg=_rgb("ffffff")),
+    "dark-plus": dict(bg=_rgb("0f1412"), surface=_rgb("243029"), surface2=_rgb("2f3d36"),
+                      nav=_rgb("141b18"), border=_rgb("3a4a44"), text=_rgb("e9f2ef"),
+                      dim=_rgb("c2d2cc"), accent=_rgb("00a859"), on_accent=_rgb("00150a"),
+                      bad=_rgb("ff4081"), warn=_rgb("ffd149"), chip=_rgb("006f45"),
+                      chip_fg=_rgb("ffffff")),
+    "frost": dict(bg=_rgb("000000"), surface=_rgb("17181c"), surface2=_rgb("1f2126"),
+                  nav=_rgb("050506"), border=_rgb("2b2d33"), text=_rgb("e6f4ff"),
+                  dim=_rgb("9fb6c6"), accent=_rgb("4fc3f7"), on_accent=_rgb("001018"),
+                  bad=_rgb("ff4081"), warn=_rgb("ffd149"), chip=_rgb("005577"),
+                  chip_fg=_rgb("ffffff")),
+}
+PALETTE_ORDER = ("system", "light", "dark", "true-black", "light-plus", "dark-plus", "frost")
+
+
+def palette(name: str) -> dict:
+    """Resolve a palette name ('system' follows the libadwaita color scheme)."""
+    if name == "system" or name not in PALETTES:
+        dark = True
+        try:
+            dark = Adw.StyleManager.get_default().is_dark()
+        except Exception:  # pragma: no cover - no display yet
+            dark = True
+        name = "dark" if dark else "light"
+    return PALETTES[name]
+
+
+def build_css(p: dict) -> str:
+    """Full stylesheet for one palette (Android design language in GTK CSS)."""
+    a = lambda c, x=1.0: _rgba(c, x)  # noqa: E731
+    bg, surf, surf2 = p["bg"], p["surface"], p["surface2"]
+    nav, border, text, dim = p["nav"], p["border"], p["text"], p["dim"]
+    accent, on_accent, bad, warn = p["accent"], p["on_accent"], p["bad"], p["warn"]
+    return f"""
+@define-color rt_bg {a(bg)};
+@define-color rt_surface {a(surf)};
+@define-color rt_accent {a(accent)};
+@define-color rt_bad {a(bad)};
+@define-color rt_warn {a(warn)};
+
+window, .background {{ background-color: {a(bg)}; color: {a(text)}; }}
+
+/* ---- header ------------------------------------------------------------ */
+headerbar, headerbar windowtitle, headerbar .title {{
+  background-color: {a(bg)}; color: {a(text)}; box-shadow: none;
+  border-bottom: 1px solid {a(border, 0.6)}; min-height: 44px;
+}}
+headerbar .title {{ font-size: 12pt; font-weight: 700; opacity: 0.92; }}
+headerbar button {{ color: {a(text)}; background-color: transparent; border: none;
+  border-radius: 999px; padding: 7px; min-width: 34px; min-height: 34px; }}
+headerbar button:hover {{ background-color: {a(text, 0.08)}; }}
+headerbar button:active {{ background-color: {a(text, 0.12)}; }}
+
+/* ---- cards & text ------------------------------------------------------ */
+.rt-card {{ padding: 14px 16px 16px 16px; border-radius: 16px;
+            background-color: {a(surf)}; border: 1px solid {a(border, 0.45)}; }}
+.rt-card.tight {{ padding: 12px 14px 13px 14px; min-height: 60px; }}
+.rt-head {{ font-weight: 700; font-size: 9.5pt; letter-spacing: 1.4px;
+            color: {a(dim, 0.9)}; }}
+.rt-title {{ font-weight: 600; font-size: 11pt; color: {a(text)}; }}
+.rt-num {{ font-family: monospace; font-size: 26px; font-weight: 700;
+           color: {a(text)}; margin-top: 2px; }}
+.rt-num.small {{ font-size: 17px; }}
+.rt-sub {{ color: {a(dim, 0.92)}; font-size: 9.5pt; }}
+.rt-muted {{ color: {a(dim, 0.7)}; }}
+.ok {{ color: {a(accent)}; }}
+.bad {{ color: {a(bad)}; }}
+.rt-section {{ font-size: 9pt; font-weight: 700; color: {a(dim, 0.85)};
+               letter-spacing: 1.2px; margin-top: 10px; }}
+
+/* ---- protection bar ---------------------------------------------------- */
+.rt-bar {{ padding: 11px 16px; border-radius: 14px; font-size: 12pt;
+           font-weight: 700; letter-spacing: 2.2px; }}
+.rt-bar.ok {{ background-color: {a(accent, 0.12)}; color: {a(accent)};
+              border: 1px solid {a(accent, 0.35)}; }}
+.rt-bar.off {{ background-color: {a(bad, 0.10)}; color: {a(bad, 0.9)};
+               border: 1px solid {a(bad, 0.35)}; }}
+/* the right-hand detail is prose, not status — tight tracking keeps
+   "active 12h 3m · user (uid 1000)" on one line inside the 980px bar */
+.rt-bar-info {{ letter-spacing: 0.3px; font-weight: 600; font-size: 11.5pt; }}
+
+/* ---- chips / pills ----------------------------------------------------- */
+.rt-pill {{ padding: 3px 10px; border-radius: 999px; font-size: 8.5pt;
+            font-weight: 700; letter-spacing: 0.4px; }}
+.rt-pill.ok {{ background-color: {a(accent, 0.16)}; color: {a(accent)}; }}
+.rt-pill.bad {{ background-color: {a(bad, 0.16)}; color: {a(bad)}; }}
+.rt-pill.warn {{ background-color: {a(warn, 0.16)}; color: {a(warn)}; }}
+.rt-pill.dim {{ background-color: {a(surf2)}; color: {a(dim)}; }}
+.rt-pill.accent {{ background-color: {a(accent, 0.18)}; color: {a(accent)}; }}
+button.chip, .chip {{ border-radius: 999px; padding: 4px 12px; font-size: 9.5pt;
+                     font-weight: 700; background-color: {a(surf2)};
+                     color: {a(text)}; border: 1px solid {a(border, 0.7)}; }}
+button.chip:checked, button.chip.active {{ background-color: {a(accent, 0.18)};
+                     color: {a(accent)}; border-color: {a(accent, 0.5)}; }}
+button.toggle_chip:checked {{ background-color: {a(accent, 0.18)};
+                     color: {a(accent)}; border-color: {a(accent, 0.5)}; }}
+
+/* ---- rows / lists ------------------------------------------------------ */
+.rt-row {{ padding: 9px 6px; border-radius: 12px; }}
+.rt-row.mini {{ padding: 4px 6px; }}
+.rt-row:hover {{ background-color: {a(text, 0.06)}; }}
+.rt-row:active {{ background-color: {a(text, 0.10)}; }}
+.rt-sep {{ margin: 0; color: {a(border)}; opacity: 0.9; }}
+
+/* ---- buttons (M3 tonal: full-radius container + state layers) ---------- */
+button {{ color: {a(text)}; background-color: {a(surf2)}; border: none;
+  border-radius: 20px; padding: 7px 18px; font-weight: 600; }}
+button:hover {{ background-color: {a(_tint(surf2, 0.10))}; }}
+button:active {{ background-color: {a(_tint(surf2, 0.18))}; }}
+button:focus-visible {{ box-shadow: 0 0 0 2px {a(accent, 0.55)}; }}
+/* M3 text button: no container, primary-coloured label */
+button.flat {{ background-color: transparent; color: {a(accent)}; }}
+button.flat:hover {{ background-color: {a(text, 0.08)}; }}
+button.flat:active {{ background-color: {a(text, 0.12)}; }}
+spinbutton button {{ background-color: transparent; border: none;
+  border-radius: 999px; padding: 4px 6px; }}
+.rt-link {{ font-weight: 700; color: {a(accent)}; }}
+.rt-bigbtn {{ font-family: monospace; font-size: 13pt; font-weight: 700;
+              letter-spacing: 4px; padding: 14px 30px; border-radius: 28px; }}
+.rt-bigbtn.suggested-action {{ background-image: none;
+              background-color: {a(accent)}; color: {a(on_accent)};
+              border: none; }}
+/* STOP and START share one look: without this rule libadwaita paints the
+   destructive state with its own red background, so the button changes
+   appearance (and appears to toggle a border) whenever protection flips. */
+.rt-bigbtn.destructive-action {{ background-image: none;
+              background-color: {a(accent)}; color: {a(on_accent)};
+              border: none; }}
+.rt-bigbtn.destructive-action:hover {{ background-image: none;
+              background-color: {a(accent)}; color: {a(on_accent)};
+              border: none; }}
+button.suggested-action {{ background-image: none; background-color: {a(accent)};
+              color: {a(on_accent)}; border: none; }}
+
+/* ---- controls (M3) ------------------------------------------------------ */
+/* switch: off = outline track + on-surface-variant thumb, on = primary track
+   at 45% with a primary thumb — the Android switch, translated 1:1 */
+switch {{ background-color: {a(border)}; border: none; min-width: 50px;
+          min-height: 30px; border-radius: 999px; }}
+switch:checked {{ background-color: rgb(255,0,0); }}
+switch.on {{ background-color: rgb(0,255,0); }}
+switch.on slider {{ background-color: rgb(0,0,255); }}
+switch slider {{ background-color: {a(dim)}; border: none;
+                 min-width: 24px; min-height: 24px; }}
+switch:checked slider {{ background-color: {a(accent)}; }}
+progressbar trough {{ background-color: {a(surf2)}; border-radius: 999px; }}
+progressbar progress {{ background-color: {a(accent)}; border-radius: 999px; }}
+entry {{ background-color: {a(surf2)}; border: 1px solid {a(border, 0.7)};
+         border-radius: 10px; color: {a(text)}; padding: 7px 12px; }}
+entry:focus {{ border-color: {a(accent, 0.7)};
+               box-shadow: 0 0 0 1px {a(accent, 0.35)}; }}
+dropdown, button.combo {{ background-color: {a(surf2)};
+         border: 1px solid {a(border, 0.7)}; border-radius: 10px;
+         color: {a(text)}; }}
+dropdown:hover, button.combo:hover {{ background-color: {a(_tint(surf2, 0.10))}; }}
+spinbutton {{ background-color: {a(surf2)}; border: 1px solid {a(border, 0.7)};
+              border-radius: 10px; }}
+scale trough {{ background-color: {a(surf2)}; border-radius: 999px; }}
+scale highlight {{ background-color: {a(accent)}; }}
+scale slider {{ background-color: {a(accent)}; border: none;
+                min-width: 16px; min-height: 16px; }}
+
+/* scrollbars: thin overlay thumb that only shows while scrolling */
+scrollbar {{ background: transparent; }}
+/* NB: `border: none` on this node makes GTK report a negative minimum size
+   for every scrollbar slider ("GtkGizmo (slider) reported min width -8"). */
+scrollbar slider {{ background-color: {a(text, 0.25)}; border-radius: 999px; }}
+scrollbar slider:hover {{ background-color: {a(text, 0.45)}; }}
+scrollbar.minimal, scrollbar.overlay.indicator {{ background: transparent; }}
+scrollbar.overlay.indicator slider {{ opacity: 0.0; }}
+scrollbar.overlay.indicator slider:hover,
+scrollbar.overlay.indicator slider:active {{ opacity: 1.0; }}
+
+/* ---- bottom navigation (Android BottomNavigationView) ------------------ */
+.rt-navbar {{ background-color: {a(nav)}; border-top: 1px solid {a(border, 0.7)};
+              padding: 6px 10px; }}
+.rt-tab {{ background-color: transparent; border: none; border-radius: 14px;
+           padding: 6px 14px 5px 14px; color: {a(dim)}; }}
+.rt-tab:hover {{ background-color: {a(text, 0.07)}; }}
+.rt-tab:checked, .rt-tab.active {{ background-color: {a(accent, 0.16)};
+           color: {a(accent)}; }}
+.rt-tab:checked label, .rt-tab.active label {{ color: {a(accent)}; font-weight: 700; }}
+.rt-tab label {{ font-size: 8.5pt; font-weight: 600; letter-spacing: 0.3px; }}
+
+/* ---- configure hub cards ----------------------------------------------- */
+.rt-cfg {{ padding: 13px 14px; border-radius: 14px; background-color: {a(surf)};
+           border: 1px solid {a(border, 0.5)}; }}
+.rt-cfg:hover {{ background-color: {a(text, 0.06)}; }}
+.rt-cfg:active {{ background-color: {a(text, 0.10)}; }}
+.rt-cfg-ico {{ min-width: 40px; min-height: 40px; border-radius: 999px;
+               background-color: {a(accent, 0.16)}; color: {a(accent)}; }}
+
+/* ---- dock / cluster ---------------------------------------------------- */
+.rt-dock {{ padding: 10px 18px; border-top: 1px solid {a(border, 0.7)};
+            background-color: {a(nav)}; }}
+.rt-side-btn {{ min-width: 52px; min-height: 52px; border-radius: 16px;
+                background-color: {a(surf)}; border: 1px solid {a(border, 0.6)};
+                color: {a(text)}; }}
+.rt-side-btn:hover {{ background-color: {a(surf2)}; }}
+.rt-ring {{ border-radius: 30px; padding: 3px; border: 2px solid {a(accent, 0.9)}; }}
+.rt-ring.g1 {{ border-color: {a(accent)}; }}
+.rt-ring.g2 {{ border-color: {a(_mix(accent))}; }}
+.rt-ring.g3 {{ border-color: {a(_mix2(accent))}; }}
+
+/* ---- 24 h heatmap (home) ------------------------------------------------ */
+.rt-heat {{ min-height: 52px; }}
+.rt-heat-fill {{ background-color: {a(accent, 0.55)}; border-radius: 3px 3px 0 0; min-height: 4px; }}
+.rt-heat-fill.low {{ background-color: {a(accent, 0.28)}; }}
+.rt-heat-block {{ background-color: {a(bad, 0.92)}; border-radius: 0 0 3px 3px; min-height: 3px; }}
+.rt-heat-empty {{ background-color: {a(border, 0.55)}; border-radius: 3px; min-height: 3px; }}
+.rt-heat-cell {{ padding: 0; }}
+
+/* ---- capture marker (debug builds only) -------------------------------- */
+.mk {{ opacity: 1.0; }}
+.mk-home {{ background-color: #ff0000; }}
+.mk-stats {{ background-color: #00ff00; }}
+.mk-logs {{ background-color: #0000ff; }}
+.mk-configure {{ background-color: #ffff00; }}
+.mk-about {{ background-color: #ff00ff; }}
+.mk-firewall {{ background-color: #00ffff; }}
+.mk-dns {{ background-color: #ff8000; }}
+.mk-proxy {{ background-color: #8000ff; }}
+
+/* ---- surfaces: menus, popovers, dialogs, tooltips (M3) ------------------ */
+popover > contents {{ background-color: {a(surf2)};
+  border: 1px solid {a(border, 0.5)}; border-radius: 12px; padding: 6px; }}
+popover.background > contents {{ background-color: {a(surf2)}; }}
+menu {{ background-color: transparent; }}
+menuitem {{ border-radius: 8px; padding: 6px 14px; }}
+menuitem:hover, menuitem:selected {{ background-color: {a(text, 0.08)}; }}
+tooltip {{ background-color: {a(text)}; color: {a(bg)}; border-radius: 6px;
+  padding: 5px 9px; }}
+tooltip label {{ color: {a(bg)}; }}
+toast {{ background-color: {a(surf2)}; color: {a(text)};
+  border: 1px solid {a(border, 0.5)}; border-radius: 12px; }}
+
+/* ---- misc -------------------------------------------------------------- */
+.rt-chart-rest {{ background-color: {a(surf2)}; border-radius: 3px; min-width: 4px; }}
+.rt-chart-blocked {{ background-color: {a(bad)}; border-radius: 3px; min-width: 4px; }}
+.rt-brand {{ font-weight: 800; letter-spacing: 1.6px; }}
+.rt-dim {{ opacity: 0.35; }}
+toast {{ background-color: {a(surf2)}; color: {a(text)}; }}
 """
 
+
+def _mix(c: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Dimmed partner used by the START ring animation (bright → dim → dimmer)."""
+    return (int(c[0] * 0.58), int(c[1] * 0.58), int(c[2] * 0.58))
+
+
+def _mix2(c: tuple[int, int, int]) -> tuple[int, int, int]:
+    return (int(c[0] * 0.30), int(c[1] * 0.30), int(c[2] * 0.30))
+
+
+CSS = build_css(PALETTES["dark"])
 
 # --------------------------------------------------------------------------- #
 # small helpers
@@ -151,6 +405,29 @@ def fmt_time(ts) -> str:
         return "--:--:--"
 
 
+def brand_icon_file() -> str | None:
+    """Locate the app logo (source checkout, installed package, hicolor)."""
+    base = Path(__file__).resolve().parent.parent
+    for candidate in (base / "rethinkd" / "ui" / "icon.svg",
+                      Path("/usr/share/icons/hicolor/scalable/apps/rethink-root.svg")):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+# GTK CSS silently ignores ``line-height`` (it parses but never applies), so
+# prose gets its leading from Pango instead: an absolute line height in
+# Pango units (1024ths of a pixel).  Values are ~1.55× the font pixel size,
+# which is the Android/Material leading for the same type scale.
+LINE_PX = {"rt-sub": 20, "rt-head": 21, "rt-title": 23, "rt-section": 21}
+
+
+def set_line_height(widget: Gtk.Label, px: int) -> None:
+    attrs = Pango.AttrList()
+    attrs.insert(Pango.attr_line_height_new_absolute(int(px) * Pango.SCALE))
+    widget.set_attributes(attrs)
+
+
 def label(text, css=("",), xalign=0, wrap=False) -> Gtk.Label:
     widget = Gtk.Label(label=str(text), xalign=xalign, selectable=False)
     for cls in css:
@@ -159,6 +436,9 @@ def label(text, css=("",), xalign=0, wrap=False) -> Gtk.Label:
     if "rt-pill" in css:
         widget.set_halign(Gtk.Align.START)
         widget.set_valign(Gtk.Align.CENTER)
+    line_px = next((LINE_PX[c] for c in css if c in LINE_PX), None)
+    if line_px is not None:
+        set_line_height(widget, line_px)
     if wrap:
         widget.set_wrap(True)
         widget.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
@@ -191,6 +471,36 @@ def chip(text, css="dim") -> Gtk.Label:
     return widget
 
 
+CC_NAMES = {
+    "US": "United States", "CN": "China", "GB": "United Kingdom", "RU": "Russia",
+    "DE": "Germany", "FR": "France", "JP": "Japan", "KR": "South Korea",
+    "IN": "India", "BR": "Brazil", "CA": "Canada", "AU": "Australia",
+    "NL": "Netherlands", "SE": "Sweden", "NO": "Norway", "DK": "Denmark",
+    "FI": "Finland", "PL": "Poland", "ES": "Spain", "IT": "Italy",
+    "CH": "Switzerland", "AT": "Austria", "BE": "Belgium", "IE": "Ireland",
+    "SG": "Singapore", "HK": "Hong Kong", "TW": "Taiwan", "IL": "Israel",
+    "TR": "Turkey", "MX": "Mexico", "AR": "Argentina", "CL": "Chile",
+    "ZA": "South Africa", "NZ": "New Zealand", "UA": "Ukraine",
+    "CZ": "Czechia", "RO": "Romania", "PT": "Portugal", "GR": "Greece",
+    "TH": "Thailand", "VN": "Vietnam", "ID": "Indonesia", "MY": "Malaysia",
+    "PH": "Philippines", "PK": "Pakistan", "BD": "Bangladesh", "NG": "Nigeria",
+    "EG": "Egypt", "SA": "Saudi Arabia", "AE": "UAE", "CO": "Colombia",
+    "PE": "Peru", "HU": "Hungary", "BG": "Bulgaria", "SK": "Slovakia",
+    "RS": "Serbia", "HR": "Croatia", "LT": "Lithuania", "LV": "Latvia",
+    "EE": "Estonia", "IS": "Iceland", "LU": "Luxembourg", "BY": "Belarus",
+    "KZ": "Kazakhstan", "IR": "Iran", "IQ": "Iraq", "KE": "Kenya",
+    "MA": "Morocco", "DZ": "Algeria", "GH": "Ghana",
+}
+
+
+def flag(cc: str) -> str:
+    """Regional-indicator flag emoji for an ISO-3166 alpha-2 code ('' if unknown)."""
+    code = (cc or "").strip().upper()
+    if len(code) != 2 or not code.isalpha():
+        return ""
+    return "".join(chr(0x1F1E6 + ord(ch) - 65) for ch in code)
+
+
 def linked(*buttons: Gtk.Widget) -> Gtk.Box:
     box = Gtk.Box(spacing=0)
     box.add_css_class("linked")
@@ -203,6 +513,37 @@ def toggle_chip(text: str, active=False) -> Gtk.ToggleButton:
     btn = Gtk.ToggleButton(label=text)
     btn.set_active(active)
     return btn
+
+
+CONTENT_WIDTH = 980
+
+
+def scroll_page(child: Gtk.Widget, width: int = CONTENT_WIDTH) -> Gtk.Widget:
+    """Centered max-width content column (the Android 720dp layout) in a scroller.
+
+    GTK CSS has no ``max-width``, so the column is capped in code: the child is
+    asked for ``min(width, viewport - inset)`` every time the viewport changes.
+    Without that cap a fixed ``width_request`` overflows a narrow viewport and
+    pops a horizontal scrollbar on every page.
+    """
+    child.set_halign(Gtk.Align.CENTER)
+    scroller = Gtk.ScrolledWindow(vexpand=True,
+                                  hscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+    scroller.set_child(child)
+
+    def fit(*_a) -> None:
+        available = scroller.get_hadjustment().get_page_size()
+        margins = child.get_margin_start() + child.get_margin_end()
+        if available > 1:
+            cap = min(width - margins, available - margins - 4)
+            child.set_size_request(max(240, int(cap)), -1)
+        elif width:
+            child.set_size_request(width, -1)
+
+    scroller.get_hadjustment().connect("notify::page-size", fit)
+    scroller.connect("realize", lambda *_a: GLib.idle_add(fit))
+    fit()
+    return scroller
 
 
 def card(title: str, subtitle: str | None = None, extra: Gtk.Widget | None = None,
@@ -240,7 +581,7 @@ def row_widget(title, subtitle=None, suffix: Gtk.Widget | None = None,
     if prefix is not None:
         prefix.set_valign(Gtk.Align.CENTER)
         box.append(prefix)
-    texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
     texts.set_hexpand(True)
     title_lbl = label(title, ("rt-title",))
     title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
@@ -254,6 +595,15 @@ def row_widget(title, subtitle=None, suffix: Gtk.Widget | None = None,
         suffix.set_valign(Gtk.Align.CENTER)
         box.append(suffix)
     return box
+
+
+def _set_header(card_widget: Gtk.Widget, text: str) -> None:
+    """Rewrite the title label of a card() widget."""
+    child = card_widget.get_first_child()
+    while child is not None and not isinstance(child, Gtk.Label):
+        child = child.get_next_sibling()
+    if child is not None:
+        child.set_text(text)
 
 
 def sep() -> Gtk.Separator:
@@ -285,6 +635,41 @@ def add_rows(container: Gtk.Box, rows: list[Gtk.Widget]) -> None:
         if i:
             container.append(sep())
         container.append(widget)
+
+
+def audit_labels(root: Gtk.Widget) -> list[str]:
+    """Return prose labels whose text does not fit their allocation.
+
+    Ellipsizing long data values (domains, URLs, ``rt-num`` counters) is a
+    deliberate design choice; a multi-word UI copy string that gets cut off is
+    a layout bug, so only those are reported.  Used by ``--selftest``.
+    """
+    out: list[str] = []
+
+    def walk(widget: Gtk.Widget) -> None:
+        if isinstance(widget, Gtk.Label):
+            # ``get_width()`` is the widget's real allocation and reads 0 for
+            # a label that has just been (re)built and not laid out yet;
+            # ``get_allocation()`` still reports a stale size for those
+            width = widget.get_width()
+            if (width > 1 and not widget.get_wrap()
+                    and not widget.has_css_class("rt-num")):
+                lay = widget.get_layout()
+                if lay is not None:
+                    natural = lay.copy()
+                    natural.set_ellipsize(Pango.EllipsizeMode.NONE)
+                    natural.set_width(-1)
+                    text_w, _height = natural.get_pixel_size()
+                    text = widget.get_text() or ""
+                    if text_w > width + 2 and " " in text:
+                        out.append(f"{text[:32]!r} {text_w}>{width}")
+        child = widget.get_first_child()
+        while child is not None:
+            walk(child)
+            child = child.get_next_sibling()
+
+    walk(root)
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -330,6 +715,9 @@ class Page:
     def build(self) -> Gtk.Widget:  # pragma: no cover - abstract
         raise NotImplementedError
 
+    def _scroll(self, child: Gtk.Widget) -> Gtk.Widget:
+        return scroll_page(child)
+
     def load(self) -> None:  # pragma: no cover - optional
         pass
 
@@ -361,6 +749,7 @@ class HomePage(Page):
         self.bar_status = label("CHECKING…", ())
         self.bar_status.set_valign(Gtk.Align.CENTER)
         self.bar_info = label("", ())
+        self.bar_info.add_css_class("rt-bar-info")
         self.bar_info.set_xalign(1)
         self.bar_info.set_valign(Gtk.Align.CENTER)
         self.bar_info.set_opacity(0.85)
@@ -371,6 +760,32 @@ class HomePage(Page):
         self.bar.append(spacer)
         self.bar.append(self.bar_info)
         root.append(self.bar)
+
+        # dimmable deck (Android dims everything below the bar when stopped)
+        self.grid = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        # 24 h heatmap --------------------------------------------------------
+        self.heat_card, heat_body = card("QUERIES · LAST 24 HOURS", extra=self._pill("hourly"))
+        self.heat_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.heat_strip.add_css_class("rt-heat")
+        self.heat_strip.set_hexpand(True)
+        heat_body.append(self.heat_strip)
+        foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        foot.append(label("24 h ago", ("rt-sub",)))
+        self.heat_peak = label("peak —", ("rt-sub",))
+        heat_peak_box = Gtk.Box(spacing=8)
+        heat_peak_box.set_hexpand(True)
+        heat_peak_box.set_halign(Gtk.Align.CENTER)
+        heat_peak_box.append(self.heat_peak)
+        foot.append(heat_peak_box)
+        now_l = label("now", ("rt-sub",))
+        now_l.set_xalign(1.0)
+        foot.append(now_l)
+        heat_body.append(foot)
+        self.heat_empty = label("no queries in the last 24 hours", ("rt-sub",))
+        heat_body.append(self.heat_empty)
+        self.heat_empty.set_visible(False)
+        self.grid.append(self.heat_card)
 
         # row 1: DNS + last hour ------------------------------------------
         row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
@@ -408,7 +823,7 @@ class HomePage(Page):
         self.hour_card.append(self._open("Statistics", "stats"))
         row1.append(self.hour_card)
         self.hour_card.set_hexpand(True)
-        root.append(row1)
+        self.grid.append(row1)
 
         # row 2: firewall + proxy -----------------------------------------
         row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
@@ -445,7 +860,7 @@ class HomePage(Page):
         self.proxy_card.append(self._open("Proxy settings", "proxy"))
         row2.append(self.proxy_card)
         self.proxy_card.set_hexpand(True)
-        root.append(row2)
+        self.grid.append(row2)
 
         # row 3: apps + activity ------------------------------------------
         row3 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
@@ -468,7 +883,8 @@ class HomePage(Page):
         self.act_card.append(self._open("Open logs", "logs"))
         row3.append(self.act_card)
         self.act_card.set_hexpand(True)
-        root.append(row3)
+        self.grid.append(row3)
+        root.append(self.grid)
 
         # dock --------------------------------------------------------------
         dock = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -477,8 +893,14 @@ class HomePage(Page):
         self.start_stop.add_css_class("rt-bigbtn")
         self.start_stop.add_css_class("suggested-action")
         self.start_stop.connect("clicked", self._on_start_stop)
-        dock.append(self.start_stop)
+        self.ring = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.ring.add_css_class("rt-ring")
+        self.ring.set_hexpand(True)
+        self.ring.append(self.start_stop)
+        dock.append(self.ring)
         self.start_stop.set_hexpand(True)
+        self._ring_id: int | None = None
+        self._ring_stage = 2
         self.pause_btn = Gtk.Button(icon_name="media-playback-pause-symbolic",
                                     tooltip_text="Pause protection for a while")
         self.pause_btn.add_css_class("pill")
@@ -499,11 +921,6 @@ class HomePage(Page):
         return shell
 
     # -- builders ----------------------------------------------------------
-    def _scroll(self, child: Gtk.Widget) -> Gtk.Widget:
-        scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
-        scroller.set_child(child)
-        return scroller
-
     def _pill(self, text="—") -> Gtk.Label:
         return chip(text, "dim")
 
@@ -539,11 +956,11 @@ class HomePage(Page):
         self.bar.add_css_class("ok" if protected else "off")
         self.bar.remove_css_class("off" if protected else "ok")
         self.bar_status.set_text("PROTECTED · FILTERING" if protected else "STOPPED · NO FILTERING")
-        info = f"active {fmt_duration(st.get('uptime_s'))}"
+        info = (f"active {fmt_duration(st.get('uptime_s'))}" if protected else "filtering off")
         if st.get("running_as"):
             info += f" · {st['running_as']}"
-        if st.get("host", {}).get("os"):
-            info += f" · {st['host']['os']}"
+        # the distro name lives in About — the bar keeps uptime + identity so
+        # it never ellipsizes
         self.bar_info.set_text(info)
 
         queries = dns.get("queries", 0)
@@ -586,9 +1003,43 @@ class HomePage(Page):
         self.proxy_sync = False
 
         self.start_stop.set_label("STOP" if protected else "START")
-        self.start_stop.get_style_context().remove_class("suggested-action")
-        self.start_stop.get_style_context().remove_class("destructive-action")
-        self.start_stop.add_css_class("destructive-action" if protected else "suggested-action")
+        want = "destructive-action" if protected else "suggested-action"
+        # only touch the style context when the state actually flips —
+        # re-adding the classes on every 3s poll makes the button repaint
+        for cls in ("suggested-action", "destructive-action"):
+            if cls != want and cls in self.start_stop.get_css_classes():
+                self.start_stop.remove_css_class(cls)
+        if want not in self.start_stop.get_css_classes():
+            self.start_stop.add_css_class(want)
+
+        # Android: deck dims to 35 % while protection is off.  The ring only
+        # spins while a start/stop request is in flight — a constantly
+        # animating border reads as a flickering button.
+        if protected:
+            self.grid.remove_css_class("rt-dim")
+        else:
+            self.grid.add_css_class("rt-dim")
+        self._set_ring(not self.start_stop.get_sensitive())
+
+    # -- start ring --------------------------------------------------------
+    def _set_ring(self, active: bool) -> None:
+        if active and self._ring_id is None:
+            self._ring_id = GLib.timeout_add(170, self._ring_tick)
+        elif not active and self._ring_id is not None:
+            GLib.source_remove(self._ring_id)
+            self._ring_id = None
+            self._ring_stage = 2
+            for i in (1, 2, 3):
+                self.ring.remove_css_class(f"g{i}")
+
+    def _ring_tick(self) -> bool:
+        if self._ring_id is None:
+            return False
+        self._ring_stage = (self._ring_stage % 3) + 1
+        for i in (1, 2, 3):
+            self.ring.remove_css_class(f"g{i}")
+        self.ring.add_css_class(f"g{self._ring_stage}")
+        return True
 
     def _set_pill(self, card_widget: Gtk.Box, text: str, css: str) -> None:
         head = card_widget.get_first_child()
@@ -657,7 +1108,55 @@ class HomePage(Page):
                 suffix=chip("block" if action == "block" else "allow",
                             "bad" if action == "block" else "ok")))
 
+    def _paint_heatmap(self, data: dict) -> None:
+        hourly = list(data.get("hourly") or [])
+        peak = max([int(h.get("total") or 0) for h in hourly] or [0])
+        total_all = sum(int(h.get("total") or 0) for h in hourly)
+        blocked_all = sum(int(h.get("blocked") or 0) for h in hourly)
+        clear(self.heat_strip)
+        for slot in hourly:
+            total = int(slot.get("total") or 0)
+            blocked = int(slot.get("blocked") or 0)
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            cell.set_hexpand(True)
+            cell.set_valign(Gtk.Align.END)
+            cell.set_size_request(-1, 54)
+            cell.add_css_class("rt-heat-cell")
+            when = time.strftime("%H:00", time.localtime(int(slot.get("t") or 0)))
+            cell.set_tooltip_text(f"{when} · {fmt_num(total)} queries · {fmt_num(blocked)} blocked")
+            filler = Gtk.Box()
+            filler.set_vexpand(True)
+            cell.append(filler)
+            if total and peak:
+                px = max(4, int(round(46 * total / peak)))
+                blk = int(round(px * blocked / total)) if total else 0
+                allow = max(0, px - blk)
+                if allow:
+                    bar = Gtk.Box()
+                    bar.set_size_request(-1, allow)
+                    bar.add_css_class("rt-heat-fill")
+                    if total / peak < 0.15:
+                        bar.add_css_class("low")
+                    cell.append(bar)
+                if blk:
+                    bar = Gtk.Box()
+                    bar.set_size_request(-1, blk)
+                    bar.add_css_class("rt-heat-block")
+                    cell.append(bar)
+            else:
+                bar = Gtk.Box()
+                bar.set_size_request(-1, 3)
+                bar.add_css_class("rt-heat-empty")
+                cell.append(bar)
+            self.heat_strip.append(cell)
+        self.heat_peak.set_text(f"peak {fmt_num(peak)}/h · {fmt_num(total_all)} queries · "
+                                f"{fmt_num(blocked_all)} blocked")
+        self.heat_empty.set_visible(not hourly or total_all == 0)
+        if hourly and total_all:
+            self._set_pill(self.heat_card, f"{fmt_num(blocked_all)} blocked", "dim")
+
     def _loaded_stats(self, data: dict) -> None:
+        self._paint_heatmap(data)
         top = list(data.get("top_blocked") or [])
         if top:
             self.hour_top.set_text(f"top blocked {top[0].get('domain')} · {fmt_num(top[0].get('count'))}")
@@ -669,16 +1168,19 @@ class HomePage(Page):
         st = self.win.status or {}
         target = not bool(st.get("protected"))
         self.start_stop.set_sensitive(False)
+        self._set_ring(True)
 
         def done(_data) -> None:
             self.start_stop.set_sensitive(True)
             self.win.toast("Protection started" if target else "Protection stopped")
             self.win.poll(force=True)
             self.win.refresh_all()
+            self._paint_status()
 
         def failed(message: str) -> None:
             self.start_stop.set_sensitive(True)
             self.win.toast(message)
+            self._paint_status()
 
         api("POST", "/api/protected", {"on": target}, ok=done, err=failed)
 
@@ -902,10 +1404,7 @@ class FirewallPage(Page):
         tail.append(info)
         tail.append(switch)
         box.append(tail)
-        holder = Gtk.Box()
-        holder.add_css_class("rt-row")
-        holder.append(box)
-        return holder
+        return box
 
     # -- actions -----------------------------------------------------------
     def _rescan(self, *_a) -> None:
@@ -1062,6 +1561,10 @@ class FirewallPage(Page):
 # --------------------------------------------------------------------------- #
 UPSTREAMS = ("system", "doh", "dot", "plain")
 UPSTREAM_LABELS = ("System DNS", "DNS over HTTPS", "DNS over TLS", "Plain (UDP/TCP)")
+BLOCK_MODES = ("sinkhole", "nxdomain", "servfail", "refused")
+BLOCK_MODE_LABELS = ("Sinkhole — 0.0.0.0", "NXDOMAIN", "SERVFAIL", "REFUSED")
+MODES = ("both", "dns", "firewall")
+MODE_LABELS = ("DNS + Firewall", "DNS only", "Firewall only")
 
 
 class DnsPage(Page):
@@ -1103,6 +1606,24 @@ class DnsPage(Page):
         hijack_row.append(self.hijack)
         ubody.append(hijack_row)
         root.append(ucard)
+
+        # blocked answer ----------------------------------------------------
+        mcard, mbody = card("BLOCKED ANSWER")
+        mode_row = Gtk.Box(spacing=10)
+        mode_lbl = label("Reply sent for every blocked domain", ("rt-sub",))
+        mode_lbl.set_hexpand(True)
+        mode_lbl.set_valign(Gtk.Align.CENTER)
+        self.block_sync = False
+        self.block_dd = Gtk.DropDown.new_from_strings(list(BLOCK_MODE_LABELS))
+        self.block_dd.set_valign(Gtk.Align.CENTER)
+        self.block_dd.connect("notify::selected", self._on_block_mode)
+        mode_row.append(mode_lbl)
+        mode_row.append(self.block_dd)
+        mbody.append(mode_row)
+        mbody.append(label(
+            "sinkhole answers 0.0.0.0 · nxdomain says the name does not exist · "
+            "servfail / refused hide the block entirely", ("rt-sub",)))
+        root.append(mcard)
 
         # domain rules -----------------------------------------------------
         entry_row = Gtk.Box(spacing=8)
@@ -1173,11 +1694,6 @@ class DnsPage(Page):
         root.append(tcard)
         return self._scroll(root)
 
-    def _scroll(self, child: Gtk.Widget) -> Gtk.Widget:
-        scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
-        scroller.set_child(child)
-        return scroller
-
     # -- load --------------------------------------------------------------
     def load(self) -> None:
         self.get("/api/dns", ok=self._loaded_dns)
@@ -1193,6 +1709,11 @@ class DnsPage(Page):
         self.hijack_sync = True
         self.hijack.set_active(bool(data.get("hijack")))
         self.hijack_sync = False
+        mode = str(data.get("block_mode") or "sinkhole")
+        if mode in BLOCK_MODES:
+            self.block_sync = True
+            self.block_dd.set_selected(BLOCK_MODES.index(mode))
+            self.block_sync = False
         self.listen_lbl.set_text(f"listening {data.get('listen') or '—'} · "
                                  f"{fmt_num(data.get('queries', 0))} queries · "
                                  f"{fmt_num(data.get('blocked', 0))} blocked")
@@ -1295,6 +1816,14 @@ class DnsPage(Page):
                                  switch.set_active(not target),
                                  setattr(self, "hijack_sync", False)))
 
+    def _on_block_mode(self, dd, _prop) -> None:
+        if getattr(self, "block_sync", False):
+            return
+        mode = BLOCK_MODES[int(dd.get_selected() or 0)]
+        self.post("/api/dns/blockmode", {"mode": mode},
+                  ok=lambda _d: (self.win.toast(f"Blocked answers: {mode}"), self.load()),
+                  err=lambda e: (self._fail(e), self.load()))
+
     def _add_domain(self, action: str) -> None:
         domain = self.domain.get_text().strip().lower().lstrip(".")
         if not domain:
@@ -1391,6 +1920,9 @@ class LogsPage(Page):
         self.search.set_hexpand(True)
         self.search.connect("search-changed", self._on_search)
         top.append(self.search)
+        self.export_btn = Gtk.Button(label="Export CSV")
+        self.export_btn.connect("clicked", self._export_csv)
+        top.append(self.export_btn)
         self.clear_btn = Gtk.Button(label="Clear DNS log")
         self.clear_btn.connect("clicked", self._clear_log)
         top.append(self.clear_btn)
@@ -1450,7 +1982,9 @@ class LogsPage(Page):
         return root
 
     def _on_tab(self, *_a) -> None:
-        self.clear_btn.set_sensitive(self.stack.get_visible_child_name() == "dns")
+        on_dns = self.stack.get_visible_child_name() == "dns"
+        self.clear_btn.set_sensitive(on_dns)
+        self.export_btn.set_sensitive(on_dns)
 
     def _on_search(self, *_a) -> None:
         self.query = self.search.get_text().strip().lower()
@@ -1461,24 +1995,30 @@ class LogsPage(Page):
         self.get("/api/dns", ok=self._loaded_dns)
         self.get("/api/activity?limit=200", ok=self._loaded_activity)
 
-    def _loaded_dns(self, data: dict) -> None:
-        self.data = dict(data)
-        entries = list(data.get("log") or [])
-        filter_key = self.dns_filter
-        clear(self.dns_list)
-        shown = 0
-        for entry in entries:
+    def _filtered_dns(self) -> list[dict]:
+        """DNS log rows matching the current filter + search, capped at 200."""
+        out: list[dict] = []
+        for entry in list(getattr(self, "data", {}).get("log") or []):
             blocked = bool(entry.get("blocked"))
-            if filter_key == "blocked" and not blocked:
+            if self.dns_filter == "blocked" and not blocked:
                 continue
-            if filter_key == "allowed" and blocked:
+            if self.dns_filter == "allowed" and blocked:
                 continue
             if self.query and self.query not in str(entry.get("name") or "").lower() \
                     and self.query not in str(entry.get("reason") or "").lower():
                 continue
-            shown += 1
-            if shown > 200:
+            out.append(entry)
+            if len(out) >= 200:
                 break
+        return out
+
+    def _loaded_dns(self, data: dict) -> None:
+        self.data = dict(data)
+        clear(self.dns_list)
+        shown = 0
+        for entry in self._filtered_dns():
+            shown += 1
+            blocked = bool(entry.get("blocked"))
             action = "block" if not blocked else "allow"
             btn = Gtk.Button(label=action)
             btn.add_css_class("flat")
@@ -1497,6 +2037,43 @@ class LogsPage(Page):
             empty = label("No queries match this filter", ("rt-sub",))
             empty.set_margin_top(16)
             self.dns_list.append(empty)
+
+    def _export_csv(self, *_a) -> None:
+        rows = self._filtered_dns()
+        if not rows:
+            self.win.toast("No DNS log rows to export")
+            return
+        if not hasattr(Gtk, "FileDialog"):
+            self.win.toast("GTK 4.10+ is required for file dialogs")
+            return
+        dialog = Gtk.FileDialog(title=f"Export {len(rows)} DNS log rows")
+        dialog.set_initial_name(f"rethink-dns-log-{datetime.now():%Y%m%d-%H%M%S}.csv")
+        dialog.save(self.win, None, lambda d, r, rows=rows: self._export_csv_done(d, r, rows))
+
+    def _export_csv_done(self, dialog, result, rows: list[dict]) -> None:
+        try:
+            gfile = dialog.save_finish(result)
+        except GLib.Error:
+            return
+        path = gfile.get_path() if gfile else None
+        if not path:
+            return
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as fh:
+                writer = csv.writer(fh)
+                writer.writerow(["time", "domain", "type", "verdict", "reason", "client"])
+                for entry in rows:
+                    writer.writerow([
+                        fmt_time(entry.get("t")),
+                        entry.get("name") or "",
+                        entry.get("type") or "A",
+                        "blocked" if entry.get("blocked") else "allowed",
+                        entry.get("reason") or "",
+                        entry.get("client") or "",
+                    ])
+            self.win.toast(f"Exported {len(rows)} rows to {path}")
+        except OSError as exc:
+            self._fail(f"Export failed: {exc}")
 
     def _loaded_activity(self, data: dict) -> None:
         self.activity = list(data.get("events") or [])
@@ -1606,32 +2183,82 @@ class StatsPage(Page):
         self.tile_top.set_hexpand(True)
         root.append(tiles)
 
-        chart_card, chart_body = card("QUERIES PER MINUTE — LAST HOUR")
+        # -- world map (Android Stats tab) ---------------------------------
+        self.map_card, map_body = card("CONTACTED COUNTRIES")
+        self.map_status = chip("geoip idle", "dim")
+        self.map_card.get_first_child().append(self.map_status)
+        self.map_pic = Gtk.Picture()
+        self.map_pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+        self.map_pic.set_hexpand(True)
+        self.map_pic.set_size_request(-1, 330)
+        self.map_pic.set_can_target(False)
+        self.map_placeholder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.map_placeholder.set_valign(Gtk.Align.CENTER)
+        self.map_placeholder.set_halign(Gtk.Align.CENTER)
+        self.map_placeholder.append(
+            label("No GeoIP database yet — download it once to see the "
+                  "countries and providers you contact.", ("rt-sub",)))
+        self.map_placeholder.set_visible(False)
+        self.geo_btn = Gtk.Button(label="Download GeoIP database")
+        self.geo_btn.add_css_class("suggested-action")
+        self.geo_btn.set_halign(Gtk.Align.CENTER)
+        self.geo_btn.connect("clicked", self._on_geo_refresh)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        left.set_hexpand(True)
+        left.append(self.map_pic)
+        left.append(self.map_placeholder)
+        left.append(self.geo_btn)
+        self.countries_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        right.set_size_request(340, -1)
+        right.append(label("TOP COUNTRIES", ("rt-section",)))
+        right.append(self.countries_box)
+        side = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        side.append(left)
+        side.append(right)
+        map_body.append(side)
+        root.append(self.map_card)
+
+        # -- chart ----------------------------------------------------------
+        head_right = Gtk.Box(spacing=14)
+        head_right.set_valign(Gtk.Align.CENTER)
+        range_box = Gtk.Box(spacing=6)
+        self.range_chips: dict[str, Gtk.ToggleButton] = {}
+        for key, text in (("1h", "1 hour"), ("24h", "24 hours")):
+            btn = toggle_chip(text, active=(key == "1h"))
+            btn.connect("toggled", self._on_range, key)
+            self.range_chips[key] = btn
+            range_box.append(btn)
+        head_right.append(range_box)
         self.legend = Gtk.Box(spacing=8)
         self.legend.append(chip("remaining", "dim"))
         self.legend.append(chip("blocked", "bad"))
-        chart_card.get_first_child().append(self.legend)
+        head_right.append(self.legend)
+        chart_card, chart_body = card("QUERIES PER MINUTE — LAST HOUR",
+                                      extra=head_right)
+        self.chart_title = chart_card.get_first_child()
         self.chart_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.chart_bars = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3,
                                   valign=Gtk.Align.END)
         self.chart_bars.set_size_request(-1, 190)
         self.chart_axis = Gtk.Box(spacing=10)
-        left = label("60 minutes ago", ("rt-sub",))
+        self.axis_from = label("60 minutes ago", ("rt-sub",))
         self.chart_peak = label("", ("rt-sub",))
         self.chart_peak.set_xalign(1)
-        now = label("now", ("rt-sub",))
-        self.chart_axis.append(left)
+        self.axis_to = label("now", ("rt-sub",))
+        self.chart_axis.append(self.axis_from)
         mid = Gtk.Box()
         mid.set_hexpand(True)
         self.chart_axis.append(mid)
         self.chart_axis.append(self.chart_peak)
-        self.chart_axis.append(now)
+        self.chart_axis.append(self.axis_to)
         self.chart_box.append(self.chart_bars)
         self.chart_box.append(self.chart_axis)
         chart_body.append(self.chart_box)
         self.chart_empty = label("No queries in this window yet.", ("rt-sub",))
         chart_body.append(self.chart_empty)
         root.append(chart_card)
+
         cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         top_card, top_body = card("MOST BLOCKED DOMAINS")
         self.top_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -1646,27 +2273,64 @@ class StatsPage(Page):
         type_card.set_hexpand(True)
         root.append(cols)
 
+        prov_card, prov_body = card("CONTACTED PROVIDERS (ASN)")
+        self.prov_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        prov_body.append(self.prov_box)
+        root.append(prov_card)
+
         self.series: list[dict] = []
+        self.hourly: list[dict] = []
         self.top_blocked: list[dict] = []
         self.by_type: dict = {}
-        scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
-        scroller.set_child(root)
-        return scroller
+        self.range = "1h"
+        self._map_key = None
+        return self._scroll(root)
 
+    # -- range switch ------------------------------------------------------
+    def _on_range(self, btn, key: str) -> None:
+        if not btn.get_active():
+            return
+        self.range = key
+        self._draw_bars()
+        self._retitle()
+
+    def _retitle(self) -> None:
+        day = self.range == "24h"
+        window = "· 24 H" if day else "· 60 MIN"
+        _set_header(self.tile_total, f"QUERIES {window}")
+        _set_header(self.tile_blocked, f"BLOCKED {window}")
+        _set_header(self.chart_title,
+                    "QUERIES PER HOUR — LAST 24 HOURS" if day
+                    else "QUERIES PER MINUTE — LAST HOUR")
+        self.axis_from.set_text("24 hours ago" if day else "60 minutes ago")
+        self.chart_peak.set_text(
+            f"peak {self._peak()}/{'hour' if day else 'min'}")
+
+    def _points(self) -> list[dict]:
+        return self.hourly if self.range == "24h" else self.series
+
+    def _peak(self) -> int:
+        return max([int(p.get("total") or 0) for p in self._points()] + [1])
+
+    # -- data --------------------------------------------------------------
     def load(self) -> None:
         self.get("/api/stats", ok=self.accept)
+        self.get("/api/stats/countries", ok=self._geo_ok, err=self._geo_fail)
 
     def accept(self, data: dict) -> None:
         self.data = dict(data)
         self.series = list(data.get("series") or [])
+        self.hourly = list(data.get("hourly") or [])
         self.top_blocked = list(data.get("top_blocked") or [])
         self.by_type = dict(data.get("by_type") or {})
-        total = sum(int(s.get("total") or 0) for s in self.series)
-        blocked = sum(int(s.get("blocked") or 0) for s in self.series)
+        points = self._points()
+        total = sum(int(s.get("total") or 0) for s in points)
+        blocked = sum(int(s.get("blocked") or 0) for s in points)
         self.num_total.set_text(fmt_num(total))
         self.num_blocked.set_text(fmt_num(blocked))
         self.num_rate.set_text(f"{(blocked / total * 100):.1f}%" if total else "0%")
         self.num_top.set_text(str(self.top_blocked[0].get("domain")) if self.top_blocked else "—")
+        self._retitle()
 
         clear(self.top_box)
         if not self.top_blocked:
@@ -1691,13 +2355,126 @@ class StatsPage(Page):
                                            f"{value / type_total * 100:.1f}%", suffix=bar))
         self._draw_bars()
 
+    # -- geo / world map ---------------------------------------------------
+    def _geo_fail(self, message: str) -> None:
+        # Older daemons (0.1.3 and below) have no geo endpoints — degrade quietly.
+        if "404" in str(message):
+            self.map_status.set_text("geoip needs daemon ≥ 0.1.5")
+            self.map_status.set_css_classes(["rt-pill", "dim"])
+            self.geo_btn.set_visible(False)
+            return
+        self._fail(message)
+
+    def _on_geo_refresh(self, *_a) -> None:
+        self.geo_btn.set_sensitive(False)
+        self.map_status.set_text("downloading…")
+        self.map_status.set_css_classes(["rt-pill", "warn"])
+        self.post("/api/geo/refresh", {"force": True},
+                  ok=lambda _d: self.win.toast("GeoIP download started"),
+                  err=lambda e: (self.win.toast(e),
+                                 self.geo_btn.set_sensitive(True)))
+
+    def _geo_ok(self, data: dict) -> None:
+        state = str(data.get("state") or "idle")
+        loading = bool(data.get("loading"))
+        error = data.get("error")
+        rows = int(data.get("rows") or 0)
+        countries = list(data.get("countries") or [])
+        asns = list(data.get("asns") or [])
+        has_db = bool(rows) and state == "ready"
+        self.geo_btn.set_visible(state in ("idle", "error") and not rows)
+        self.geo_btn.set_sensitive(state != "downloading")
+        if state == "downloading":
+            text, cls = "downloading…", "warn"
+        elif loading or state == "loading":
+            text, cls = "loading geoip…", "warn"
+        elif error:
+            text, cls = f"geoip error · {error[:40]}", "bad"
+        elif has_db:
+            text, cls = f"geoip ready · {fmt_num(rows)} ranges", "ok"
+        else:
+            text, cls = "geoip idle", "dim"
+        self.map_status.set_text(text)
+        self.map_status.set_css_classes(["rt-pill", cls])
+
+        # once the database exists the world outline is always painted — an
+        # empty contact list still deserves a map, not a blank card
+        key = tuple((c.get("cc"), c.get("count")) for c in countries[:32])
+        self.map_placeholder.set_visible(
+            not has_db and not loading and state != "downloading")
+        if has_db:
+            if key != self._map_key:
+                self._map_key = key
+                counts = {str(c["cc"]).upper(): int(c.get("count") or 0)
+                          for c in countries if c.get("cc")}
+                self._paint_map(counts)
+        else:
+            self._map_key = None
+            self.map_pic.set_paintable(None)
+
+        clear(self.countries_box)
+        if not countries:
+            if has_db:
+                self.countries_box.append(
+                    label("No addresses resolved yet — traffic will appear "
+                          "here.", ("rt-sub",), wrap=True))
+        else:
+            peak = max(int(c.get("count") or 0) for c in countries) or 1
+            for i, entry in enumerate(countries[:8]):
+                if i:
+                    self.countries_box.append(sep())
+                count = int(entry.get("count") or 0)
+                cc = str(entry.get("cc") or "").upper()
+                bar = Gtk.ProgressBar(fraction=count / peak)
+                bar.set_valign(Gtk.Align.CENTER)
+                bar.set_size_request(170, -1)
+                row = row_widget(f"{flag(cc)}  {CC_NAMES.get(cc, cc)}",
+                                 f"{cc} · {fmt_num(count)} addresses", suffix=bar)
+                row.add_css_class("mini")
+                self.countries_box.append(row)
+
+        clear(self.prov_box)
+        if not asns:
+            self.prov_box.append(label(
+                "No providers yet — resolved addresses are mapped to their "
+                "autonomous system.", ("rt-sub",)))
+        else:
+            peak = max(int(a.get("count") or 0) for a in asns) or 1
+            for i, entry in enumerate(asns[:8]):
+                if i:
+                    self.prov_box.append(sep())
+                count = int(entry.get("count") or 0)
+                name = str(entry.get("name") or "").strip()
+                bar = Gtk.ProgressBar(fraction=count / peak)
+                bar.set_valign(Gtk.Align.CENTER)
+                bar.set_size_request(140, -1)
+                row = row_widget(str(entry.get("asn")),
+                                 (f"{name} · " if name else "") + f"{fmt_num(count)} lookups",
+                                 suffix=bar)
+                row.add_css_class("mini")
+                self.prov_box.append(row)
+
+    def _paint_map(self, counts: dict[str, int]) -> None:
+        pal = palette(ui_theme())
+        # land is painted on top of the card, so it needs its own tone —
+        # using the card surface makes the continents invisible
+        width, height, rgba = worldmap.render(
+            counts, base=tuple(pal["surface2"]) + (255,),
+            accent=tuple(pal["accent"]) + (255,))
+        texture = Gdk.MemoryTexture.new(
+            width, height, Gdk.MemoryFormat.R8G8B8A8,
+            GLib.Bytes(rgba), width * 4)
+        self.map_pic.set_paintable(texture)
+
+    # -- chart -------------------------------------------------------------
     def _draw_bars(self) -> None:
         clear(self.chart_bars)
-        series = self.series or []
-        peak = max([int(s.get("total") or 0) for s in series] + [1])
-        self.chart_peak.set_text(f"peak {peak}/min")
+        series = self._points()
+        peak = self._peak()
+        self.chart_peak.set_text(f"peak {peak}/{'hour' if self.range == '24h' else 'min'}")
         self.chart_empty.set_visible(not series)
         self.chart_bars.set_visible(bool(series))
+        height = 190
         for point in series:
             total = int(point.get("total") or 0)
             blocked = int(point.get("blocked") or 0)
@@ -1705,11 +2482,11 @@ class StatsPage(Page):
             column.set_valign(Gtk.Align.END)
             column.set_hexpand(True)
             rest = max(0, total - blocked)
-            h_rest = int(190 * (rest / peak))
-            h_block = int(190 * (blocked / peak))
+            h_rest = int(height * (rest / peak))
+            h_block = int(height * (blocked / peak))
             if h_rest or not h_block:
                 spacer = Gtk.Box()
-                spacer.set_size_request(-1, max(h_rest, 1 if not total else 1))
+                spacer.set_size_request(-1, max(h_rest, 1))
                 spacer.add_css_class("rt-chart-rest")
                 spacer.set_hexpand(True)
                 column.append(spacer)
@@ -1798,11 +2575,6 @@ class ProxyPage(Page):
         root.append(fcard)
         return self._scroll(root)
 
-    def _scroll(self, child: Gtk.Widget) -> Gtk.Widget:
-        scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
-        scroller.set_child(child)
-        return scroller
-
     def load(self) -> None:
         self.get("/api/proxy", ok=self._loaded)
 
@@ -1866,8 +2638,8 @@ class ProxyPage(Page):
 # settings / about
 # --------------------------------------------------------------------------- #
 class SettingsPage(Page):
-    title = "Settings"
-    icon = ICONS["settings"]
+    title = "About"
+    icon = ICONS["about"]
 
     def build(self) -> Gtk.Widget:
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -1876,15 +2648,42 @@ class SettingsPage(Page):
         root.set_margin_start(18)
         root.set_margin_end(18)
 
+        hero = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        hero.set_halign(Gtk.Align.CENTER)
+        hero.set_valign(Gtk.Align.CENTER)
+        hero.set_margin_bottom(4)
+        icon = brand_icon_file()
+        if icon:
+            mark = Gtk.Image.new_from_file(icon)
+            mark.set_pixel_size(56)
+            hero.append(mark)
+        head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        head.set_valign(Gtk.Align.CENTER)
+        title_lbl = label("Rethink Root", ("rt-title",))
+        title_lbl.set_halign(Gtk.Align.START)
+        head.append(title_lbl)
+        sub_lbl = label("system-wide DNS firewall · local daemon · no telemetry",
+                        ("rt-sub",))
+        sub_lbl.set_halign(Gtk.Align.START)
+        head.append(sub_lbl)
+        hero.append(head)
+        root.append(hero)
+
         acard, abody = card("APPEARANCE")
         theme_row = Gtk.Box(spacing=10)
-        self.theme = Gtk.DropDown.new_from_strings(["System", "Light", "Dark"])
+        labels = {"system": "System", "light": "Light", "dark": "Dark",
+                  "true-black": "True black", "light-plus": "Light plus",
+                  "dark-plus": "Dark plus", "frost": "Frost"}
+        self.theme = Gtk.DropDown.new_from_strings([labels[k] for k in PALETTE_ORDER])
         self.theme.set_valign(Gtk.Align.CENTER)
         self.theme.connect("notify::selected", self._on_theme)
         self.theme_sync = False
         theme_row.append(label("Theme", ("rt-sub",)))
         theme_row.append(self.theme)
         abody.append(theme_row)
+        abody.append(sep())
+        abody.append(label("seven themes, matching the Android app · "
+                           "Ctrl+1…5 for tabs, Ctrl+B to go back", ("rt-sub",)))
         root.append(acard)
 
         dcard, dbody = card("DAEMON")
@@ -1936,11 +2735,6 @@ class SettingsPage(Page):
         root.append(icard)
         return self._scroll(root)
 
-    def _scroll(self, child: Gtk.Widget) -> Gtk.Widget:
-        scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
-        scroller.set_child(child)
-        return scroller
-
     def load(self) -> None:
         self.get("/api/settings", ok=self._loaded)
         self.get("/api/status", ok=self._loaded_status)
@@ -1981,9 +2775,10 @@ class SettingsPage(Page):
 
     def _loaded(self, data: dict) -> None:
         self.data = dict(data)
-        theme = str(data.get("theme") or "dark")
+        theme = ui_theme()
         self.theme_sync = True
-        self.theme.set_selected(1 if theme == "light" else 2 if theme == "dark" else 0)
+        self.theme.set_selected(PALETTE_ORDER.index(theme)
+                                if theme in PALETTE_ORDER else 0)
         self.theme_sync = False
         level = str(data.get("log_level") or "info")
         self.log_sync = True
@@ -2005,11 +2800,15 @@ class SettingsPage(Page):
     def _on_theme(self, *_a) -> None:
         if self.theme_sync:
             return
-        scheme = (Adw.ColorScheme.PREFER_LIGHT, Adw.ColorScheme.FORCE_LIGHT,
-                  Adw.ColorScheme.FORCE_DARK)[int(self.theme.get_selected() or 0)]
-        Adw.StyleManager.get_default().set_color_scheme(scheme)
-        theme = ("light", "light", "dark")[int(self.theme.get_selected() or 0)]
-        self.post("/api/settings", {"theme": theme}, err=lambda e: self.win.toast(e))
+        name = PALETTE_ORDER[int(self.theme.get_selected() or 0)]
+        set_ui_theme(name)
+        install_css(name)
+        light = name in ("system", "light", "light-plus")
+        Adw.StyleManager.get_default().set_color_scheme(
+            Adw.ColorScheme.PREFER_LIGHT if name == "system"
+            else Adw.ColorScheme.FORCE_LIGHT if light else Adw.ColorScheme.FORCE_DARK)
+        self.post("/api/settings", {"theme": "light" if light else "dark"},
+                  err=lambda e: self.win.toast(e))
 
     def _on_start_protected(self, switch, _prop) -> None:
         if self.start_sync:
@@ -2030,12 +2829,218 @@ class SettingsPage(Page):
 
 
 # --------------------------------------------------------------------------- #
+# configure hub (Android: the "Configure" bottom tab)
+# --------------------------------------------------------------------------- #
+class ConfigurePage(Page):
+    title = "Configure"
+    icon = ICONS["configure"]
+
+    def build(self) -> Gtk.Widget:
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.set_margin_top(18)
+        root.set_margin_bottom(8)
+        root.set_margin_start(18)
+        root.set_margin_end(18)
+        root.set_halign(Gtk.Align.FILL)
+
+        hero, hbody = card("CONFIGURE")
+        hbody.append(label("Network rules, DNS, proxy, logs and app info — "
+                           "same sections as the Android Configure tab.",
+                           ("rt-sub",)))
+        root.append(hero)
+
+        # filtering mode -----------------------------------------------------
+        mcard, mbody = card("FILTERING MODE")
+        chips = Gtk.Box(spacing=8)
+        self._mode_sync = False
+        self.mode_btns: dict[str, Gtk.ToggleButton] = {}
+        for key, text in zip(MODES, MODE_LABELS):
+            btn = toggle_chip(text)
+            btn.connect("toggled", self._on_mode_btn, key)
+            self.mode_btns[key] = btn
+            chips.append(btn)
+        mbody.append(chips)
+        self.mode_hint = label("loading…", ("rt-sub",))
+        mbody.append(self.mode_hint)
+        root.append(mcard)
+
+        for page, title, sub in (
+            ("firewall", "Firewall",
+             "Per-app IP rules · allow/block lists · policies · bulk actions"),
+            ("dns", "DNS & blocklists",
+             "Blocklists · local domain rules · custom lists · response codes"),
+            ("proxy", "Proxy",
+             "HTTP · HTTPS · SOCKS5 outbound proxy with bypass rules"),
+            ("logs", "Logs",
+             "DNS query log · live connection activity · CSV export"),
+            ("about", "About & appearance",
+             "Daemon status · seven themes · session · version"),
+        ):
+            root.append(self._link(page, title, sub))
+
+        # backup / restore ---------------------------------------------------
+        bcard, bbody = card("BACKUP")
+        actions = Gtk.Box(spacing=8)
+        export_btn = Gtk.Button(label="Export configuration")
+        export_btn.connect("clicked", self._export_config)
+        import_btn = Gtk.Button(label="Import configuration")
+        import_btn.connect("clicked", self._import_config)
+        actions.append(export_btn)
+        actions.append(import_btn)
+        bbody.append(actions)
+        backup_hint = label(
+            "Export writes blocklists, domain rules, policies, proxy and mode "
+            "as JSON. Import replaces the current configuration (the API token "
+            "is never exported).", ("rt-sub",), wrap=True)
+        bbody.append(backup_hint)
+        root.append(bcard)
+        return self._scroll(root)
+
+    def _link(self, page: str, title: str, sub: str) -> Gtk.Widget:
+        btn = Gtk.Button()
+        btn.add_css_class("rt-cfg")
+        btn.set_halign(Gtk.Align.FILL)
+        btn.connect("clicked", lambda *_a, target=page: self.win.navigate(target))
+        box = Gtk.Box(spacing=14)
+        ico_box = Gtk.Box()
+        ico_box.set_size_request(42, 42)
+        ico_box.add_css_class("rt-cfg-ico")
+        ico_box.set_valign(Gtk.Align.CENTER)
+        image = Gtk.Image.new_from_icon_name(ICONS.get(page, "go-next-symbolic"))
+        image.set_pixel_size(19)
+        image.set_valign(Gtk.Align.CENTER)
+        image.set_halign(Gtk.Align.CENTER)
+        ico_box.append(image)
+        box.append(ico_box)
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        texts.set_valign(Gtk.Align.CENTER)
+        texts.set_hexpand(True)
+        texts.append(label(title, ("rt-title",)))
+        texts.append(label(sub, ("rt-sub",)))
+        box.append(texts)
+        chev = Gtk.Image.new_from_icon_name("pan-end-symbolic")
+        chev.set_valign(Gtk.Align.CENTER)
+        chev.set_opacity(0.6)
+        box.append(chev)
+        btn.set_child(box)
+        return btn
+
+    # -- filtering mode -----------------------------------------------------
+    def _on_mode_btn(self, button: Gtk.ToggleButton, key: str) -> None:
+        if self._mode_sync or not button.get_active():
+            return
+        for other, btn in self.mode_btns.items():
+            if other != key and btn.get_active():
+                self._mode_sync = True
+                btn.set_active(False)
+                self._mode_sync = False
+        self.post("/api/mode", {"mode": key},
+                  ok=lambda _d: (self.win.toast(f"Mode: {MODE_LABELS[MODES.index(key)]}"),
+                                 self.load()),
+                  err=lambda e: (self._fail(e), self.load()))
+
+    # -- backup / restore ---------------------------------------------------
+    def _export_config(self, *_a) -> None:
+        if not hasattr(Gtk, "FileDialog"):
+            self.win.toast("GTK 4.10+ is required for file dialogs")
+            return
+        dialog = Gtk.FileDialog(title="Export configuration")
+        dialog.set_initial_name("rethinkd-config.json")
+        dialog.save(self.win, None, self._export_done)
+
+    def _export_done(self, dialog, result) -> None:
+        try:
+            gfile = dialog.save_finish(result)
+        except GLib.Error:
+            return
+        path = gfile.get_path() if gfile else None
+        if not path:
+            return
+
+        def dump(data: dict) -> None:
+            try:
+                Path(path).write_text(
+                    json.dumps(data, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8")
+                self.win.toast(f"Exported to {path}")
+            except OSError as exc:
+                self._fail(f"Export failed: {exc}")
+
+        self.get("/api/config", ok=dump)
+
+    def _import_config(self, *_a) -> None:
+        if not hasattr(Gtk, "FileDialog"):
+            self.win.toast("GTK 4.10+ is required for file dialogs")
+            return
+        dialog = Gtk.FileDialog(title="Import configuration")
+        dialog.open(self.win, None, self._import_done)
+
+    def _import_done(self, dialog, result) -> None:
+        try:
+            gfile = dialog.open_finish(result)
+        except GLib.Error:
+            return
+        path = gfile.get_path() if gfile else None
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            self._fail(f"Cannot read {path}: {exc}")
+            return
+        if not isinstance(data, dict):
+            self._fail(f"{path} does not contain a configuration object")
+            return
+        box = Adw.MessageDialog.new(
+            self.win, "Replace current configuration?",
+            f"Import {path}? Blocklists, rules, policies, proxy and mode "
+            "are replaced. The running protection is re-applied.")
+        box.add_response("cancel", "Cancel")
+        box.add_response("import", "Import")
+        box.set_response_appearance("import", Adw.ResponseAppearance.DESTRUCTIVE)
+        box.set_default_response("cancel")
+        box.set_close_response("cancel")
+        box.connect("response", self._import_confirmed, data)
+        box.present()
+
+    def _import_confirmed(self, _dialog, response: str, data: dict) -> None:
+        if response != "import":
+            return
+        self.post("/api/config", data,
+                  ok=lambda d: (self.win.toast(
+                      f"Configuration imported (mode {d.get('mode', 'both')})"),
+                      self.load()),
+                  err=lambda e: (self._fail(e), self.load()))
+
+    # -- load ---------------------------------------------------------------
+    def load(self) -> None:
+        self.get("/api/status", ok=self._loaded_status)
+
+    def _loaded_status(self, data: dict) -> None:
+        mode = str(data.get("mode") or "both")
+        if mode not in self.mode_btns:
+            mode = "both"
+        self._mode_sync = True
+        for key, btn in self.mode_btns.items():
+            btn.set_active(key == mode)
+        self._mode_sync = False
+        dns = data.get("dns") or {}
+        fw = data.get("firewall") or {}
+        self.mode_hint.set_text(
+            f"API mode «{mode}» · DNS resolver "
+            f"{'running' if dns.get('enabled') else 'stopped'} · firewall "
+            f"{'active' if fw.get('enabled') else 'inactive'}")
+
+
+# --------------------------------------------------------------------------- #
 # window
 # --------------------------------------------------------------------------- #
 class RethinkWindow(Adw.ApplicationWindow):
     def __init__(self, application) -> None:
         super().__init__(application=application, title="Rethink Root",
                          default_width=1280, default_height=820)
+        # matches Icon= in packaging/rethinkd.desktop (hicolor: rethink-root.svg)
+        self.set_icon_name("rethink-root")
         self.status: dict = {}
         self.current = "home"
         self.syncing = False
@@ -2054,46 +3059,37 @@ class RethinkWindow(Adw.ApplicationWindow):
         self.banner.set_revealed(False)
         outer.append(self.banner)
 
-        panes = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        outer.append(panes)
-
-        # sidebar ----------------------------------------------------------
-        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        sidebar.set_size_request(216, -1)
-        side_head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        side_head.set_margin_top(14)
-        side_head.set_margin_bottom(8)
-        side_head.set_margin_start(14)
-        side_head.set_margin_end(14)
-        brand = label("RETHINK ROOT", ("rt-brand", "rt-head"))
-        side_head.append(brand)
-        self.side_status = label("connecting…", ("rt-sub",))
-        side_head.append(self.side_status)
-        sidebar.append(side_head)
-
-        self.nav = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
-        self.nav.add_css_class("rt-nav")
-        self.nav.connect("row-selected", self._on_nav)
-        nav_scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
-        nav_scroll.set_child(self.nav)
-        nav_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        sidebar.append(nav_scroll)
-
-        self.side_foot = label("", ("rt-sub",))
-        self.side_foot.set_margin_top(8)
-        self.side_foot.set_margin_bottom(12)
-        self.side_foot.set_margin_start(14)
-        self.side_foot.set_margin_end(14)
-        self.side_foot.set_wrap(True)
-        sidebar.append(self.side_foot)
-        panes.append(sidebar)
-        panes.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
-
-        # content ----------------------------------------------------------
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        content.set_hexpand(True)
+        content.set_vexpand(True)
+        # debug builds paint a page marker so screenshot checks can tell a
+        # fresh frame from X11 leftovers of a previous window
+        self._marker: Gtk.Box | None = None
+        if os.environ.get("RETHINK_APP_DEBUG"):
+            holder = Gtk.Overlay()
+            holder.set_child(content)
+            marker = Gtk.Box()
+            marker.set_size_request(18, 18)
+            marker.set_margin_start(6)
+            marker.set_margin_top(6)
+            marker.set_halign(Gtk.Align.START)
+            marker.set_valign(Gtk.Align.START)
+            marker.add_css_class("mk")
+            marker.add_css_class("mk-home")
+            self._marker = marker
+            holder.add_overlay(marker)
+            outer.append(holder)
+        else:
+            outer.append(content)
+
+        # header ------------------------------------------------------------
         header = Adw.HeaderBar()
-        header.set_title_widget(Adw.WindowTitle.new("Rethink Root", "system firewall"))
+        self.back_btn = Gtk.Button(icon_name="pan-start-symbolic",
+                                   tooltip_text="Back to Configure")
+        self.back_btn.set_visible(False)
+        self.back_btn.connect("clicked", lambda *_: self.navigate(
+            PARENT_TAB.get(self.current, "home")))
+        header.pack_start(self.back_btn)
+        header.set_title_widget(Adw.WindowTitle.new("rethink root", "connecting…"))
         self.title_widget = header.get_title_widget()
         self.refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic",
                                       tooltip_text="Refresh (Ctrl+R)")
@@ -2102,7 +3098,8 @@ class RethinkWindow(Adw.ApplicationWindow):
         menu = Gio.Menu()
         menu.append("Open web UI", "win.web")
         menu.append("Copy web UI URL", "win.copy-url")
-        menu.append("Firewall page", "win.go-firewall")
+        menu.append("Firewall", "win.go-firewall")
+        menu.append("Configure", "win.go-configure")
         menu.append("About", "win.go-settings")
         menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu)
         header.pack_end(menu_btn)
@@ -2112,18 +3109,25 @@ class RethinkWindow(Adw.ApplicationWindow):
                                transition_duration=140)
         self.stack.set_vexpand(True)
         content.append(self.stack)
-        panes.append(content)
+
+        # bottom navigation (Android BottomNavigationView) -------------------
+        self.nav_bar = Gtk.CenterBox()
+        self.nav_bar.add_css_class("rt-navbar")
+        self.nav_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.nav_bar.set_center_widget(self.nav_inner)
+        outer.append(self.nav_bar)
+        self.tabs: dict[str, Gtk.Button] = {}
 
         self.set_content(overlay)
         self.maximize()
         self._install_actions()
-        self._build_pages(self.nav)
+        self._build_pages()
         self._install_keys()
 
         self._poll_src = GLib.timeout_add_seconds(POLL_SECONDS, lambda: self.poll() or True)
 
     # -- construction ------------------------------------------------------
-    def _build_pages(self, nav: Gtk.ListBox) -> None:
+    def _build_pages(self) -> None:
         order = {
             "home": HomePage,
             "firewall": FirewallPage,
@@ -2131,44 +3135,42 @@ class RethinkWindow(Adw.ApplicationWindow):
             "logs": LogsPage,
             "stats": StatsPage,
             "proxy": ProxyPage,
-            "settings": SettingsPage,
+            "configure": ConfigurePage,
+            "about": SettingsPage,
         }
         for name in PAGE_ORDER:
             page_cls = order[name]
             page = page_cls(self)
             self.pages[name] = page
+            # the page fills the stack; scroll_page() caps the inner column so a
+            # hard 980px request here would only force a horizontal scrollbar
+            page.widget.set_halign(Gtk.Align.FILL)
+            page.widget.set_hexpand(True)
             self.stack.add_named(page.widget, name)
-            row = Gtk.ListBoxRow()
-            box = Gtk.Box(spacing=10)
-            box.set_margin_top(2)
-            box.set_margin_bottom(2)
-            box.set_margin_start(6)
-            box.set_margin_end(6)
-            image = Gtk.Image.new_from_icon_name(page_cls.icon)
+
+        for name in TAB_ORDER:
+            btn = Gtk.ToggleButton()
+            btn.add_css_class("rt-tab")
+            btn.set_tooltip_text(order[name].title)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            image = Gtk.Image.new_from_icon_name(order[name].icon)
+            image.set_pixel_size(20)
             image.set_valign(Gtk.Align.CENTER)
             box.append(image)
-            texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-            title = label(page_cls.title, ("rt-nav-label",))
-            title.set_ellipsize(Pango.EllipsizeMode.END)
-            texts.append(title)
-            count = label("", ("rt-nav-count",))
-            count.set_ellipsize(Pango.EllipsizeMode.END)
-            box.append(texts)
-            texts.append(count)
-            row.set_child(box)
-            row.page_name = name
-            row.count_label = count
-            nav.append(row)
-        self._code_nav = True
-        nav.select_row(nav.get_row_at_index(0))
-        GLib.idle_add(self._clear_code_nav)
+            box.append(label(order[name].title, ("rt-tab-label",)))
+            btn.set_child(box)
+            btn.connect("clicked", lambda _b, page=name: self.navigate(page))
+            self.nav_inner.append(btn)
+            self.tabs[name] = btn
+        self._select_tab("home")
 
     def _install_actions(self) -> None:
         for name, handler in (
             ("web", lambda *_: self.open_web_ui()),
             ("copy-url", lambda *_: self.copy_ui_url()),
             ("go-firewall", lambda *_: self.navigate("firewall")),
-            ("go-settings", lambda *_: self.navigate("settings")),
+            ("go-configure", lambda *_: self.navigate("configure")),
+            ("go-settings", lambda *_: self.navigate("about")),
             ("refresh", lambda *_: self.refresh_all()),
         ):
             action = Gio.SimpleAction.new(name, None)
@@ -2177,61 +3179,62 @@ class RethinkWindow(Adw.ApplicationWindow):
 
     def _install_keys(self) -> None:
         controller = Gtk.EventControllerKey()
-
-        def on_key(_ctrl, keyval, _keycode, state):
-            ctrl = bool(state & Gtk.accelerator_get_default_mod_mask() & Gtk.ModifierType.CONTROL_MASK)
-            if ctrl and keyval in (ord("r"), ord("R")):
-                self.refresh_all()
-                return True
-            if ctrl and keyval in (ord("f"), ord("F")):
-                page = self.pages.get(self.current)
-                if isinstance(page, FirewallPage):
-                    page.search.grab_focus()
-                    return True
-                return False
-            if ctrl and ord("1") <= keyval <= ord("7"):
-                idx = keyval - ord("1")
-                if idx < len(PAGE_ORDER):
-                    self.navigate(PAGE_ORDER[idx])
-                    return True
-            if keyval in (Gtk.KEY_F5,):
-                self.refresh_all()
-                return True
-            return False
-
-        controller.connect("key-pressed", on_key)
+        controller.connect("key-pressed",
+                           lambda _ctrl, keyval, _keycode, state: self._handle_key(keyval, state))
         self.add_controller(controller)
 
-    # -- navigation --------------------------------------------------------
-    def _on_nav(self, _listbox, row) -> None:
-        if row is None:
-            return
-        if self._code_nav:
-            self._code_nav = False
-            return
-        name = getattr(row, "page_name", None)
-        if name and name != self.current:
-            self.navigate(name, from_nav=True)
-
-    def _select_nav_row(self, name: str) -> None:
-        idx = PAGE_ORDER.index(name) if name in PAGE_ORDER else -1
-        row = self.nav.get_row_at_index(idx) if idx >= 0 else None
-        if row is None or self.nav.get_selected_row() is row:
-            return
-        self._code_nav = True
-        self.nav.select_row(row)
-        GLib.idle_add(self._clear_code_nav)
-
-    def _clear_code_nav(self) -> bool:
-        self._code_nav = False
+    def _handle_key(self, keyval: int, state) -> bool:
+        """Ctrl+R/F/1..5/B and F5 — shared by the event controller and selftest."""
+        # ModifierType lives in Gdk, not Gtk (Gtk.ModifierType raises
+        # AttributeError on every Ctrl keypress in PyGObject/GTK4)
+        ctrl = bool(state & Gtk.accelerator_get_default_mod_mask()
+                    & Gdk.ModifierType.CONTROL_MASK)
+        if ctrl and keyval in (ord("r"), ord("R")):
+            self.refresh_all()
+            return True
+        if ctrl and keyval in (ord("f"), ord("F")):
+            page = self.pages.get(self.current)
+            if isinstance(page, FirewallPage):
+                page.search.grab_focus()
+                return True
+            return False
+        if ctrl and ord("1") <= keyval <= ord("5"):
+            idx = keyval - ord("1")
+            if idx < len(TAB_ORDER):
+                self.navigate(TAB_ORDER[idx])
+                return True
+        if ctrl and keyval == ord("b"):
+            if self.current in SUBPAGES:
+                self.navigate(PARENT_TAB[self.current])
+                return True
+        if keyval in (Gdk.KEY_F5,):
+            self.refresh_all()
+            return True
         return False
+
+    # -- navigation --------------------------------------------------------
+    def _select_tab(self, name: str) -> None:
+        tab = PARENT_TAB.get(name, name)
+        for key, btn in self.tabs.items():
+            active = (key == tab)
+            btn.set_active(active)
+            for cls in ("active",):
+                if active:
+                    btn.add_css_class(cls)
+                else:
+                    btn.remove_css_class(cls)
 
     def navigate(self, name: str, from_nav: bool = False) -> None:
         if name not in self.pages:
             return
         self.current = name
         self.stack.set_visible_child_name(name)
-        self._select_nav_row(name)
+        self._select_tab(name)
+        self.back_btn.set_visible(name in SUBPAGES)
+        if self._marker is not None:
+            for cls in [f"mk-{p}" for p in PAGE_ORDER]:
+                self._marker.remove_css_class(cls)
+            self._marker.add_css_class(f"mk-{name}")
         page = self.pages[name]
         page.load()
         self.paint_header()
@@ -2292,8 +3295,6 @@ class RethinkWindow(Adw.ApplicationWindow):
         self.syncing = False
         self.banner.set_title(esc(f"Daemon not reachable — {message[:90]}"))
         self.banner.set_revealed(True)
-        self.side_status.set_text("daemon offline")
-        self.side_status.add_css_class("bad")
 
     def paint_header(self) -> None:
         st = self.status or {}
@@ -2304,48 +3305,51 @@ class RethinkWindow(Adw.ApplicationWindow):
         if st.get("version"):
             subtitle += f" · v{st['version']}"
         self.title_widget.set_subtitle(subtitle)
-        self.side_status.set_text(f"{status_text.lower()} · {fmt_duration(st.get('uptime_s'))}")
-        for cls in ("bad", "ok"):
-            self.side_status.remove_css_class(cls)
-        self.side_status.add_css_class("ok" if protected else "bad")
-        self.side_foot.set_text(
-            f"v{st.get('version', '—')} · {st.get('running_as', '')}"
-            f"{' · dry-run' if (self.pages.get('settings') and getattr(self.pages['settings'], 'data', {}) or {}).get('dry_run') else ''}")
-
-        # sidebar counters
-        fw = st.get("firewall") or {}
-        proxy = st.get("proxy") or {}
-        counts = {
-            "firewall": f"{fmt_num(fw.get('apps_blocked', 0))} blocked",
-            "proxy": "active" if proxy.get("enabled") else "off",
-            "dns": f"{fmt_num(dns.get('blocked', 0))} blocked",
-        }
-        for i, name in enumerate(PAGE_ORDER):
-            row = self.nav.get_row_at_index(i)
-            if row is None:
-                continue
-            lbl = row.count_label
-            text = counts.get(name, "")
-            lbl.set_text(text)
 
 
 # --------------------------------------------------------------------------- #
 # application
 # --------------------------------------------------------------------------- #
 _CSS_PROVIDER: Gtk.CssProvider | None = None
+_CSS_THEME: str | None = None
 
 
-def install_css() -> None:
-    """Apply the app stylesheet once a display exists."""
-    global _CSS_PROVIDER
+def ui_theme() -> str:
+    """Persisted UI palette name ('system' when unset/unknown)."""
+    try:
+        text = (Path.home() / ".config/rethinkd/ui-theme").read_text().strip()
+    except OSError:
+        return "system"
+    return text if text in ("system",) or text in PALETTES else "system"
+
+
+def set_ui_theme(name: str) -> None:
+    try:
+        path = Path.home() / ".config/rethinkd"
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "ui-theme").write_text(name + "\n")
+    except OSError:
+        pass
+
+
+def install_css(theme: str | None = None) -> None:
+    """Install (or swap) the app stylesheet for the given palette name."""
+    global _CSS_PROVIDER, _CSS_THEME
     display = Gdk.Display.get_default()
-    if display is None or _CSS_PROVIDER is not None:
+    if display is None:
+        return
+    if theme is None:
+        theme = _CSS_THEME or ui_theme()
+    if _CSS_PROVIDER is not None and theme == _CSS_THEME:
         return
     provider = Gtk.CssProvider()
-    provider.load_from_data(CSS.encode("utf-8"))
+    provider.load_from_data(build_css(palette(theme)).encode("utf-8"))
+    if _CSS_PROVIDER is not None:
+        Gtk.StyleContext.remove_provider_for_display(display, _CSS_PROVIDER)
     Gtk.StyleContext.add_provider_for_display(
         display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     _CSS_PROVIDER = provider
+    _CSS_THEME = theme
 
 
 class RethinkApp(Adw.Application):
@@ -2355,13 +3359,59 @@ class RethinkApp(Adw.Application):
         self.connect("activate", self._activate)
 
     def _activate(self, _app) -> None:
-        install_css()
+        install_css(ui_theme())
         if self.window is None:
             self.window = RethinkWindow(application=self)
             self.window.poll(force=True)
             page = os.environ.get("RETHINK_APP_PAGE") or "home"
             self.window.navigate(page if page in self.window.pages else "home", from_nav=True)
         self.window.present()
+        if os.environ.get("RETHINK_APP_DEBUG"):
+            from rethinkd.client import listen_address as _la
+
+            def _dbg() -> bool:
+                _nat = self.window.get_native()
+                _surf = _nat.get_surface() if _nat else None
+                _xid = getattr(_surf, "get_xid", lambda: None)() if _surf else None
+                print(f"app-debug pid={os.getpid()} page={self.window.current} "
+                      f"stack={self.window.stack.get_visible_child_name()} "
+                      f"listen={_la()} xid={hex(_xid) if isinstance(_xid, int) else _xid} "
+                      f"visible={self.window.get_visible()} "
+                      f"version={self.window.status.get('version')}", flush=True)
+                return False
+            GLib.idle_add(_dbg)
+
+            # X11/XWayland can leave regions of a recycled window unpainted;
+            # queue a full redraw so screenshot tools see the current page.
+            if os.environ.get("RETHINK_APP_REPAINT"):
+                def _repaint() -> bool:
+                    self.window.queue_draw()
+                    return True
+                GLib.timeout_add(700, _repaint)
+
+            scroll_px = os.environ.get("RETHINK_APP_SCROLL")
+            if scroll_px:
+                def _scroll_it() -> bool:
+                    win = self.window
+                    node = win.stack.get_visible_child()
+                    found: Gtk.ScrolledWindow | None = None
+                    stack = [node] if node is not None else []
+                    while stack and found is None:
+                        n = stack.pop()
+                        if isinstance(n, Gtk.ScrolledWindow):
+                            found = n
+                            break
+                        child = n.get_first_child() if n is not None else None
+                        while child is not None:
+                            stack.append(child)
+                            child = child.get_next_sibling()
+                    if found is not None:
+                        adj = found.get_vadjustment()
+                        adj.set_value(min(float(scroll_px), max(0.0, adj.get_upper() - adj.get_page_size())))
+                        print(f"app-debug scrolled={adj.get_value():.0f} "
+                              f"upper={adj.get_upper():.0f}", flush=True)
+                    return False
+                GLib.timeout_add(2500, _scroll_it)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2399,6 +3449,8 @@ def main(argv: list[str] | None = None) -> int:
 
     app = RethinkApp()
     if selftest:
+        cut: list[str] = []
+
         def start_probes() -> bool:
             win = app.window
             if win:
@@ -2410,6 +3462,27 @@ def main(argv: list[str] | None = None) -> int:
                 if logs is not None and getattr(logs, "stack", None) is not None:
                     logs.stack.set_visible_child_name("activity")
                     logs.stack.set_visible_child_name("dns")
+                # visit every page and audit it while it is the visible one —
+                # stacked-away pages carry stale allocations
+                seen = [0]
+
+                def audit_now(page, name) -> bool:
+                    cut.extend(f"{name}:{item}" for item in audit_labels(page.widget))
+                    return False
+
+                def step() -> bool:
+                    i = seen[0]
+                    if i >= len(PAGE_ORDER):
+                        return False
+                    name = PAGE_ORDER[i]
+                    seen[0] = i + 1
+                    page = win.pages.get(name)
+                    if page is not None:
+                        win.navigate(name)
+                        GLib.timeout_add(80, audit_now, page, name)
+                    return True
+
+                GLib.timeout_add(160, step)
             return False
 
         def quit_later() -> bool:
@@ -2428,11 +3501,13 @@ def main(argv: list[str] | None = None) -> int:
                 logs = win.pages["logs"]
                 stats = win.pages["stats"]
                 proxy = win.pages["proxy"]
-                settings = win.pages["settings"]
+                settings = win.pages["about"]
                 home = win.pages["home"]
-                for page in (fw, dns, logs, stats, proxy, settings, home):
+                for page in (fw, dns, logs, stats, proxy, settings, home,
+                             win.pages["configure"]):
                     if page.error:
                         errors += 1
+                        parts.append(f"err[{type(page).__name__}]={page.error}")
                 parts += [
                     f"apps={len(getattr(fw, 'apps', []))}",
                     f"policy={getattr(fw, 'policy', '?')}",
@@ -2446,6 +3521,12 @@ def main(argv: list[str] | None = None) -> int:
                     f"settings={(settings.data or {}).get('version', '?')}",
                     f"errors={errors}",
                 ]
+                parts.append(f"trunc={len(cut)}")
+                for item in cut[:4]:
+                    parts.append(f"cut[{item}]")
+                # exercise the real key handler (Ctrl+R handled, plain x ignored)
+                parts.append(f"keys={win._handle_key(ord('r'), Gdk.ModifierType.CONTROL_MASK)}"
+                             f"/{win._handle_key(ord('x'), 0)}")
             print("rethink-selftest:", " ".join(parts), flush=True)
             app.quit()
             return False

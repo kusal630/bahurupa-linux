@@ -33,6 +33,8 @@ struct Inner {
     top_blocked: HashMap<String, u64>,
     /// Per blocked domain: counts grouped by originating application.
     top_blocked_apps: HashMap<String, HashMap<String, u64>>,
+    /// Lifetime blocked DNS query count keyed by originating UID.
+    blocked_by_uid: HashMap<String, u64>,
     /// Every queried domain (allowed and blocked) with source-app counts so
     /// Statistics can show who is requesting which domains.
     top_domains: HashMap<String, DomainAgg>,
@@ -84,6 +86,9 @@ impl Activity {
         if blocked {
             g.blocked += 1;
             record_blocked_domain(&mut g, name, app);
+            if let Some(uid) = uid {
+                *g.blocked_by_uid.entry(uid.to_string()).or_insert(0) += 1;
+            }
         }
         let minute = now - now % 60;
         if let Some(last) = g.buckets.back_mut() {
@@ -310,6 +315,38 @@ impl Activity {
     pub fn blocked_events(&self, limit: usize) -> Vec<Value> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.blocked_events.iter().take(limit).cloned().collect()
+    }
+
+    /// Blocked DNS query totals keyed by originating UID.
+    pub fn blocked_counts_by_uid(&self) -> HashMap<u32, u64> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.blocked_by_uid
+            .iter()
+            .filter_map(|(uid, count)| uid.parse::<u32>().ok().map(|u| (u, *count)))
+            .collect()
+    }
+
+    /// Most recent blocked DNS queries for each UID (newest first), for the
+    /// per-app firewall rule cards and unblock actions.
+    pub fn recent_blocked_by_uid(&self, per_uid: usize) -> HashMap<u32, Vec<Value>> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: HashMap<u32, Vec<Value>> = HashMap::new();
+        for entry in g.blocked_log.iter() {
+            let Some(uid) = entry.get("uid").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let uid = uid as u32;
+            let list = out.entry(uid).or_default();
+            if list.len() < per_uid {
+                list.push(entry.clone());
+            }
+        }
+        out
+    }
+
+    /// Recent DNS/TCP queries (allowed and blocked) with source app and UID.
+    pub fn recent_queries(&self, limit: usize) -> Vec<Value> {
+        self.log(limit.min(self.log_size))
     }
 
     pub fn counters(&self) -> Value {

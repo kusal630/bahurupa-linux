@@ -2,13 +2,13 @@
 
 use rethink_core::activity::Activity;
 use rethink_core::blocklists::{
-    normalise, normalise_domain_rule, normalise_rewrite_domain, normalise_rewrite_target,
-    BlocklistManager, CATEGORIES,
+    app_preset, app_preset_catalog, normalise, normalise_domain_rule, normalise_rewrite_domain,
+    normalise_rewrite_target, BlocklistManager, CATEGORIES,
 };
 use rethink_core::bypass::{ProbeResult, BypassManager};
 use rethink_core::config::{
-    random_token, rotation_cooldown_secs, BypassRollback, ConfigData, ConfigStore, ProxyProfile,
-    RotationRecord, BLOCK_MODES, MODES,
+    random_token, rotation_cooldown_secs, AppBypass, BypassRollback, ConfigData, ConfigStore,
+    ProxyProfile, RotationRecord, BLOCK_MODES, MODES,
 };
 use rethink_core::dns::server::{DnsHooks, DnsServer};
 use rethink_core::dns::upstream::{system_nameservers, Upstream};
@@ -346,7 +346,7 @@ impl Daemon {
             format!(
                 "WireGuard profile “{}” did not pass traffic through its tunnel ({err}). \
                  This network/firewall may block WireGuard UDP or the provider endpoint; the previously active exit was kept. \
-                 On Fortinet/college Wi-Fi use the Cloudflare WARP MASQUE profile installed by rethink-warp-helper instead.",
+                 On filtered/college Wi-Fi use the Cloudflare WARP MASQUE profile installed by rethink-warp-helper instead.",
                 if profile.name.is_empty() { "unnamed" } else { &profile.name }
             )
         })
@@ -413,13 +413,27 @@ impl Daemon {
         let blocklists = self.blocklists.clone();
         let activity = self.activity.clone();
         let geo = self.geo.clone();
-        let matcher: rethink_core::dns::server::Matcher = Arc::new(move |name: &str| {
-            if !cfg.with(|c| c.protected) {
-                return None;
-            }
-            let domain = normalise(name)?;
-            blocklists.check(&domain)
-        });
+        let matcher: rethink_core::dns::server::Matcher =
+            Arc::new(move |name: &str, uid: Option<u32>| {
+                let (protected, dns_bypass, preset) = cfg.with(|c| {
+                    let key = uid.map(|u| u.to_string());
+                    let bypass = key
+                        .as_ref()
+                        .and_then(|k| c.firewall.app_bypass.get(k))
+                        .map(|b| b.dns)
+                        .unwrap_or(false);
+                    let preset = key
+                        .as_ref()
+                        .and_then(|k| c.firewall.app_presets.get(k))
+                        .cloned();
+                    (c.protected, bypass, preset)
+                });
+                if !protected {
+                    return None;
+                }
+                let domain = normalise(name)?;
+                blocklists.check_for_app(&domain, preset.as_deref(), dns_bypass)
+            });
         let on_query_act = activity.clone();
         let on_query: rethink_core::dns::server::QueryHook =
             Arc::new(move |name: &str, qtype: u16, client: &str, blocked: bool, reason: Option<&str>| {
@@ -668,21 +682,45 @@ impl Daemon {
         let explicit = conf.firewall.apps.clone();
         let mut apps = discover_apps(&policy, &explicit);
         let counters = self.firewall.counters();
+        let blocked_counts = self.activity.blocked_counts_by_uid();
+        let recent_blocked = self.activity.recent_blocked_by_uid(4);
         for app in apps.iter_mut() {
             if let Some(obj) = app.as_object_mut() {
                 let uid = obj.get("uid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 let action = obj.get("action").and_then(|v| v.as_str()).unwrap_or("allow").to_string();
                 let (packets, bytes) = counters.get(&uid).copied().unwrap_or((0, 0));
+                let key = uid.to_string();
+                let preset = conf.firewall.app_presets.get(&key).cloned().unwrap_or_default();
+                let bypass = conf.firewall.app_bypass.get(&key).copied().unwrap_or_default();
+                let recent = recent_blocked.get(&uid).cloned().unwrap_or_default();
                 obj.insert("packets".into(), json!(packets));
                 obj.insert("dropped".into(), json!(if action == "block" { packets } else { 0 }));
                 obj.insert("bytes".into(), json!(bytes));
+                obj.insert("preset".into(), json!(preset));
+                obj.insert(
+                    "bypass".into(),
+                    json!({
+                        "dns": bypass.dns,
+                        "firewall": bypass.firewall,
+                        "proxy": bypass.proxy,
+                        "hijack": bypass.hijack,
+                        "all": bypass.all(),
+                        "any": bypass.any(),
+                    }),
+                );
+                obj.insert(
+                    "blocked_queries".into(),
+                    json!(blocked_counts.get(&uid).copied().unwrap_or(0)),
+                );
+                obj.insert("recent_blocked".into(), json!(recent));
             }
         }
         json!({
             "policy": policy,
             "apps": apps,
             "block_quic": conf.firewall.block_quic,
-            "ip_denylist": conf.firewall.ip_denylist
+            "ip_denylist": conf.firewall.ip_denylist,
+            "presets": app_preset_catalog()
         })
     }
 
@@ -916,6 +954,8 @@ impl Daemon {
             "history_capacity": 120,
             "note": "Connections/processes sampled from /proc; packets/bytes are iptables counters for apps with explicit rules",
             "apps": current["apps"],
+            "presets": current["presets"],
+            "recent_queries": self.activity.recent_queries(80),
             "samples": u.samples
         })
     }
@@ -931,9 +971,117 @@ impl Daemon {
         Ok(())
     }
 
-    pub fn clear_app_rule(&self, uid: u32) -> Result<(), String> {
+    /// Update a per-app policy rule, privacy preset and/or layer bypasses in
+    /// one atomic config write. Every setting is persisted to config.json.
+    pub fn set_app_config(
+        &self,
+        uid: u32,
+        payload: &Map<String, Value>,
+    ) -> Result<(), String> {
+        let key = uid.to_string();
+        let mut action: Option<String> = None;
+        if let Some(v) = payload.get("action") {
+            let a = v
+                .as_str()
+                .ok_or_else(|| "action must be allow|block".to_string())?;
+            if a != "allow" && a != "block" {
+                return Err("action must be allow|block".into());
+            }
+            action = Some(a.to_string());
+        }
+        let mut preset_change: Option<Option<String>> = None;
+        if let Some(v) = payload.get("preset") {
+            if v.is_null() {
+                preset_change = Some(None);
+            } else if let Some(s) = v.as_str() {
+                let s = s.trim();
+                if s.is_empty() || s == "none" || s == "default" {
+                    preset_change = Some(None);
+                } else if app_preset(s).is_some() {
+                    preset_change = Some(Some(s.to_string()));
+                } else {
+                    return Err(format!("unknown privacy preset: {s}"));
+                }
+            } else {
+                return Err("preset must be a string or null".into());
+            }
+        }
+        let mut bypass_change: Option<AppBypass> = None;
+        if let Some(v) = payload.get("bypass") {
+            let obj = v
+                .as_object()
+                .ok_or_else(|| "bypass must be an object".to_string())?;
+            let mut cur = self
+                .cfg
+                .snapshot()
+                .firewall
+                .app_bypass
+                .get(&key)
+                .copied()
+                .unwrap_or_default();
+            if let Some(all) = obj.get("all") {
+                let b = all
+                    .as_bool()
+                    .ok_or_else(|| "bypass.all must be a boolean".to_string())?;
+                cur.dns = b;
+                cur.firewall = b;
+                cur.proxy = b;
+                cur.hijack = b;
+            }
+            for (name, slot) in [
+                ("dns", &mut cur.dns),
+                ("firewall", &mut cur.firewall),
+                ("proxy", &mut cur.proxy),
+                ("hijack", &mut cur.hijack),
+            ] {
+                if let Some(val) = obj.get(name) {
+                    *slot = val
+                        .as_bool()
+                        .ok_or_else(|| format!("bypass.{name} must be a boolean"))?;
+                }
+            }
+            for k in obj.keys() {
+                if !matches!(k.as_str(), "dns" | "firewall" | "proxy" | "hijack" | "all") {
+                    return Err(format!("unknown bypass layer: {k}"));
+                }
+            }
+            bypass_change = Some(cur);
+        }
+        if action.is_none() && preset_change.is_none() && bypass_change.is_none() {
+            return Err("expected action, preset and/or bypass".into());
+        }
         self.cfg.update(|c| {
-            c.firewall.apps.remove(&uid.to_string());
+            if let Some(a) = &action {
+                c.firewall.apps.insert(key.clone(), a.clone());
+            }
+            if let Some(p) = &preset_change {
+                match p {
+                    Some(preset) => {
+                        c.firewall.app_presets.insert(key.clone(), preset.clone());
+                    }
+                    None => {
+                        c.firewall.app_presets.remove(&key);
+                    }
+                }
+            }
+            if let Some(b) = bypass_change {
+                if b.any() {
+                    c.firewall.app_bypass.insert(key.clone(), b);
+                } else {
+                    c.firewall.app_bypass.remove(&key);
+                }
+            }
+        })?;
+        let _ = self.firewall.apply();
+        Ok(())
+    }
+
+    pub fn clear_app_rule(&self, uid: u32) -> Result<(), String> {
+        let key = uid.to_string();
+        self.cfg.update(|c| {
+            c.firewall.apps.remove(&key);
+            c.firewall.app_presets.remove(&key);
+            c.firewall.app_bypass.remove(&key);
         })?;
         let _ = self.firewall.apply();
         Ok(())
@@ -3252,7 +3400,7 @@ impl Daemon {
         true
     }
 
-    /// Tor loopback proxies only work while the Fortinet Bypass profile is
+    /// Tor loopback proxies only work while the Unrestricted Network profile is
     /// effectively active on filtered networks. Rotation may auto-activate it
     /// before probing/changing the public IP through Tor; background per-profile
     /// probes report a clear warning instead so they never silently reconfigure
@@ -3268,7 +3416,7 @@ impl Daemon {
         }
         if !auto_activate {
             return Err(
-                "Tor exit needs Fortinet Bypass active (encrypted DNS + port-53 hijack); turn on Bypass before probing or rotating through Tor".into(),
+                "Tor exit needs Unrestricted Network active (encrypted DNS + port-53 hijack); turn it on before probing or rotating through Tor".into(),
             );
         }
         match self.bypass_activate() {
@@ -3278,11 +3426,11 @@ impl Daemon {
                 if self.bypass_effective_active(&conf, running) {
                     Ok(())
                 } else {
-                    Err("Tor exit needs Fortinet Bypass active, but automatic activation did not become effective".into())
+                    Err("Tor exit needs Unrestricted Network active, but automatic activation did not become effective".into())
                 }
             }
             Err(err) => Err(format!(
-                "Tor exit needs Fortinet Bypass active; automatic bypass activation failed: {err}"
+                "Tor exit needs Unrestricted Network active; automatic bypass activation failed: {err}"
             )),
         }
     }
@@ -3312,17 +3460,12 @@ impl Daemon {
             c.dns.enabled = true;
             c.dns.hijack = true;
             c.protected = true;
-            // Resume the bypass transport if it was paused when bypass was
-            // switched off earlier.
-            if c.bypass.paused_rotation && c.proxy.profiles.len() >= 2 {
-                c.proxy.rotation.enabled = true;
-                let interval = c.proxy.rotation.interval_secs.max(1);
-                c.proxy.rotation.next_at = now + interval as i64;
-                if !c.proxy.host.is_empty() && c.proxy.port != 0 {
-                    c.proxy.enabled = true;
-                }
-                c.bypass.paused_rotation = false;
-            }
+            // Unrestricted Network only provides encrypted DNS + port-53 hijack.
+            // It must NOT re-enable the transparent proxy or timed rotation:
+            // that would suddenly route all system traffic through a saved
+            // proxy/Tor exit and break normal internet access. Proxy and
+            // rotation are independent, opt-in features.
+            c.bypass.paused_rotation = false;
         }) {
             self.configure_upstream_from_cfg();
             return Err(err);
@@ -3337,11 +3480,24 @@ impl Daemon {
         let dns_res = self.start_dns();
         let proxy_res = self.apply_proxy();
         let _ = self.firewall.apply();
-        let apply_res = match (dns_res, proxy_res) {
+        let mut apply_res = match (dns_res, proxy_res) {
             (Err(err), _) => Err(err),
             (Ok(()), Err(err)) => Err(err),
             (Ok(()), Ok(())) => Ok(()),
         };
+        // Verify the new encrypted resolver actually answers a real query
+        // before declaring Bypass active; otherwise roll back to keep DNS and
+        // internet access working instead of blackholing every lookup.
+        if apply_res.is_ok() {
+            let q = rethink_core::dns::wire::build_query(0x4a21, "example.com", 1);
+            match self.upstream.resolve(&q) {
+                Ok(reply) if reply.len() >= 12 => {}
+                Ok(_) => apply_res = Err("encrypted DNS resolver returned an empty test reply".into()),
+                Err(err) => {
+                    apply_res = Err(format!("encrypted DNS resolver failed test query: {err}"))
+                }
+            }
+        }
         if let Err(err) = apply_res {
             let _ = self.cfg.update(|c| *c = prev.clone());
             self.configure_upstream_from_cfg();
@@ -3580,7 +3736,7 @@ impl Daemon {
             obj.insert(
                 "message".into(),
                 json!(if paused_rotation {
-                    "Bypass disabled · proxy and rotation stopped (rotation paused; re-activating bypass resumes it)"
+                    "Bypass disabled · bypass DNS restored, proxy and rotation stopped (rotation stays off until re-enabled)"
                 } else {
                     "Bypass disabled · bypass DNS restored, proxy and rotation stopped"
                 }),
@@ -3662,7 +3818,7 @@ fn endpoint_key_for(kind: &str, host: &str, port: u16) -> String {
     )
 }
 
-/// True for saved local Tor SOCKS5 exits. Such exits need the Fortinet Bypass
+/// True for saved local Tor SOCKS5 exits. Such exits need the Unrestricted Network
 /// transport (encrypted DNS + hijack/proxy lifecycle) so Tor can reach relays
 /// on filtered Wi-Fi; without it Tor only returns transport timeouts.
 fn is_tor_profile(profile: &ProxyProfile) -> bool {

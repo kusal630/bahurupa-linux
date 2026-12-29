@@ -119,7 +119,7 @@ fi
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "${auth[@]}" -d '{"nope":1}' \
   "http://127.0.0.1:$PORT/api/config")" = "400" ] || fail "config validate"
 
-# Fortinet bypass surface (no live probe in smoke: must work offline) --------
+# DNS bypass surface (no live probe in smoke: must work offline) --------
 curl -sf "${auth[@]}" "http://127.0.0.1:$PORT/api/bypass" | grep '"techniques"' >/dev/null || fail "bypass status"
 curl -sf -X POST "${auth[@]}" -d '{"prefer":"dot","provider":"quad9"}' \
   "http://127.0.0.1:$PORT/api/bypass" | grep '"provider":"quad9"' >/dev/null || fail "bypass update"
