@@ -115,6 +115,124 @@ pub fn app_rules_with_bypass(
     block_quic: bool,
     family: u8,
 ) -> Vec<Vec<String>> {
+    app_rules_with_firewall_rules(
+        policy,
+        apps,
+        exempt_uid,
+        exempt_uids,
+        ip_denylist,
+        block_quic,
+        &[],
+        family,
+    )
+}
+
+fn push_args(rule: &mut Vec<String>, args: &[&str]) {
+    for arg in args {
+        rule.push((*arg).to_string());
+    }
+}
+
+/// Append user-defined firewall rules for one action (`allow` first, then
+/// `block`). Only rules with network criteria (IP/CIDR, port or protocol) are
+/// emitted; domain-only rules are enforced in DNS and the proxy. Each rule
+/// carries a `rethink-rule:<id>` comment so packet counters can be attributed
+/// back to the rule for the UI.
+fn append_firewall_rule_group(
+    rules: &mut Vec<Vec<String>>,
+    all: &[crate::config::FirewallRule],
+    action: &str,
+    family: u8,
+) {
+    let target = if action == "allow" { "RETURN" } else { "DROP" };
+    for rule in all {
+        if !rule.enabled || rule.action != action || !rule.has_network_criteria() {
+            continue;
+        }
+        let dests: Vec<Option<String>> = if rule.ips.is_empty() {
+            vec![None]
+        } else {
+            let matched: Vec<String> = rule
+                .ips
+                .iter()
+                .filter_map(|c| normalize_cidr(c))
+                .filter(|(f, _)| *f == family)
+                .map(|(_, cidr)| cidr)
+                .collect();
+            if matched.is_empty() {
+                continue;
+            }
+            matched.into_iter().map(Some).collect()
+        };
+        let protos: Vec<Option<&str>> = if rule.ports.is_empty() {
+            if rule.protocol == "any" {
+                vec![None]
+            } else {
+                vec![Some(rule.protocol.as_str())]
+            }
+        } else if rule.protocol == "tcp" {
+            vec![Some("tcp")]
+        } else if rule.protocol == "udp" {
+            vec![Some("udp")]
+        } else {
+            vec![Some("tcp"), Some("udp")]
+        };
+        let ports: Vec<Option<u16>> = if rule.ports.is_empty() {
+            vec![None]
+        } else {
+            rule.ports.iter().map(|p| Some(*p)).collect()
+        };
+        let owners: Vec<Option<u32>> = if rule.app_uids.is_empty() {
+            vec![None]
+        } else {
+            rule.app_uids.iter().map(|u| Some(*u)).collect()
+        };
+        for dest in &dests {
+            for proto in &protos {
+                for port in &ports {
+                    if port.is_some() && proto.is_none() {
+                        continue;
+                    }
+                    for owner in &owners {
+                        let mut r = vec![
+                            "-m".into(), "comment".into(), "--comment".into(),
+                            format!("rethink-rule:{}", rule.id),
+                        ];
+                        if let Some(uid) = owner {
+                            let uid_text = uid.to_string();
+                            push_args(&mut r, &["-m", "owner", "--uid-owner", &uid_text]);
+                        }
+                        if let Some(cidr) = dest {
+                            push_args(&mut r, &["-d", cidr]);
+                        }
+                        if let Some(p) = proto {
+                            push_args(&mut r, &["-p", p]);
+                        }
+                        if let Some(port) = port {
+                            let port_text = port.to_string();
+                            push_args(&mut r, &["--dport", &port_text]);
+                        }
+                        push_args(&mut r, &["-j", target]);
+                        rules.push(r);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Complete filter-chain rules including user-defined firewall rules.
+#[allow(clippy::too_many_arguments)]
+pub fn app_rules_with_firewall_rules(
+    policy: &str,
+    apps: &BTreeMap<String, String>,
+    exempt_uid: u32,
+    exempt_uids: &[u32],
+    ip_denylist: &[String],
+    block_quic: bool,
+    firewall_rules: &[crate::config::FirewallRule],
+    family: u8,
+) -> Vec<Vec<String>> {
     let mut rules: Vec<Vec<String>> = vec![vec![
         "-m".into(), "comment".into(), "--comment".into(), "rethink-exempt".into(),
         "-m".into(), "owner".into(), "--uid-owner".into(), exempt_uid.to_string(),
@@ -134,6 +252,11 @@ pub fn app_rules_with_bypass(
     // bypasses app firewall policy so local/private tailnet routes stay
     // reachable even under block-list policy or QUIC blocking.
     rules.extend(tailscale_exempt_rules(family));
+    // User allow rules take precedence over user block rules and global
+    // filters; block rules run before the global QUIC/IP denylist and the
+    // default app policy.
+    append_firewall_rule_group(&mut rules, firewall_rules, "allow", family);
+    append_firewall_rule_group(&mut rules, firewall_rules, "block", family);
     if block_quic {
         rules.push(vec![
             "-m".into(), "comment".into(), "--comment".into(), "rethink-quic".into(),
@@ -1111,13 +1234,14 @@ impl Firewall {
                 // When the transparent TCP proxy is armed, drop QUIC (UDP/443)
                 // so browsers fall back to TCP and pass through the proxy,
                 // where SNI blocklist enforcement and the exit apply.
-                let rules = app_rules_with_bypass(
+                let rules = app_rules_with_firewall_rules(
                     &conf.firewall.policy,
                     &conf.firewall.apps,
                     own_uid,
                     &firewall_bypass,
                     &conf.firewall.ip_denylist,
                     conf.firewall.block_quic || conf.proxy.enabled,
+                    &conf.firewall.rules,
                     family_of(binary),
                 );
                 for rule in &rules {
@@ -1264,6 +1388,47 @@ impl Firewall {
                     let bytes = parts[1].parse::<u64>().unwrap_or(0);
                     out.insert(uid, (pkts, bytes));
                 }
+            }
+        }
+        out
+    }
+
+    /// Aggregate packet/byte counters for user-defined firewall rules from
+    /// both iptables and ip6tables. Rules can span multiple generated lines;
+    /// counters are summed per `rethink-rule:<id>` comment.
+    pub fn rule_counters(&self) -> HashMap<String, (u64, u64)> {
+        let mut out: HashMap<String, (u64, u64)> = HashMap::new();
+        if self.dry_run {
+            return out;
+        }
+        for binary in [&self.iptables, &self.ip6tables] {
+            let argv = vec![
+                binary.clone(), "-w".into(), "-t".into(), "filter".into(),
+                "-L".into(), CHAIN_APPS.into(), "-vnx".into(),
+            ];
+            let (code, stdout, _) = self.run(&argv);
+            if code != 0 {
+                continue;
+            }
+            for line in stdout.lines() {
+                let Some(pos) = line.find("rethink-rule:") else { continue };
+                let rest = &line[pos + "rethink-rule:".len()..];
+                let id: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                if id.is_empty() {
+                    continue;
+                }
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let pkts = parts[0].parse::<u64>().unwrap_or(0);
+                let bytes = parts[1].parse::<u64>().unwrap_or(0);
+                let entry = out.entry(id).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(pkts);
+                entry.1 = entry.1.saturating_add(bytes);
             }
         }
         out

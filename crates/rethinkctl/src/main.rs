@@ -14,7 +14,7 @@ fn usage() {
   setup [--standard] [--dry-run]  install + enable at boot with admin prompt (falls back to limited standard mode)
   autostart on|off|status         per-user login autostart for standard mode
   root-autostart on|off|status    root system service boot autostart (asks admin once if needed)
-  on | off                        enable/disable protection\n  block <domain>                  block a domain\n  allow <domain>                  allow a domain (overrides lists)\n  unblock <domain>                remove a per-domain rule\n  app list                        list apps\n  app block|allow|reset <uid>     per-app firewall rule\n  set-policy allow|block          default app policy\n  list                            show blocklists\n  refresh                         re-download enabled lists\n  test <domain>                   check a domain against the rules\n  dns                             show DNS settings\n  upstream <type> [url]           set upstream (system|doh|dot|plain)\n  blockmode [mode]                show/set blocked reply (sinkhole|nxdomain|servfail|refused)\n  mode [both|dns|firewall]        show/set filtering modules\n  proxy                           show proxy settings + imported profiles\n  proxy-check-ips                 probe every saved profile and list its public IP + duplicates\n  proxy-set <type> <host> <port> [user]\n  proxy-on | proxy-off\n  proxy-import <file|-> [--activate] [--replace]\n  proxy-import --url <url> [--activate] [--replace]\n  proxy-import-wg <file|-> [--name N] [--country CC] [--activate]  import a WireGuard .conf\n  proxy-use <index>               activate an imported profile\n  proxy-remove <index>            delete an imported profile\n  proxy-test [host:port] [--index N]  test CONNECT/SOCKS5 tunnel\n  proxy-ip [--direct]             show the current public IP (through the proxy unless --direct)\n  proxy-rotate                    rotate to the next saved proxy and verify its public IP\n  proxy-release <ip|profile> [--use] | --all  release a public IP/profile from cooldown (optionally switch now)\n  proxy-auto on|off|status [--every-min N | --every-sec N]  automatic public-IP rotation\n  log [-n N]                      tail the DNS query log\n  bypass                          show DNS bypass status\n  bypass on|off                   enable/disable bypass profile\n  bypass probe [--full] [--apply] probe DoH/DoT endpoints\n  bypass activate                 probe (if needed) and apply bypass\n  bypass set <key> <value>        update a bypass setting\n  ui [--open]                     print (and optionally open) the web UI URL\n  token [--rotate]                show or rotate the API token\n"
+  on | off                        enable/disable protection\n  block <domain>                  block a domain\n  allow <domain>                  allow a domain (overrides lists)\n  unblock <domain>                remove a per-domain rule\n  app list                        list apps\n  app block|allow|reset <uid>     per-app firewall rule\n  set-policy allow|block          default app policy\n  firewall list                   custom firewall rules + what each blocked\n  firewall add <name> [--id ID] [--action block|allow] [--app UID[,UID]] [--domain D[,D]] [--ip CIDR[,CIDR]] [--port P[,P]] [--protocol any|tcp|udp] [--note TEXT] [--disabled]\n  firewall update <id> [--name N] [--action block|allow] [--app UID[,UID]] [--domain D[,D]] [--ip CIDR[,CIDR]] [--port P[,P]] [--protocol any|tcp|udp] [--note TEXT]\n  firewall enable|disable|toggle <id> | firewall delete <id>\n  list                            show blocklists\n  refresh                         re-download enabled lists\n  test <domain>                   check a domain against the rules\n  dns                             show DNS settings\n  upstream <type> [url]           set upstream (system|doh|dot|plain)\n  blockmode [mode]                show/set blocked reply (sinkhole|nxdomain|servfail|refused)\n  mode [both|dns|firewall]        show/set filtering modules\n  proxy                           show proxy settings + imported profiles\n  proxy-check-ips                 probe every saved profile and list its public IP + duplicates\n  proxy-set <type> <host> <port> [user]\n  proxy-on | proxy-off\n  proxy-import <file|-> [--activate] [--replace]\n  proxy-import --url <url> [--activate] [--replace]\n  proxy-import-wg <file|-> [--name N] [--country CC] [--activate]  import a WireGuard .conf\n  proxy-use <index>               activate an imported profile\n  proxy-remove <index>            delete an imported profile\n  proxy-test [host:port] [--index N]  test CONNECT/SOCKS5 tunnel\n  proxy-ip [--direct]             show the current public IP (through the proxy unless --direct)\n  proxy-rotate                    rotate to the next saved proxy and verify its public IP\n  proxy-release <ip|profile> [--use] | --all  release a public IP/profile from cooldown (optionally switch now)\n  proxy-auto on|off|status [--every-min N | --every-sec N]  automatic public-IP rotation\n  log [-n N]                      tail the DNS query log\n  bypass                          show DNS bypass status\n  bypass on|off                   enable/disable bypass profile\n  bypass probe [--full] [--apply] probe DoH/DoT endpoints\n  bypass activate                 probe (if needed) and apply bypass\n  bypass set <key> <value>        update a bypass setting\n  ui [--open]                     print (and optionally open) the web UI URL\n  token [--rotate]                show or rotate the API token\n"
     );
 }
 
@@ -37,6 +37,87 @@ fn get<'a>(args: &'a [String], index: usize) -> Result<&'a str, String> {
     args.get(index)
         .map(|s| s.as_str())
         .ok_or_else(|| format!("missing argument at position {}", index + 1))
+}
+
+/// Parse options shared by `firewall add` and `firewall update`.
+fn parse_firewall_options(
+    items: &[String],
+    payload: &mut serde_json::Map<String, Value>,
+    allow_id: bool,
+) -> Result<(), String> {
+    let append = |payload: &mut serde_json::Map<String, Value>, key: &str, raw: &str| {
+        let entry = payload
+            .entry(key.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = entry.as_array_mut() {
+            for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                arr.push(json!(part));
+            }
+        }
+    };
+    let mut i = 0;
+    while i < items.len() {
+        let opt = items[i].as_str();
+        match opt {
+            "--name" => {
+                i += 1;
+                let v = items.get(i).ok_or("--name needs a value")?;
+                payload.insert("name".into(), json!(v));
+            }
+            "--id" if allow_id => {
+                i += 1;
+                let v = items.get(i).ok_or("--id needs a value")?;
+                payload.insert("id".into(), json!(v));
+            }
+            "--action" => {
+                i += 1;
+                let v = items.get(i).ok_or("--action needs block|allow")?;
+                if v != "block" && v != "allow" {
+                    return Err("--action must be block or allow".into());
+                }
+                payload.insert("action".into(), json!(v));
+            }
+            "--protocol" => {
+                i += 1;
+                let v = items.get(i).ok_or("--protocol needs any|tcp|udp")?;
+                payload.insert("protocol".into(), json!(v));
+            }
+            "--note" => {
+                i += 1;
+                let v = items.get(i).ok_or("--note needs a value")?;
+                payload.insert("note".into(), json!(v));
+            }
+            "--app" | "--apps" | "--uid" => {
+                i += 1;
+                let v = items.get(i).ok_or("--app needs a UID or comma list")?;
+                append(payload, "app_uids", v);
+            }
+            "--domain" | "--domains" => {
+                i += 1;
+                let v = items.get(i).ok_or("--domain needs a value")?;
+                append(payload, "domains", v);
+            }
+            "--ip" | "--ips" => {
+                i += 1;
+                let v = items.get(i).ok_or("--ip needs a CIDR or comma list")?;
+                append(payload, "ips", v);
+            }
+            "--port" | "--ports" => {
+                i += 1;
+                let v = items.get(i).ok_or("--port needs a port or comma list")?;
+                append(payload, "ports", v);
+            }
+            "--disabled" => {
+                payload.insert("enabled".into(), json!(false));
+            }
+            "--enabled" => {
+                payload.insert("enabled".into(), json!(true));
+            }
+            other => return Err(format!("unknown firewall option: {other}")),
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 fn run(args: &[String]) -> Result<i32, String> {
@@ -468,6 +549,145 @@ fn run(args: &[String]) -> Result<i32, String> {
                     println!("ipblock {sub} {cidr}");
                 }
                 other => return Err(format!("unknown ipblock action: {other} (use list|add|remove)")),
+            }
+            Ok(0)
+        }
+        "firewall" => {
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("list");
+            match sub {
+                "list" | "rules" | "status" => {
+                    let data = call("GET", "/api/firewall/rules", None)?;
+                    let rules = data["rules"].as_array().cloned().unwrap_or_default();
+                    if rules.is_empty() {
+                        println!("no custom firewall rules");
+                    }
+                    for rule in rules {
+                        let enabled = rule["enabled"].as_bool().unwrap_or(false);
+                        let mark = if enabled { "x" } else { " " };
+                        println!(
+                            "[{mark}] {:<20} {:<5} {}",
+                            rule["id"].as_str().unwrap_or("?"),
+                            rule["action"].as_str().unwrap_or("?"),
+                            rule["name"].as_str().unwrap_or("?")
+                        );
+                        let list = |key: &str| -> String {
+                            rule[key]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| match v {
+                                            Value::String(s) => Some(s.clone()),
+                                            Value::Number(n) => Some(n.to_string()),
+                                            _ => None,
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                                .unwrap_or_default()
+                        };
+                        let domains = list("domains");
+                        let ips = list("ips");
+                        let apps = list("app_uids");
+                        let ports = list("ports");
+                        let protocol = rule["protocol"].as_str().unwrap_or("any");
+                        let detail = [
+                            (!domains.is_empty()).then(|| format!("domains={domains}")),
+                            (!ips.is_empty()).then(|| format!("ips={ips}")),
+                            (!apps.is_empty()).then(|| format!("apps={apps}")),
+                            (!ports.is_empty()).then(|| format!("ports={ports}")),
+                            (protocol != "any").then(|| format!("protocol={protocol}")),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                        if !detail.is_empty() {
+                            println!("      {detail}");
+                        }
+                        println!(
+                            "      blocked={} (dns={}) packets={} bytes={}",
+                            rule["blocked"].as_u64().unwrap_or(0),
+                            rule["blocked_queries"].as_u64().unwrap_or(0),
+                            rule["packets"].as_u64().unwrap_or(0),
+                            rule["bytes"].as_u64().unwrap_or(0)
+                        );
+                        for ev in rule["recent_blocked"].as_array().cloned().unwrap_or_default().iter().take(5) {
+                            let app = ev["app"].as_str().filter(|s| !s.is_empty()).unwrap_or("unknown app");
+                            let uid = ev["uid"].as_u64().map(|u| format!(" ({u})")).unwrap_or_default();
+                            println!(
+                                "      - {} {} {}{} x{}",
+                                ev["kind"].as_str().unwrap_or("?"),
+                                ev["target"].as_str().unwrap_or("?"),
+                                app,
+                                uid,
+                                ev["count"].as_u64().unwrap_or(1)
+                            );
+                        }
+                    }
+                }
+                "add" => {
+                    let name = get(args, 2)?.to_string();
+                    let mut payload = serde_json::Map::new();
+                    payload.insert("name".into(), json!(name));
+                    parse_firewall_options(&args[3..], &mut payload, true)?;
+                    let result = call("POST", "/api/firewall/rules", Some(&Value::Object(payload)))?;
+                    let saved = result["rules"]
+                        .as_array()
+                        .and_then(|a| a.last())
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    println!(
+                        "saved rule {} ({})",
+                        saved["id"].as_str().unwrap_or("?"),
+                        saved["name"].as_str().unwrap_or("?")
+                    );
+                }
+                "update" | "edit" => {
+                    let id = get(args, 2)?.to_string();
+                    let mut payload = serde_json::Map::new();
+                    parse_firewall_options(&args[3..], &mut payload, false)?;
+                    if payload.is_empty() {
+                        return Err("firewall update needs at least one option".into());
+                    }
+                    call(
+                        "PUT",
+                        &format!("/api/firewall/rules/{id}"),
+                        Some(&Value::Object(payload)),
+                    )?;
+                    println!("updated rule {id}");
+                }
+                "enable" | "disable" | "toggle" => {
+                    let id = get(args, 2)?.to_string();
+                    let enabled = match sub {
+                        "enable" => true,
+                        "disable" => false,
+                        _ => {
+                            let data = call("GET", "/api/firewall/rules", None)?;
+                            let current = data["rules"]
+                                .as_array()
+                                .and_then(|a| a.iter().find(|r| r["id"].as_str() == Some(id.as_str())))
+                                .and_then(|r| r["enabled"].as_bool())
+                                .ok_or_else(|| format!("firewall rule '{id}' not found"))?;
+                            !current
+                        }
+                    };
+                    call(
+                        "POST",
+                        &format!("/api/firewall/rules/{id}/toggle"),
+                        Some(&json!({"enabled": enabled})),
+                    )?;
+                    println!("rule {id}: {}", if enabled { "enabled" } else { "disabled" });
+                }
+                "delete" | "remove" => {
+                    let id = get(args, 2)?.to_string();
+                    call("DELETE", &format!("/api/firewall/rules/{id}"), None)?;
+                    println!("deleted rule {id}");
+                }
+                other => {
+                    return Err(format!(
+                        "unknown firewall action: {other} (use list|add|update|enable|disable|toggle|delete)"
+                    ))
+                }
             }
             Ok(0)
         }
@@ -933,6 +1153,24 @@ fn run(args: &[String]) -> Result<i32, String> {
                     .unwrap_or("could not determine public IP");
                 Err(format!("public IP check failed: {err}"))
             }
+        }
+        "proxy-dedupe" => {
+            let probe_missing = !args.iter().any(|a| a == "--no-probe");
+            let replace_with_tor = !args.iter().any(|a| a == "--keep-duplicates");
+            let result = call_timeout(
+                "POST",
+                "/api/proxy/profiles/dedupe",
+                Some(&json!({"probe_missing": probe_missing, "replace_with_tor": replace_with_tor})),
+                Duration::from_secs(300),
+            )?;
+            println!("{}", result.get("message").and_then(|v| v.as_str()).unwrap_or("dedupe complete"));
+            if let Some(removed) = result.get("removed").and_then(|v| v.as_array()) {
+                for r in removed { println!("  removed {} ({})", r.get("name").and_then(|v| v.as_str()).unwrap_or("?"), r.get("ip").and_then(|v| v.as_str()).unwrap_or("?")); }
+            }
+            if let Some(added) = result.get("added").and_then(|v| v.as_array()) {
+                for a in added { println!("  added {} {}://{}:{}", a.get("name").and_then(|v| v.as_str()).unwrap_or("?"), a.get("kind").and_then(|v| v.as_str()).unwrap_or("?"), a.get("host").and_then(|v| v.as_str()).unwrap_or("?"), a.get("port").and_then(|v| v.as_u64()).unwrap_or(0)); }
+            }
+            Ok(0)
         }
         "proxy-rotate" => {
             let data = call_timeout(

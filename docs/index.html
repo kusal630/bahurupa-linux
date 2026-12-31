@@ -249,11 +249,11 @@ section.story{justify-content:flex-end;min-height:100vh;min-height:100svh}
 <section><div class="box"><svg class="still" viewBox="0 0 64 64" aria-hidden="true"><path d="M54 8C28 8 14 24 14 46c22 2 40-10 40-38zM10 56l30-32"/></svg><h2>Light, built in Rust</h2><p>Designed to be easy on memory and battery. On Linux it can run at root level if you allow it.</p><p class="more">Rust prevents many common memory errors without a garbage collector, which suits an app that runs all day.</p></div></section>
 <section><div class="box" id="download"><h2>Your next connection is your choice</h2><p>Download Bahurupa and decide how it travels.</p><p><a class="button" href="LINK_WINDOWS">Windows</a> <a class="button" href="LINK_MAC">macOS (Apple Silicon)</a> <a class="button" href="LINK_MACINTEL">macOS (Intel)</a> <a class="button" href="LINK_LINUX">Linux</a></p></div></section>
 <section class="name"><div class="forms" aria-hidden="true"><i style="--x:8%;--y:12%;--s:9rem;--d:-0s"></i><i style="--x:70%;--y:8%;--s:12rem;--d:-3s"></i><i style="--x:12%;--y:68%;--s:13rem;--d:-6s"></i><i style="--x:72%;--y:72%;--s:9rem;--d:-9s"></i><i style="--x:40%;--y:40%;--s:18rem;--d:-2s"></i><i style="--x:85%;--y:42%;--s:6rem;--d:-5s"></i><i style="--x:2%;--y:40%;--s:7rem;--d:-8s"></i><i style="--x:46%;--y:84%;--s:8rem;--d:-11s"></i><b>बहु</b><b>रूप</b></div><div class="box"><h2>Why “Bahurupa”?</h2><p class="word"><b>बहु</b> bahu, many</p><p class="word"><b>रूप</b> rupa, form</p><p>Many forms. Your device can appear from different addresses and take different routes, and you choose which.</p></div></section>
-<section><div class="box"><h2>Support the developer</h2><p>Bahurupa is built by one developer. If it helps you, a coffee keeps it growing.</p><p>Like it? A star helps others find Bahurupa.</p><p><a class="button" href="GITHUB_LINK" target="_blank" rel="noopener">★ Star on GitHub</a> <a class="button" href="https://buymeacoffee.com/kusal630" target="_blank" rel="noopener">Buy me a coffee</a></p></div></section>
+<section><div class="box"><h2>Support the project</h2><p>Bahurupa is an independent open-source project. If it helps you, starring it helps others find it.</p><p><a class="button" href="GITHUB_LINK" target="_blank" rel="noopener">★ Star on GitHub</a></p></div></section>
 </main>
 <footer>
 <img src="logo.png" alt="Bahurupa logo" width="56" height="56">
-<nav aria-label="Footer"><a href="FEEDBACK_LINK">Send feedback</a><a href="ISSUES_LINK">Report a bug</a><a href="FEATURE_LINK">Request a feature</a><a href="FEATURE_MAIL">Email a feature idea</a><a href="GITHUB_LINK">GitHub</a><a href="CONTACT_LINK">Contact</a><a href="#download">Download</a><a href="https://buymeacoffee.com/kusal630">Support</a></nav>
+<nav aria-label="Footer"><a href="FEEDBACK_LINK">Send feedback</a><a href="ISSUES_LINK">Report a bug</a><a href="FEATURE_LINK">Request a feature</a><a href="FEATURE_MAIL">Email a feature idea</a><a href="GITHUB_LINK">GitHub</a><a href="CONTACT_LINK">Contact</a><a href="#download">Download</a></nav>
 <details><summary>Privacy</summary><p>This page sets no cookies and runs no analytics. Your browser contacts GitHub to find the latest download, and the site’s host may log visitor IP addresses.</p></details>
 <p class="legal"><strong>Disclaimer.</strong> Bahurupa is provided “as is”, without any warranty or guarantee. Features may not work on every device or network. Use it at your own risk and only in line with the laws and network rules that apply to you.</p>
 <p class="legal">Tor is a trademark of <a href="https://www.torproject.org">The Tor Project</a>. WireGuard is a registered trademark of Jason A. Donenfeld (<a href="https://www.wireguard.com">wireguard.com</a>). Cloudflare and WARP are trademarks of Cloudflare, Inc. Bahurupa is an independent project and is not affiliated with, endorsed or sponsored by any of them.</p>
@@ -343,10 +343,9 @@ const L=window.LINKS||{},repo=L.repo&&L.repo!=='USER/REPO'?L.repo:'',gh=repo?'ht
 const set=(q,url)=>document.querySelectorAll(q).forEach(a=>{if(url){a.href=url;a.hidden=false}else a.hidden=true});
 const map={FEATURE_MAIL:L.featureMail,GITHUB_LINK:gh,ISSUES_LINK:gh&&gh+'/issues',FEATURE_LINK:gh&&gh+'/issues/new',CONTACT_LINK:L.contact,FEEDBACK_LINK:L.feedback||(gh&&gh+'/issues/new')};
 for(const k in map)set(`a[href="${k}"]`,map[k]);
-set('a[href^="https://buymeacoffee.com"]',L.coffee);
 const os={windows:['LINK_WINDOWS','windows_x86_64.zip'],mac:['LINK_MAC','macos_arm64.tar.gz'],macintel:['LINK_MACINTEL','macos_x86_64.tar.gz'],linux:['LINK_LINUX','amd64.deb']};
 // direct links to a known release, used until GitHub answers with a newer one
-const known='0.10.0';
+const known='0.11.0';
 const btn={};
 for(const k in os){btn[k]=document.querySelector(`a[href="${os[k][0]}"]`);
   const u=L[k]||(gh&&`${gh}/releases/download/v${known}/bahurupa_${known}_${os[k][1]}`);

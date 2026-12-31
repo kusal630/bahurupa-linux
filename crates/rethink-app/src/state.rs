@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
-pub const PAGE_NAMES_SORTED: &str = "about,bypass,configure,dns,firewall,home,logs,proxy,stats";
+pub const PAGE_NAMES_SORTED: &str = "about,applications,bypass,configure,dns,firewall,home,logs,proxy,stats";
 
 #[derive(Clone)]
 pub struct Snapshot {

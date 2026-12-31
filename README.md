@@ -2,14 +2,14 @@
 
 **System-wide DNS firewall, per-app blocker, transparent proxy and encrypted DNS / filtered-network bypass toolkit for Linux desktops — a native Rust workspace inspired by modern Android DNS firewall apps.**
 
-🌐 **[Website and downloads](https://kusal630.github.io/bahurupa-linux/)** · ☕ **[Buy Me a Coffee](https://buymeacoffee.com/kusal630)**
+🌐 **[Website and downloads](https://kusal630.github.io/bahurupa-linux/)**
 
 > **Platform support:** Linux is the primary supported platform. Windows and macOS builds run in [limited mode](#windows--macos-limited-mode): the firewall, port-53 hijack and transparent proxy are Linux-only.
 
 Bahurupa runs one small daemon that can own DNS for the whole system, installs dedicated `iptables`/`ip6tables` chains for per-app policy, and transparently routes outbound TCP through your own HTTP/SOCKS5 or TLS-wrapped proxy. Everything is controlled from the native desktop app, the local web UI on `127.0.0.1:8777`, or the `rethinkctl` CLI.
 
 * **Daemon**: `rethinkd` — Rust binary (std threads + blocking I/O, no async runtime), ~2.7 MB stripped, about 4 MB idle RSS in standard mode; the GeoIP range table loads lazily only while the Statistics page is open.
-* **Desktop app**: `rethink-app` — native `eframe`/`egui` window (no browser, no Python/GTK bindings needed) with bundled Inter and JetBrains Mono typography: Home, Firewall, DNS & Blocklists, Unrestricted Network, Proxy, Logs & Activity, Statistics, Configure, About. Layouts adapt from a 360×320 tile through half/quarter/stacked COSMIC/Pop!_OS tilings to full screen.
+* **Desktop app**: `rethink-app` — native `eframe`/`egui` window (no browser, no Python/GTK bindings needed) with bundled Inter and JetBrains Mono typography: Home, Applications, Firewall, DNS & Blocklists, Unrestricted Network, Proxy, Logs & Activity, Statistics, Configure, About. Layouts adapt from a 360×320 tile through half/quarter/stacked COSMIC/Pop!_OS tilings to full screen.
 * **Web UI**: embedded vanilla HTML/CSS/JS served by the daemon itself — no CDN, no build step, works offline.
 * **CLI**: `rethinkctl` — terminal parity for every feature including `bypass`.
 * **Packaging**: `.deb` + systemd unit running with only `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, `CAP_NET_RAW`, `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` (the last two only for local `/proc` socket→application attribution, including other desktop users’ processes and systemd-resolved varlink clients), AppStream metainfo, one canonical `io.github.kusal630.Bahurupa.desktop` launcher plus `rethinkd-web.desktop` (the legacy duplicate `rethinkd.desktop` is removed on upgrade), desktop/icon assets, optional `rethink-warp-helper` for Tor/opt-in WARP exit pools, `rethink-wg-helper` auto-install for WireGuard `.conf` imports, and a Flatpak standard-mode manifest for COSMIC Store/Flathub metadata review.
@@ -26,10 +26,12 @@ Bahurupa runs one small daemon that can own DNS for the whole system, installs d
 | **DNS filtering** | UDP+TCP server on `127.0.0.1:5300` (+ `127.0.0.42:53` when privileged), all port-53 traffic nat-redirected into it | ad / tracker / malware / social / gambling / adult / crypto lists with descriptions, auto-fetch when enabled or missing at startup, one-click preset lists (HaGeZi, OISD, Phishing Army, StevenBlack), custom URL lists with format auto-detection, per-domain block & allow with `*.wildcard` and `re:<regex>` rules, local DNS rewrites, sinkhole / NXDOMAIN / SERVFAIL / REFUSED replies, live query log |
 | **Encrypted DNS** | DoH (RFC 8484) + DoT (RFC 7858) over rustls with bootstrap IPs for well-known resolvers | system / plain / DoH / DoT upstreams; custom resolvers |
 | **Unrestricted Network** | Probes DoH/DoT/plain candidates, auto-selects the first working resolver, enables encrypted DNS + port-53 hijack; optional Tor-default helper (`rethink-warp-helper`) and opt-in WARP/MASQUE HTTP/2 exits over TCP/443 when SNI/category filtering blocks sites | `rethinkctl bypass probe\|activate`, API and UI page; distinguishes configured-but-unprobed state from verified probe results instead of claiming “armed” with no reachable resolver; Tor default 40 slots, WARP explicit opt-in with Cloudflare data disclosure; honest limitations listed in the app |
-| **Per-app firewall** | `RETHINK_APPS` chain jumped from `OUTPUT`, matched on `owner --uid-owner` | allow-list or block-list policy, per-app counters, full application discovery from `/proc` plus installed system/user/Flatpak/Snap `.desktop` entries (enforcement stays per UID), optional QUIC/UDP-443 block, IPv4/IPv6 destination denylist, per-app connection/process monitor (`/api/apps/usage`) with larger 3+ row / fast-scroll scroll panes |
+| **Applications page** | Dedicated tab to select any running or installed app and inspect its network activity | per-app allowed/blocked DNS query counts, recent allowed and blocked queries with originating app attribution, inline **Block** / **Unblock** actions for individual domains, recent proxy/firewall events, per-app privacy preset, firewall allow/block/reset, and separate **DNS / firewall / proxy / DNS-hijack** bypass permissions (or bypass all layers at once) — all under one page |
+| **Per-app firewall** | `RETHINK_APPS` chain jumped from `OUTPUT`, matched on `owner --uid-owner` | allow-list or block-list policy, per-app counters, full application discovery from `/proc` plus installed system/user/Flatpak/Snap `.desktop` entries (enforcement stays per UID), optional QUIC/UDP-443 block, IPv4/IPv6 destination denylist, per-app connection/process monitor (`/api/apps/usage`) |
+| **Custom firewall rules** | User-defined rulesets combining apps, domains (`*.wildcard`, `re:regex`), destination IP/CIDRs, ports and protocol | Rules are selectable/enabled per rule, enforced in the DNS matcher, transparent proxy and `RETHINK_APPS` iptables chain with `rethink-rule:<id>` comments; blocked queries and packets are attributed to the rule and shown under it in Firewall and Applications, and any blocked query can be allowed per-domain to grant higher privilege (`rethinkctl firewall list/add/update/enable/disable/delete`, API `/api/firewall/rules`) |
 | **Transparent proxy** | `RETHINK_PROXY` chain REDIRECTs outbound TCP to a local listener which dials via your proxy | HTTP CONNECT, SOCKS5, and TLS-wrapped `https` / `socks5s` on TCP/443; LAN/domain bypass rules; configurable redirect-exempt CIDRs (defaults cover WARP endpoints so local tunnel helpers never loop) |
 | **Tailscale private networks** | Exempts `tailscale0`, `100.64.0.0/10`, `fd7a:115c:a1e0::/48` and MagicDNS (`100.100.100.100:53`, `fd7a:115c:a1e0::53`) from DNS hijack, proxy redirect and app firewall; enables IPv4/IPv6 forwarding best-effort and persists it via the `.deb` | Tailnet peers/MagicDNS stay reachable even under strict filtering; live sysctl changes require root approval (`sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1`) |
-| **Public-IP rotation** | Cycles round-robin through saved proxy profiles and verifies the exit public IP through each tunnel | Manual “Rotate IP” action + timed automatic rotation (1 s–30 days); **strict**: rotation selects only a genuinely fresh public IP that differs from the current IP and whose profile/IP is not in the cooldown pool — it probes cooled-down profiles too (so changed WARP IPs are noticed) but never silently reuses a previous IP and fails honestly when none is fresh; skips dead endpoints/siblings; probes every saved profile to list its observed public IP and report duplicate/shared IPs honestly; per-exit **Use again / Clear cooldown / Clear all cooldowns** controls (API `POST /api/proxy/rotation/release`, CLI `proxy-release`) let you explicitly make an IP/profile available again |
+| **Public-IP rotation** | Cycles round-robin through saved proxy profiles and verifies the exit public IP through each tunnel | Manual “Rotate IP” action + timed automatic rotation (1 s–30 days); **strict**: rotation selects only a genuinely fresh public IP that differs from the current IP and whose profile/IP is not in the cooldown pool — it probes cooled-down profiles too (so changed WARP IPs are noticed) but never silently reuses a previous IP and fails honestly when none is fresh; skips dead endpoints/siblings; probes every saved profile to list its observed public IP and report duplicate/shared IPs honestly; per-exit **Use again / Clear cooldown / Clear all cooldowns** controls (API `POST /api/proxy/rotation/release`, CLI `proxy-release`) let you explicitly make an IP/profile available again; **`proxy-dedupe`** keeps one WARP exit per unique public IP and replaces removed duplicate WARP profiles with extra credential-isolated Tor profiles (API `POST /api/proxy/profiles/dedupe`) |
 | **Activity & stats** | persisted rolling hour + 24h (`0600` local state files) | queries/min series, top blocked domains plus “Top requested domains — allowed & blocked” with allowed/blocked counts and originating application attribution for both allowed and blocked lookups (best-effort `/proc` socket lookup on Linux; blocked proxy SNI/Host rejects included), DNS/firewall/proxy/system event feed with per-event `app` badge and separately retained blocked entries, independent scroll panes, inline **Block domain** actions from Logs/DNS rows, Home **All logs** scoped to the clicked query, mode-aware logging (DNS queries pause in firewall-only mode; firewall drop events appear as activity), GeoIP country/ASN stats. Query logs, activity events, statistics and app-usage samples survive daemon restarts and package updates. When the transparent proxy is enabled, QUIC (UDP/443) is dropped so browsers fall back to TCP, and TLS SNI / HTTP Host is checked against the same enabled blocklists (including Adult content) so apps using their own DoH cannot bypass DNS-list blocking. |
 
 Everything is undoable: `rethinkctl off` or the UI switch removes our chains/jumps and leaves the rest of your firewall untouched, because rules only live in our own chains.
@@ -85,7 +87,7 @@ RETHINK_CONFIG="$TMP/config.json" ./target/release/rethink-app --ui          # p
 
 ```bash
 make deb
-sudo dpkg -i dist/bahurupa_0.10.0_amd64.deb
+sudo dpkg -i dist/bahurupa_0.11.0_amd64.deb
 sudo apt-get install -f        # pulls in iptables / xdg-utils if needed
 ```
 
@@ -213,6 +215,9 @@ rethinkctl rewrite <domain|*.domain> <ip>     # local DNS A/AAAA rewrite (rewrit
 rethinkctl app list                     # per-app firewall rules
 rethinkctl app block|allow|reset <uid>
 rethinkctl app usage                    # per-app connection/process monitor
+rethinkctl firewall list                # custom firewall rules and what each blocked
+rethinkctl firewall add <name> [--action block|allow] [--app UID] [--domain D] [--ip CIDR] [--port P] [--protocol any|tcp|udp]
+rethinkctl firewall enable|disable|delete <id>
 rethinkctl quic on|off|status           # block outbound QUIC (UDP/443)
 rethinkctl ipblock list|add|remove      # destination IP/CIDR denylist
 rethinkctl set-policy allow|block
@@ -229,6 +234,7 @@ rethinkctl proxy-on | proxy-off
 rethinkctl proxy-ip [--direct]          # show observed public IP (direct or via proxy)
 rethinkctl proxy-rotate                 # rotate to next verified proxy exit
 rethinkctl proxy-release <ip|profile> [--use] | --all  # release a cooldown entry (optionally switch now)
+rethinkctl proxy-dedupe                 # keep one WARP per unique public IP; replace duplicates with Tor profiles
 rethinkctl proxy-auto on|off|status [--every-min N | --every-sec N]
 rethinkctl log [-n N]                   # tail the DNS query log
 rethinkctl bypass status                # DNS bypass status + probe results
@@ -415,12 +421,12 @@ from breaking the overlay.
 
 ## API & web UI
 
-The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.5). All `/api/*` routes except `/api/session` require `X-Auth-Token` or the `rethink_token` cookie. Bypass routes: `GET/POST /api/bypass`, `POST /api/bypass/probe`, `POST /api/bypass/activate`, `POST /api/bypass/disable`. Proxy rotation routes: `GET/POST /api/proxy/public-ip`, `POST /api/proxy/rotate`, `POST /api/proxy/rotation`, `POST /api/proxy/rotation/release` (release one/more cooldown entries and optionally switch now), `POST /api/proxy/profiles/refresh` (probe all saved profiles and return per-profile `public_ip` + `exit_ips` duplicate summary), `GET/POST /api/proxy` profile `public_ip`/`ip_probe` fields; `POST /api/proxy` also validates `exempt_cidrs`. Blocklist routes return category descriptions and preset catalog (`GET /api/blocklists`), support `POST /api/blocklists/refresh?background=1`, and WireGuard routes include `POST /api/proxy/import-wireguard` and `POST /api/proxy/wireguard/helper` (auto-install). v0.4 added `GET /api/apps/usage`, `POST /api/firewall` (QUIC block + IP denylist), `POST/DELETE /api/dns/rewrite[/<domain>]`, `GET /api/service`, and `POST /api/service/autostart`. Static web UI assets are embedded in the daemon binary.
+The loopback HTTP API is documented in [`docs/api.md`](docs/api.md) (v0.5). All `/api/*` routes except `/api/session` require `X-Auth-Token` or the `rethink_token` cookie. Bypass routes: `GET/POST /api/bypass`, `POST /api/bypass/probe`, `POST /api/bypass/activate`, `POST /api/bypass/disable`. Proxy rotation routes: `GET/POST /api/proxy/public-ip`, `POST /api/proxy/rotate`, `POST /api/proxy/rotation`, `POST /api/proxy/rotation/release` (release one/more cooldown entries and optionally switch now), `POST /api/proxy/profiles/refresh` (probe all saved profiles and return per-profile `public_ip` + `exit_ips` duplicate summary), `POST /api/proxy/profiles/dedupe` (keep one WARP profile per unique public IP and replace removed duplicates with credential-isolated Tor profiles), `GET/POST /api/proxy` profile `public_ip`/`ip_probe` fields; `POST /api/proxy` also validates `exempt_cidrs`. Blocklist routes return category descriptions and preset catalog (`GET /api/blocklists`), support `POST /api/blocklists/refresh?background=1`, and WireGuard routes include `POST /api/proxy/import-wireguard` and `POST /api/proxy/wireguard/helper` (auto-install). v0.4 added `GET /api/apps/usage`, `POST /api/firewall` (QUIC block + IP denylist), custom firewall rule routes `GET/POST /api/firewall/rules` and `PUT/POST/DELETE /api/firewall/rules/<id>` plus `POST /api/firewall/rules/<id>/toggle`, `POST/DELETE /api/dns/rewrite[/<domain>]`, `GET /api/service`, and `POST /api/service/autostart`. Static web UI assets are embedded in the daemon binary.
 
 ## Repository layout
 
 ```text
-Cargo.toml                  Rust workspace (version 0.10.0)
+Cargo.toml                  Rust workspace (version 0.11.0)
 crates/rethink-core/        library: config, activity, dns (wire/upstream/server),
                             blocklists, http_client (rustls), firewall, proxy, geo,
                             bypass, client, util
@@ -518,7 +524,7 @@ laws that apply to you. You are responsible for how you configure and use it.
 
 ## Contributors
 
-- **kusal630** — creator, maintainer and project owner.
+- Project maintainer.
 - **OpenCode** — AI coding agent contributing implementation, testing,
   documentation, packaging and release engineering.
 

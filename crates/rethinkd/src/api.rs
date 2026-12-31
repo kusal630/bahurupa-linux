@@ -318,6 +318,14 @@ fn bad(msg: impl Into<String>) -> (u16, String) {
     (400, msg.into())
 }
 
+fn rule_api_error(err: String) -> (u16, String) {
+    if let Some(rest) = err.strip_prefix("not found:") {
+        (404, rest.trim().to_string())
+    } else {
+        (400, err)
+    }
+}
+
 fn route(
     daemon: &Arc<Daemon>,
     method: &str,
@@ -357,6 +365,34 @@ fn route(
         ("POST", ["api", "firewall"]) => {
             daemon.configure_firewall(payload).map_err(bad)?;
             Ok(daemon.apps())
+        }
+        ("GET", ["api", "firewall", "rules"]) => Ok(daemon.firewall_rules_status()),
+        ("POST", ["api", "firewall", "rules"]) => {
+            daemon.upsert_firewall_rule(payload, None).map_err(rule_api_error)
+        }
+        ("PUT", ["api", "firewall", "rules", id])
+        | ("POST", ["api", "firewall", "rules", id]) => {
+            let id = percent_decode(id);
+            daemon
+                .upsert_firewall_rule(payload, Some(&id))
+                .map_err(rule_api_error)
+        }
+        ("DELETE", ["api", "firewall", "rules", id]) => {
+            let id = percent_decode(id);
+            daemon
+                .delete_firewall_rule(&id)
+                .map_err(rule_api_error)?;
+            Ok(daemon.firewall_rules_status())
+        }
+        ("POST", ["api", "firewall", "rules", id, "toggle"]) => {
+            let id = percent_decode(id);
+            let Some(enabled) = bool_field(payload, "enabled") else {
+                return Err(bad("expected {enabled: true|false}"));
+            };
+            daemon
+                .set_firewall_rule_enabled(&id, enabled)
+                .map_err(rule_api_error)?;
+            Ok(daemon.firewall_rules_status())
         }
         ("GET", ["api", "service"]) => Ok(daemon.service_status()),
         ("POST", ["api", "service", "autostart"]) => {
@@ -536,6 +572,7 @@ fn route(
         ("POST", ["api", "proxy", "test"]) => daemon.test_proxy(payload).map_err(bad),
         ("POST", ["api", "proxy", "profiles", "refresh"])
         | ("POST", ["api", "proxy", "profiles", "probe"]) => Ok(daemon.refresh_profile_ips()),
+        ("POST", ["api", "proxy", "profiles", "dedupe"]) => daemon.dedupe_warp_profiles(payload).map_err(bad),
         ("GET", ["api", "proxy", "public-ip"]) => Ok(daemon.check_public_ip(payload)),
         ("POST", ["api", "proxy", "public-ip"]) => Ok(daemon.check_public_ip(payload)),
         ("POST", ["api", "proxy", "rotate"]) => Ok(daemon.rotate_proxy_now()),

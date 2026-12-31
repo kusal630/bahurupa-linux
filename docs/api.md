@@ -17,13 +17,13 @@ Errors everywhere else: `{"error": "<message>"}` with 4xx/5xx.
 ## Endpoints
 
 ### GET /api/session
-`{"authed": true|false, "version": "0.10.0"}` — no auth required; lets the UI decide
+`{"authed": true|false, "version": "0.11.0"}` — no auth required; lets the UI decide
 whether to show the token screen.
 
 ### GET /api/status
 ```json
 {
-  "authed": true, "version": "0.10.0", "uptime_s": 1234,
+  "authed": true, "version": "0.11.0", "uptime_s": 1234,
   "protected": true, "mode": "both",
   "privileged": false, "limited": true, "admin_available": false,
   "dry_run": true, "platform": "linux",
@@ -132,6 +132,10 @@ of its processes and installed entry.
 * `POST /api/dns/unblock` `{"domain":"ads.example.com"}` → `{"ok":true,"action":"allow",…}`
   adds a global allow rule so the blocked query is immediately allowed for every app.
 * `POST /api/policy` `{"policy":"block"}` → `{"ok":true}`
+* `GET /api/apps` per-app objects also include `allowed_queries`, `blocked_queries`,
+  `retained_blocked_queries`, `recent_queries` (up to 25 recent DNS queries with
+  `name`, `type`, `blocked`, `reason`, `t` for that UID) and `recent_events` (recent
+  DNS/proxy/firewall activity for that UID), powering the Applications page.
 * `POST /api/apps/refresh` → `{"ok":true}` (rescan /proc for sockets/processes)
 
 ### GET /api/apps/usage
@@ -154,6 +158,20 @@ Per-app privacy presets (`GET /api/apps` `presets`): `balanced`, `strict`,
 Preset domains/categories are curated from Rethink-style categories and public
 blocklists (StevenBlack, AdGuard, HaGeZi, Spam404, Phishing Army); provenance is
 reported in `source`.
+
+### Custom firewall rules
+* `GET /api/firewall/rules` → `{"rules":[…],"count":N,"dry_run":bool}` where each rule
+  includes its config (`id`, `name`, `enabled`, `action: block|allow`, `app_uids`,
+  `domains`, `ips`, `ports`, `protocol`, `note`) plus attribution counters (`blocked`,
+  `blocked_queries`, `recent_blocked`, kernel packet/byte `packets`/`bytes`).
+* `POST /api/firewall/rules` creates a rule; `PUT`/`POST /api/firewall/rules/<id>`
+  updates it; `POST /api/firewall/rules/<id>/toggle` `{"enabled":true|false}`;
+  `DELETE /api/firewall/rules/<id>` removes it. Every mutation returns the updated
+  rules status. Validation errors → `400`, unknown id → `404`. Rules with network
+  criteria emit `RETHINK_APPS` iptables/ip6tables rules commented `rethink-rule:<id>`;
+  domain rules are enforced in DNS and the transparent proxy, and blocked items are
+  attributed to the rule id. Global allow rules / `POST /api/dns/unblock` grant a
+  domain higher privilege over block rules and blocklists.
 
 ### Advanced firewall filters
 * `POST /api/firewall` accepts `block_quic` (boolean — drop outbound UDP/443 so browsers
@@ -389,12 +407,17 @@ records a `system` event (“Filtering mode set to …”) in `/api/activity`.
   `rethink-wg-helper install` automatically when importing/activating a profile, so no
   terminal step is required from the user.
 * `GET /api/proxy` includes `wireguard: {helper, available, running, dir}`.
+* `POST /api/proxy/profiles/dedupe` `{"probe_missing":true|false,"replace_with_tor":true|false}`
+  probes profiles, keeps one WARP profile per unique public IP, removes duplicate WARP
+  profiles and (unless disabled) appends the same number of credential-isolated Tor
+  SOCKS5 profiles (`Tor-NN` / `torNN` / `isolate` on `127.0.0.1:9050`). Returns proxy
+  status plus `removed`, `added`, `probed`, `active_removed` and `message`.
 
 ### GET /api/settings
 ```json
 {"theme":"dark","start_protected":true,"log_level":"info",
  "listen":"127.0.0.1:8777","token_hint":"a1b2c3d4",
- "version":"0.10.0","uptime_s":120,"dry_run":false}
+ "version":"0.11.0","uptime_s":120,"dry_run":false}
 ```
 * `POST /api/settings` → `{"ok":true}`
 

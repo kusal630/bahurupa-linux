@@ -14,6 +14,7 @@ const BRAND_SIZE: usize = 256;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
     Home,
+    Apps,
     Firewall,
     Dns,
     Bypass,
@@ -76,6 +77,13 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     };
 
     match icon {
+        Icon::Apps => {
+            // 2x2 application grid.
+            for (x, y) in [(5.5, 5.5), (13.0, 5.5), (5.5, 13.0), (13.0, 13.0)] {
+                let r = Rect::from_min_max(p(x, y), p(x + 5.5, y + 5.5));
+                painter.rect_stroke(r, CornerRadius::same((2.4 * s).clamp(1.0, 4.0) as u8), stroke, StrokeKind::Inside);
+            }
+        }
         Icon::Home => {
             // Supplied Bahurupa home/overview line icon.
             line(vec![(3.0, 11.0), (12.0, 4.0), (21.0, 11.0)]);

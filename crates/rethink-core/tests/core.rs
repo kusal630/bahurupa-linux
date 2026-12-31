@@ -472,8 +472,8 @@ fn firewall_rule_generation_separates_families_and_dry_run() {
     assert!(is_lan_ip("127.0.0.1"));
     assert!(is_lan_ip("::1"));
     assert!(is_lan_ip("100.64.0.1"));
-    assert!(is_lan_ip("100.109.96.22"));
-    assert!(is_lan_ip("fd7a:115c:a1e0::947:6017"));
+    assert!(is_lan_ip("100.100.0.1"));
+    assert!(is_lan_ip("fd7a:115c:a1e0::1"));
     assert!(!is_lan_ip("1.1.1.1"));
 
     let mut apps = BTreeMap::new();

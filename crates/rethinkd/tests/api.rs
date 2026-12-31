@@ -517,7 +517,7 @@ fn daemon_api_end_to_end() {
     let (status, s) = api(p, &d.token, "GET", "/api/status", None);
     assert_eq!(status, 200);
     assert_eq!(s["authed"], true);
-    assert_eq!(s["version"], "0.10.0");
+    assert_eq!(s["version"], "0.11.0");
     assert_eq!(s["protected"], true);
     assert_eq!(s["mode"], "both");
     assert_eq!(s["firewall"]["dry_run"], true);
@@ -598,6 +598,91 @@ fn daemon_api_end_to_end() {
     // Restore defaults for the remaining assertions.
     assert_eq!(api(p, &d.token, "POST", "/api/firewall", Some(&json!({"block_quic": false, "ip_denylist": []}))).0, 200);
 
+    // --- custom firewall rules (CRUD, validation, attribution shape) ---
+    let (status, rules) = api(p, &d.token, "GET", "/api/firewall/rules", None);
+    assert_eq!(status, 200);
+    assert_eq!(rules["count"], 0);
+    assert_eq!(
+        api(p, &d.token, "POST", "/api/firewall/rules", Some(&json!({"name": "empty"}))).0,
+        400
+    );
+    let (status, created) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/firewall/rules",
+        Some(&json!({
+            "name": "Block ads test",
+            "action": "block",
+            "domains": ["ads.example", "*.tracker.example", "re:^telemetry\\d+\\."],
+            "app_uids": [1337],
+            "ports": [443],
+            "protocol": "tcp",
+            "note": "rule test"
+        })),
+    );
+    assert_eq!(status, 200, "{created}");
+    let rule = &created["rules"][0];
+    let rule_id = rule["id"].as_str().unwrap().to_string();
+    assert_eq!(rule["action"], "block");
+    assert_eq!(rule["enabled"], true);
+    assert_eq!(rule["domains"].as_array().unwrap().len(), 3);
+    assert_eq!(rule["app_uids"], json!([1337]));
+    assert_eq!(rule["ports"], json!([443]));
+    assert!(rule.get("blocked").is_some());
+    assert!(rule.get("recent_blocked").is_some());
+    let (status, updated) = api(
+        p,
+        &d.token,
+        "PUT",
+        &format!("/api/firewall/rules/{rule_id}"),
+        Some(&json!({"name": "Renamed rule", "action": "allow"})),
+    );
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(updated["rules"][0]["name"], "Renamed rule");
+    assert_eq!(updated["rules"][0]["action"], "allow");
+    let (status, toggled) = api(
+        p,
+        &d.token,
+        "POST",
+        &format!("/api/firewall/rules/{rule_id}/toggle"),
+        Some(&json!({"enabled": false})),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(toggled["rules"][0]["enabled"], false);
+    assert_eq!(api(p, &d.token, "DELETE", "/api/firewall/rules/nope", None).0, 404);
+    assert_eq!(api(p, &d.token, "DELETE", &format!("/api/firewall/rules/{rule_id}"), None).0, 200);
+    let (_, rules) = api(p, &d.token, "GET", "/api/firewall/rules", None);
+    assert_eq!(rules["count"], 0);
+    // A global allow rule must win over a matching block rule in DNS.
+    let block = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/firewall/rules",
+        Some(&json!({"name": "Block rule test", "action": "block", "domains": ["rule-blocked.test"]})),
+    );
+    assert_eq!(block.0, 200, "{}", block.1);
+    let blocked_rule_id = block.1["rules"][0]["id"].as_str().unwrap().to_string();
+    let (_, verdict) = api(p, &d.token, "POST", "/api/blocklists/test", Some(&json!({"domain": "rule-blocked.test"})));
+    assert_eq!(verdict["blocked"], true, "{verdict}");
+    assert_eq!(verdict["reason"], format!("rule:{blocked_rule_id}"));
+    let allow = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/firewall/rules",
+        Some(&json!({"name": "Allow rule test", "action": "allow", "domains": ["rule-blocked.test"]})),
+    );
+    assert_eq!(allow.0, 200, "{}", allow.1);
+    let (_, after) = api(p, &d.token, "GET", "/api/firewall/rules", None);
+    let allow_rule_id = after["rules"][1]["id"].as_str().unwrap().to_string();
+    assert_ne!(blocked_rule_id, allow_rule_id);
+    let (_, verdict) = api(p, &d.token, "POST", "/api/blocklists/test", Some(&json!({"domain": "rule-blocked.test"})));
+    assert_eq!(verdict["blocked"], false, "{verdict}");
+    assert_eq!(api(p, &d.token, "DELETE", &format!("/api/firewall/rules/{blocked_rule_id}"), None).0, 200);
+    assert_eq!(api(p, &d.token, "DELETE", &format!("/api/firewall/rules/{allow_rule_id}"), None).0, 200);
+
     // --- DNS wire replies against the live server ---
     let sink = dns_query(d.dns_port, "blocked.test", 1);
     assert_eq!(sink[3] & 0x0f, 0);
@@ -671,6 +756,14 @@ fn daemon_api_end_to_end() {
     let (_, apps) = api(p, &d.token, "GET", "/api/apps", None);
     assert!(apps["policy"].is_string());
     assert!(apps["apps"].is_array());
+    assert!(apps["rules"].is_array());
+    for app in apps["apps"].as_array().unwrap() {
+        assert!(app["allowed_queries"].is_u64(), "{app}");
+        assert!(app["blocked_queries"].is_u64(), "{app}");
+        assert!(app["recent_queries"].is_array(), "{app}");
+        assert!(app["recent_events"].is_array(), "{app}");
+        break;
+    }
     assert_eq!(api(p, &d.token, "POST", "/api/apps", Some(&json!({"uid": 1337, "action": "block"}))).0, 200);
     let (_, cfg) = api(p, &d.token, "GET", "/api/config", None);
     assert_eq!(cfg["firewall"]["apps"]["1337"], "block");
@@ -732,6 +825,16 @@ fn daemon_api_end_to_end() {
         .any(|e| e["kind"] == "system" && e["name"] == "Filtering mode set to DNS + firewall"));
 
     // --- proxy ---
+    let (status, dedupe) = api(
+        p,
+        &d.token,
+        "POST",
+        "/api/proxy/profiles/dedupe",
+        Some(&json!({"probe_missing": false})),
+    );
+    assert_eq!(status, 200, "{dedupe}");
+    assert_eq!(dedupe["ok"], true);
+    assert_eq!(dedupe["message"], "no profiles");
     let (_, px) = api(p, &d.token, "GET", "/api/proxy", None);
     assert_eq!(px["password_set"], false);
     assert_eq!(api(p, &d.token, "POST", "/api/proxy/toggle", Some(&json!({"enabled": true}))).0, 400);
@@ -798,7 +901,7 @@ fn daemon_api_end_to_end() {
 
     // --- settings ---
     let (_, settings) = api(p, &d.token, "GET", "/api/settings", None);
-    assert_eq!(settings["version"], "0.10.0");
+    assert_eq!(settings["version"], "0.11.0");
     assert_eq!(settings["dry_run"], true);
     assert_eq!(settings["token_hint"].as_str().unwrap().len(), 8);
     assert_eq!(api(p, &d.token, "POST", "/api/settings", Some(&json!({"listen": "127.0.0.1:9"}))).0, 400);

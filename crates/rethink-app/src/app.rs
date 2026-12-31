@@ -21,6 +21,7 @@ fn pal() -> Palette {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Home,
+    Applications,
     Firewall,
     Dns,
     Bypass,
@@ -32,8 +33,9 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 9] = [
+    const ALL: [Page; 10] = [
         Page::Home,
+        Page::Applications,
         Page::Firewall,
         Page::Dns,
         Page::Bypass,
@@ -47,6 +49,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Page::Home => "Home",
+            Page::Applications => "Applications",
             Page::Firewall => "Firewall",
             Page::Dns => "DNS & Blocklists",
             Page::Bypass => "Unrestricted Network",
@@ -61,7 +64,8 @@ impl Page {
     fn subtitle(self) -> &'static str {
         match self {
             Page::Home => "Live overview of DNS filtering, firewall and tunnel state",
-            Page::Firewall => "Per-application network rules enforced with iptables",
+            Page::Applications => "Select an app to review its queries, unblock or block domains and grant per-layer bypass permissions",
+            Page::Firewall => "Custom firewall rules, app default policy and network filters",
             Page::Dns => "Resolvers, blocked-domain behaviour, rules and blocklists",
             Page::Bypass => "Encrypted DNS and port-53 bypass for filtered Wi-Fi and networks",
             Page::Proxy => "Transparent outbound proxy, imported profiles and tunnel tests",
@@ -75,6 +79,7 @@ impl Page {
     fn icon(self) -> Icon {
         match self {
             Page::Home => Icon::Home,
+            Page::Applications => Icon::Apps,
             Page::Firewall => Icon::Firewall,
             Page::Dns => Icon::Dns,
             Page::Bypass => Icon::Bypass,
@@ -89,7 +94,7 @@ impl Page {
     fn group(self) -> &'static str {
         match self {
             Page::Home => "MONITOR",
-            Page::Firewall | Page::Dns | Page::Bypass | Page::Proxy => "CONTROL",
+            Page::Applications | Page::Firewall | Page::Dns | Page::Bypass | Page::Proxy => "CONTROL",
             Page::Logs | Page::Stats => "INSIGHTS",
             Page::Configure | Page::About => "SYSTEM",
         }
@@ -191,6 +196,14 @@ pub struct RethinkApp {
     fw_denylist_dirty: bool,
     rewrite_domain: String,
     rewrite_target: String,
+    rule_name: String,
+    rule_domains: String,
+    rule_ips: String,
+    rule_apps: String,
+    rule_ports: String,
+    rule_protocol: String,
+    rule_action: String,
+    rule_note: String,
 
     // Settings / configure
     settings_dirty: bool,
@@ -198,7 +211,8 @@ pub struct RethinkApp {
     settings_start_protected: bool,
     import_text: String,
 
-    // Logs / apps filters
+    // Applications + logs filters
+    selected_app_uid: Option<u32>,
     app_filter: String,
     logs_search: String,
     /// Exact normalized query (DNS name or proxy host) when arriving from a
@@ -214,6 +228,7 @@ impl RethinkApp {
         theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, "dark");
         let page = match initial_page.trim().to_ascii_lowercase().as_str() {
+            "applications" | "apps" => Page::Applications,
             "firewall" => Page::Firewall,
             "dns" => Page::Dns,
             "bypass" => Page::Bypass,
@@ -302,10 +317,19 @@ impl RethinkApp {
             fw_denylist_dirty: false,
             rewrite_domain: String::new(),
             rewrite_target: String::new(),
+            rule_name: String::new(),
+            rule_domains: String::new(),
+            rule_ips: String::new(),
+            rule_apps: String::new(),
+            rule_ports: String::new(),
+            rule_protocol: "any".into(),
+            rule_action: "block".into(),
+            rule_note: String::new(),
             settings_dirty: false,
             settings_theme: "dark".into(),
             settings_start_protected: true,
             import_text: String::new(),
+            selected_app_uid: None,
             app_filter: String::new(),
             logs_search: String::new(),
             logs_scope: String::new(),
@@ -2734,6 +2758,7 @@ impl eframe::App for RethinkApp {
                         ui.add_space(2.0);
                         match self.page {
                             Page::Home => self.page_home(ui),
+                            Page::Applications => self.page_applications(ui),
                             Page::Firewall => self.page_firewall(ui),
                             Page::Dns => self.page_dns(ui),
                             Page::Bypass => self.page_bypass(ui),
@@ -3108,10 +3133,11 @@ impl RethinkApp {
         let apps_all = self.snapshot.apps["apps"].as_array().cloned().unwrap_or_default();
         let explicit_blocked = apps_all.iter().filter(|a| a["explicit"].as_bool().unwrap_or(false) && a["action"].as_str() == Some("block")).count();
         let explicit_allowed = apps_all.iter().filter(|a| a["explicit"].as_bool().unwrap_or(false) && a["action"].as_str() == Some("allow")).count();
+        let custom_rule_count = self.snapshot.apps["rules"].as_array().map(|a| a.len()).unwrap_or(0);
         metric_grid(ui, 4, |ui, i| match i {
-            0 => metric_card(ui, "Discovered apps", &apps_all.len().to_string(), "visible in /proc", p.accent, None),
-            1 => metric_card(ui, "Blocked rules", &explicit_blocked.to_string(), "explicit deny", p.bad, None),
-            2 => metric_card(ui, "Allowed rules", &explicit_allowed.to_string(), "explicit allow", p.good, None),
+            0 => metric_card(ui, "Custom rules", &custom_rule_count.to_string(), "user-defined firewall rules", p.accent, None),
+            1 => metric_card(ui, "Blocked apps", &explicit_blocked.to_string(), "explicit deny", p.bad, None),
+            2 => metric_card(ui, "Allowed apps", &explicit_allowed.to_string(), "explicit allow", p.good, None),
             _ => metric_card(ui, "Dropped packets", &fw["dropped_packets"].as_u64().unwrap_or(0).to_string(), &format!("policy: {policy}"), p.warn, None),
         });
         ui.add_space(12.0);
@@ -3401,8 +3427,226 @@ impl RethinkApp {
             }
         });
 
-        // Applications list
-        section(ui, &format!("Applications ({})", apps_all.len()), |ui| {
+        // Custom firewall rules (user-selectable rulesets with attribution)
+        let rules = self.snapshot.apps["rules"].as_array().cloned().unwrap_or_default();
+        section(ui, &format!("Firewall rules ({})", rules.len()), |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Create rules that combine apps, domains, IP ranges, ports and protocols. Blocked queries and packets are attributed to the rule below; domains blocked by a rule can be allowed per-query to grant higher privilege.")
+                        .color(p.dim)
+                        .size(12.5),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            if rules.is_empty() {
+                ui.label(RichText::new("No custom rules yet. Add one below.").color(p.dim).size(12.0));
+            }
+            for rule in &rules {
+                let id = rule["id"].as_str().unwrap_or("").to_string();
+                let enabled = rule["enabled"].as_bool().unwrap_or(false);
+                let action = rule["action"].as_str().unwrap_or("block").to_string();
+                let name = rule["name"].as_str().unwrap_or("").to_string();
+                let ac = if action == "allow" { p.good } else { p.bad };
+                Frame::new()
+                    .fill(p.card2)
+                    .stroke(Stroke::new(1.0, if enabled { ac } else { p.border }))
+                    .corner_radius(theme::RADIUS_MD)
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::Label::new(RichText::new(&name).strong().size(13.0).color(p.text)).wrap());
+                            pill(ui, action.as_str(), ac);
+                            if !enabled { pill(ui, "disabled", p.dim); }
+                            ui.label(RichText::new(format!("id: {id}")).size(10.5).color(p.mute));
+                            let list = |key: &str| -> String {
+                                rule[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+                            };
+                            let apps_txt = rule["app_uids"].as_array().map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n.to_string())).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                            let ports_txt = rule["ports"].as_array().map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n.to_string())).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                            let mut parts = Vec::new();
+                            let d = list("domains"); if !d.is_empty() { parts.push(format!("domains: {d}")); }
+                            let i = list("ips"); if !i.is_empty() { parts.push(format!("ips: {i}")); }
+                            if !apps_txt.is_empty() { parts.push(format!("apps(uid): {apps_txt}")); }
+                            if !ports_txt.is_empty() { parts.push(format!("ports: {ports_txt}")); }
+                            let proto = rule["protocol"].as_str().unwrap_or("any");
+                            if proto != "any" { parts.push(format!("protocol: {proto}")); }
+                            if let Some(note) = rule["note"].as_str().filter(|s| !s.is_empty()) { parts.push(note.to_string()); }
+                            if !parts.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(parts.join(" · ")).size(11.0).color(p.dim)).wrap());
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "blocked: {} (DNS queries: {}) · packets: {} · bytes: {}",
+                                    rule["blocked"].as_u64().unwrap_or(0),
+                                    rule["blocked_queries"].as_u64().unwrap_or(0),
+                                    rule["packets"].as_u64().unwrap_or(0),
+                                    rule["bytes"].as_u64().unwrap_or(0)
+                                ))
+                                .size(11.0)
+                                .color(p.dim),
+                            );
+                            if ui.add(secondary_button(if enabled { "Disable" } else { "Enable" })).clicked() {
+                                self.send(
+                                    "POST",
+                                    format!("/api/firewall/rules/{id}/toggle"),
+                                    Some(json!({"enabled": !enabled})),
+                                );
+                            }
+                            if ui.add(danger_button("Delete")).clicked() {
+                                self.send("DELETE", format!("/api/firewall/rules/{id}"), None);
+                            }
+                        });
+                        let recent = rule["recent_blocked"].as_array().cloned().unwrap_or_default();
+                        if !recent.is_empty() {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for ev in recent.iter().take(6) {
+                                    let kind = ev["kind"].as_str().unwrap_or("?");
+                                    let target = ev["target"].as_str().unwrap_or("?");
+                                    let app = ev["app"].as_str().filter(|s| !s.is_empty()).unwrap_or("unknown app");
+                                    let uid = ev["uid"].as_u64().map(|u| format!(" · uid {u}")).unwrap_or_default();
+                                    let count = ev["count"].as_u64().unwrap_or(1);
+                                    ui.label(
+                                        RichText::new(format!("{kind} {target} — {app}{uid} ×{count}"))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(p.dim),
+                                    );
+                                    if kind == "dns" && !target.is_empty() && ui.add(secondary_button("Allow query").compact()).on_hover_text(format!("Allow {target} everywhere (higher privilege overrides this rule)")).clicked() {
+                                        self.send("POST", "/api/dns/unblock", Some(json!({"domain": target})));
+                                    }
+                                }
+                            });
+                        }
+                    });
+                ui.add_space(5.0);
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(RichText::new("New rule").strong().size(12.5).color(p.text));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Name").size(11.5).color(p.dim));
+                let _ = input(ui, &mut self.rule_name, "e.g. block social on work app", 220.0);
+                ui.label(RichText::new("Action").size(11.5).color(p.dim));
+                egui::ComboBox::from_id_salt("rule_action")
+                    .selected_text(RichText::new(if self.rule_action == "allow" { "allow" } else { "block" }).size(11.5))
+                    .width(84.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.rule_action, "block".into(), "block");
+                        ui.selectable_value(&mut self.rule_action, "allow".into(), "allow");
+                    });
+                ui.label(RichText::new("Protocol").size(11.5).color(p.dim));
+                egui::ComboBox::from_id_salt("rule_protocol")
+                    .selected_text(RichText::new(self.rule_protocol.clone()).size(11.5))
+                    .width(76.0)
+                    .show_ui(ui, |ui| {
+                        for proto in ["any", "tcp", "udp"] {
+                            ui.selectable_value(&mut self.rule_protocol, proto.into(), proto);
+                        }
+                    });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Domains").size(11.5).color(p.dim));
+                let _ = input(ui, &mut self.rule_domains, "example.com, *.ads.example, re:^ads\\d+\\\\.", 200.0);
+                ui.label(RichText::new("IPs/CIDRs").size(11.5).color(p.dim));
+                let _ = input(ui, &mut self.rule_ips, "203.0.113.0/24", 150.0);
+                ui.label(RichText::new("App UIDs").size(11.5).color(p.dim));
+                let _ = input(ui, &mut self.rule_apps, "1000, 1001", 100.0);
+                ui.label(RichText::new("Ports").size(11.5).color(p.dim));
+                let _ = input(ui, &mut self.rule_ports, "443, 80", 90.0);
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Note").size(11.5).color(p.dim));
+                let _ = input(ui, &mut self.rule_note, "optional description", 260.0);
+                if ui.add(primary_button("Add rule")).clicked() {
+                    let mut payload = serde_json::Map::new();
+                    payload.insert("name".into(), json!(self.rule_name.trim()));
+                    payload.insert("action".into(), json!(self.rule_action));
+                    payload.insert("protocol".into(), json!(self.rule_protocol));
+                    if !self.rule_note.trim().is_empty() { payload.insert("note".into(), json!(self.rule_note.trim())); }
+                    let split = |s: &str| -> Vec<String> { s.split(|c| c == ',' || c == ' ' || c == '\n').map(str::trim).filter(|x| !x.is_empty()).map(|x| x.to_string()).collect() };
+                    payload.insert("domains".into(), json!(split(&self.rule_domains)));
+                    payload.insert("ips".into(), json!(split(&self.rule_ips)));
+                    let uids: Vec<u32> = split(&self.rule_apps).iter().filter_map(|x| x.parse().ok()).collect();
+                    payload.insert("app_uids".into(), json!(uids));
+                    let ports: Vec<u16> = split(&self.rule_ports).iter().filter_map(|x| x.parse().ok()).collect();
+                    payload.insert("ports".into(), json!(ports));
+                    self.send("POST", "/api/firewall/rules", Some(Value::Object(payload)));
+                    self.rule_name.clear();
+                    self.rule_domains.clear();
+                    self.rule_ips.clear();
+                    self.rule_apps.clear();
+                    self.rule_ports.clear();
+                    self.rule_note.clear();
+                    self.toast("Saved firewall rule", true);
+                }
+            });
+        });
+    }
+
+    // ---- Applications -------------------------------------------------------
+    fn page_applications(&mut self, ui: &mut Ui) {
+        let p = pal();
+        let apps_all = self.snapshot.apps["apps"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let presets_catalog = self.snapshot.apps["presets"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if self.selected_app_uid.is_none() {
+            if let Some(first) = apps_all
+                .iter()
+                .find(|a| a["running"].as_bool().unwrap_or(false))
+                .or_else(|| apps_all.first())
+            {
+                self.selected_app_uid = first["uid"].as_u64().map(|u| u as u32);
+            }
+        }
+        let selected_uid = self.selected_app_uid;
+        let selected_app = selected_uid.and_then(|uid| {
+            apps_all
+                .iter()
+                .find(|a| a["uid"].as_u64() == Some(uid as u64))
+                .cloned()
+        });
+
+        let allowed_total: u64 = apps_all
+            .iter()
+            .map(|a| a["allowed_queries"].as_u64().unwrap_or(0))
+            .sum();
+        let blocked_total: u64 = apps_all
+            .iter()
+            .map(|a| a["blocked_queries"].as_u64().unwrap_or(0))
+            .sum();
+        metric_grid(ui, 4, |ui, i| match i {
+            0 => metric_card(ui, "Applications", &apps_all.len().to_string(), "discovered running + installed", p.accent, None),
+            1 => metric_card(ui, "Allowed queries", &allowed_total.to_string(), "retained recent DNS queries", p.good, None),
+            2 => metric_card(ui, "Blocked queries", &blocked_total.to_string(), "attributed to source app", p.bad, None),
+            _ => metric_card(
+                ui,
+                "Layer bypasses",
+                &apps_all
+                    .iter()
+                    .filter(|a| a["bypass"]["any"].as_bool().unwrap_or(false))
+                    .count()
+                    .to_string(),
+                "apps with a bypassed layer",
+                p.warn,
+                None,
+            ),
+        });
+        ui.add_space(12.0);
+
+        section(ui, "Select an application", |ui| {
             let filter = self.app_filter.trim().to_ascii_lowercase();
             let shown = apps_all
                 .iter()
@@ -3415,278 +3659,307 @@ impl RethinkApp {
                 .count();
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Search").color(p.dim).size(12.5));
-                let _ = input(ui, &mut self.app_filter, "name, uid or executable path", 260.0);
+                let _ = input(ui, &mut self.app_filter, "name, uid or executable path", 280.0);
                 ui.label(RichText::new(format!("{shown} shown")).size(11.5).color(p.mute));
+                if ui.add(secondary_button("Rescan processes")).clicked() {
+                    self.send("POST", "/api/apps/refresh", Some(json!({})));
+                }
             });
             ui.add_space(6.0);
             let needle = self.app_filter.trim().to_ascii_lowercase();
-            let presets_catalog = self.snapshot.apps["presets"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            ScrollArea::vertical().id_salt("apps_list_scroll").max_height(760.0).min_scrolled_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
-                let mut shown = 0;
-                for app in &apps_all {
-                    let uid = app["uid"].as_u64().unwrap_or(0);
-                    let name = app["name"].as_str().unwrap_or("?").to_string();
-                    let action = app["action"].as_str().unwrap_or("allow").to_string();
-                    let explicit = app["explicit"].as_bool().unwrap_or(false);
-                    let exe = app["exe"].as_str().unwrap_or("").to_string();
-                    let preset = app["preset"].as_str().unwrap_or("").to_string();
-                    let b_dns = app["bypass"]["dns"].as_bool().unwrap_or(false);
-                    let b_firewall = app["bypass"]["firewall"].as_bool().unwrap_or(false);
-                    let b_proxy = app["bypass"]["proxy"].as_bool().unwrap_or(false);
-                    let b_hijack = app["bypass"]["hijack"].as_bool().unwrap_or(false);
-                    let b_all = app["bypass"]["all"].as_bool().unwrap_or(false);
-                    let any_bypass = app["bypass"]["any"].as_bool().unwrap_or(false);
-                    let blocked_queries = app["blocked_queries"].as_u64().unwrap_or(0);
-                    let recent_blocked = app["recent_blocked"].as_array().cloned().unwrap_or_default();
-                    let dropped_packets = app["dropped"].as_u64().unwrap_or(0);
-                    if !needle.is_empty()
-                        && !name.to_ascii_lowercase().contains(&needle)
-                        && !uid.to_string().contains(&needle)
-                        && !exe.to_ascii_lowercase().contains(&needle)
-                    {
-                        continue;
-                    }
-                    shown += 1;
-                    let eff_color = if action == "block" { p.bad } else { p.good };
-                    let customized = explicit || !preset.is_empty() || any_bypass;
-                    Frame::new()
-                        .fill(if explicit { alpha(eff_color, 12) } else if customized { alpha(p.accent, 8) } else { p.card2 })
-                        .stroke(Stroke::new(1.0, if explicit { alpha(eff_color, 80) } else if customized { alpha(p.accent, 60) } else { p.border }))
-                        .corner_radius(theme::RADIUS_MD)
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            let width = ui.available_width();
-                            let header = |ui: &mut Ui| {
-                                ui.horizontal(|ui| {
-                                    let (avatar, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), Sense::hover());
-                                    ui.painter().rect_filled(avatar, CornerRadius::same(9), alpha(eff_color, 22));
+            ScrollArea::vertical()
+                .id_salt("applications_select_scroll")
+                .max_height(230.0)
+                .min_scrolled_height(120.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let mut seen = 0;
+                    for app in &apps_all {
+                        let uid = app["uid"].as_u64().unwrap_or(0);
+                        let name = app["name"].as_str().unwrap_or("?").to_string();
+                        let exe = app["exe"].as_str().unwrap_or("").to_string();
+                        if !needle.is_empty()
+                            && !name.to_ascii_lowercase().contains(&needle)
+                            && !uid.to_string().contains(&needle)
+                            && !exe.to_ascii_lowercase().contains(&needle)
+                        {
+                            continue;
+                        }
+                        seen += 1;
+                        let is_selected = selected_uid == Some(uid as u32);
+                        let action = app["action"].as_str().unwrap_or("allow");
+                        let eff_color = if action == "block" { p.bad } else { p.good };
+                        let any_bypass = app["bypass"]["any"].as_bool().unwrap_or(false);
+                        let allowed = app["allowed_queries"].as_u64().unwrap_or(0);
+                        let blocked = app["blocked_queries"].as_u64().unwrap_or(0);
+                        let resp = Frame::new()
+                            .fill(if is_selected { alpha(p.accent, 22) } else { p.card2 })
+                            .stroke(Stroke::new(1.0, if is_selected { p.accent } else { p.border }))
+                            .corner_radius(theme::RADIUS_MD)
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    let (avatar, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
+                                    ui.painter().rect_filled(avatar, CornerRadius::same(8), alpha(eff_color, 22));
                                     let initial = name.chars().next().unwrap_or('?').to_ascii_uppercase();
                                     ui.painter().text(
                                         avatar.center(),
                                         Align2::CENTER_CENTER,
                                         initial.to_string(),
-                                        FontId::proportional(15.0),
+                                        FontId::proportional(13.0),
                                         eff_color,
                                     );
-                                    ui.vertical(|ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.add(egui::Label::new(RichText::new(&name).strong().color(p.text).size(13.0)).wrap());
-                                            pill(
-                                                ui,
-                                                if action == "block" { "blocked" } else { "allowed" },
-                                                eff_color,
-                                            );
-                                            if explicit {
-                                                pill(ui, "custom rule", p.accent);
-                                            }
-                                            if !preset.is_empty() {
-                                                pill(ui, &format!("privacy: {preset}"), p.accent2);
-                                            }
-                                            if any_bypass {
-                                                pill(ui, if b_all { "all layers bypassed" } else { "layer bypass" }, p.warn);
-                                            }
-                                            if app["running"].as_bool().unwrap_or(false) {
-                                                pill(ui, "running", p.accent2);
-                                            } else if app["installed"].as_bool().unwrap_or(false) {
-                                                pill(ui, "installed", p.dim);
-                                            }
-                                        });
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format!(
-                                                    "uid {} · {} processes · {} conns · {} blocked DNS queries · {} dropped packets · {}",
-                                                    uid,
-                                                    app["processes"].as_u64().unwrap_or(0),
-                                                    app["conns"].as_u64().unwrap_or(0),
-                                                    blocked_queries,
-                                                    dropped_packets,
-                                                    exe
-                                                ))
-                                                .size(11.0)
-                                                .color(p.dim),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
+                                    ui.add(egui::Label::new(RichText::new(&name).strong().color(p.text).size(12.5)).wrap());
+                                    pill(ui, if action == "block" { "blocked" } else { "allowed" }, eff_color);
+                                    if any_bypass { pill(ui, "bypass", p.warn); }
+                                    if app["running"].as_bool().unwrap_or(false) { pill(ui, "running", p.accent2); }
+                                    ui.label(RichText::new(format!("uid {uid} · allowed {allowed} · blocked {blocked} · {} packets dropped", app["dropped"].as_u64().unwrap_or(0))).size(10.8).color(p.dim));
                                 });
-                            };
-                            let actions = |ui: &mut Ui| {
-                                if customized && ui.add(danger_button("Reset")).on_hover_text("Remove this app's rule, privacy preset and bypasses").clicked() {
-                                    self.send("DELETE", format!("/api/apps/{uid}"), None);
-                                }
-                                let allow_btn = egui::Button::new(RichText::new("Allow").size(12.0).color(if action == "allow" && explicit { p.good } else { p.dim }))
-                                    .fill(if action == "allow" && explicit { alpha(p.good, 24) } else { p.card });
-                                if ui.add(allow_btn).clicked() {
-                                    self.send("POST", "/api/apps", Some(json!({"uid": uid, "action": "allow"})));
-                                }
-                                let block_btn = egui::Button::new(RichText::new("Block").size(12.0).color(if action == "block" && explicit { p.bad } else { p.dim }))
-                                    .fill(if action == "block" && explicit { alpha(p.bad, 24) } else { p.card });
-                                if ui.add(block_btn).clicked() {
-                                    self.send("POST", "/api/apps", Some(json!({"uid": uid, "action": "block"})));
-                                }
-                            };
-                            if width >= 620.0 {
-                                ui.horizontal(|ui| {
-                                    header(ui);
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| actions(ui));
-                                });
-                            } else {
-                                header(ui);
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| actions(ui));
-                                });
-                            }
+                            })
+                            .response
+                            .interact(Sense::click());
+                        if resp.clicked() {
+                            self.selected_app_uid = Some(uid as u32);
+                        }
+                        ui.add_space(4.0);
+                    }
+                    if seen == 0 {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("No matching applications.").color(p.dim).size(12.0));
+                    }
+                });
+        });
 
-                            // Per-app privacy ruleset (Rethink-style categories + public lists).
-                            ui.add_space(6.0);
-                            let mut preset_choice: Option<Option<&str>> = None;
-                            let preset_label = if preset.is_empty() {
-                                "Global blocklists only".to_string()
-                            } else {
-                                presets_catalog
-                                    .iter()
-                                    .find(|p| p["id"].as_str() == Some(preset.as_str()))
-                                    .and_then(|p| p["name"].as_str())
-                                    .unwrap_or(preset.as_str())
-                                    .to_string()
-                            };
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Privacy preset").size(11.5).color(p.dim));
-                                egui::ComboBox::from_id_salt(("app_preset", uid))
-                                    .selected_text(RichText::new(preset_label).size(11.5))
-                                    .width(190.0)
-                                    .show_ui(ui, |ui| {
-                                        if ui
-                                            .selectable_label(preset.is_empty(), "Global blocklists only")
-                                            .clicked()
-                                        {
-                                            preset_choice = Some(None);
-                                        }
-                                        for p in &presets_catalog {
-                                            let id = p["id"].as_str().unwrap_or("");
-                                            let name = p["name"].as_str().unwrap_or(id);
-                                            let desc = p["description"].as_str().unwrap_or("");
-                                            if ui
-                                                .selectable_label(preset == id, name)
-                                                .on_hover_text(format!(
-                                                    "{desc}\nSource: {}",
-                                                    p["source"].as_str().unwrap_or("curated public lists")
-                                                ))
-                                                .clicked()
-                                            {
-                                                preset_choice = Some(Some(id));
-                                            }
-                                        }
-                                    });
-                                if let Some(pre) = presets_catalog.iter().find(|p| p["id"].as_str() == Some(preset.as_str())) {
-                                    ui.label(RichText::new(pre["source"].as_str().unwrap_or("")).size(10.5).color(p.mute));
-                                }
-                            });
-                            if let Some(choice) = preset_choice {
-                                let value = choice.map(|s| json!(s)).unwrap_or(Value::Null);
-                                self.send(
-                                    "POST",
-                                    "/api/apps/config",
-                                    Some(json!({"uid": uid, "preset": value})),
-                                );
-                            }
+        let Some(app) = selected_app else {
+            return;
+        };
+        ui.add_space(10.0);
+        let uid = app["uid"].as_u64().unwrap_or(0);
+        let name = app["name"].as_str().unwrap_or("?").to_string();
+        let exe = app["exe"].as_str().unwrap_or("").to_string();
+        let action = app["action"].as_str().unwrap_or("allow").to_string();
+        let explicit = app["explicit"].as_bool().unwrap_or(false);
+        let preset = app["preset"].as_str().unwrap_or("").to_string();
+        let b_dns = app["bypass"]["dns"].as_bool().unwrap_or(false);
+        let b_firewall = app["bypass"]["firewall"].as_bool().unwrap_or(false);
+        let b_proxy = app["bypass"]["proxy"].as_bool().unwrap_or(false);
+        let b_hijack = app["bypass"]["hijack"].as_bool().unwrap_or(false);
+        let b_all = app["bypass"]["all"].as_bool().unwrap_or(false);
+        let any_bypass = app["bypass"]["any"].as_bool().unwrap_or(false);
+        let allowed_queries = app["allowed_queries"].as_u64().unwrap_or(0);
+        let blocked_queries = app["blocked_queries"].as_u64().unwrap_or(0);
+        let dropped_packets = app["dropped"].as_u64().unwrap_or(0);
+        let recent_queries = app["recent_queries"].as_array().cloned().unwrap_or_default();
+        let recent_events = app["recent_events"].as_array().cloned().unwrap_or_default();
+        let eff_color = if action == "block" { p.bad } else { p.good };
+        let customized = explicit || !preset.is_empty() || any_bypass;
 
-                            // Layer bypass toggles: DNS filtering, firewall, proxy, port-53 hijack.
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Bypass layers").size(11.5).color(p.dim));
-                                for (layer, on, label, hint) in [
-                                    ("dns", b_dns, "DNS filtering", "Allow this app's domains past DNS blocklists and privacy presets"),
-                                    ("firewall", b_firewall, "Firewall", "Exempt this UID from per-app filter, QUIC and IP denylist rules"),
-                                    ("proxy", b_proxy, "Proxy", "Send this app's TCP traffic direct instead of through the transparent proxy"),
-                                    ("hijack", b_hijack, "DNS hijack", "Let this app keep its own port-53 DNS path"),
-                                ] {
-                                    let btn = egui::Button::new(
-                                        RichText::new(format!("{label}: {}", if on { "bypassed" } else { "protected" }))
-                                            .size(11.0)
-                                            .color(if on { p.warn } else { p.dim }),
-                                    )
-                                    .fill(if on { alpha(p.warn, 22) } else { p.card })
-                                    .stroke(Stroke::new(1.0, if on { alpha(p.warn, 120) } else { p.border }));
-                                    if ui.add(btn).on_hover_text(hint).clicked() {
-                                        let mut flags = serde_json::Map::new();
-                                        flags.insert(layer.to_string(), json!(!on));
-                                        self.send(
-                                            "POST",
-                                            "/api/apps/config",
-                                            Some(json!({"uid": uid, "bypass": Value::Object(flags)})),
-                                        );
-                                    }
-                                }
-                                let all_btn = egui::Button::new(
-                                    RichText::new(if b_all { "Bypass all layers: ON" } else { "Bypass all layers" })
-                                        .size(11.0)
-                                        .strong()
-                                        .color(if b_all { p.bad } else { p.accent }),
-                                )
-                                .fill(if b_all { alpha(p.bad, 20) } else { alpha(p.accent, 14) })
-                                .stroke(Stroke::new(1.0, if b_all { alpha(p.bad, 120) } else { alpha(p.accent, 80) }));
-                                if ui.add(all_btn).on_hover_text("Let this app bypass DNS, firewall, proxy and port-53 hijack at once").clicked() {
-                                    self.send(
-                                        "POST",
-                                        "/api/apps/config",
-                                        Some(json!({"uid": uid, "bypass": {"all": !b_all}})),
-                                    );
-                                }
-                            });
+        section(ui, &format!("Application: {name}"), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let (avatar, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), Sense::hover());
+                ui.painter().rect_filled(avatar, CornerRadius::same(10), alpha(eff_color, 22));
+                let initial = name.chars().next().unwrap_or('?').to_ascii_uppercase();
+                ui.painter().text(
+                    avatar.center(),
+                    Align2::CENTER_CENTER,
+                    initial.to_string(),
+                    FontId::proportional(16.0),
+                    eff_color,
+                );
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&name).strong().color(p.text).size(15.0)).wrap());
+                        pill(ui, if action == "block" { "blocked" } else { "allowed" }, eff_color);
+                        if explicit { pill(ui, "custom rule", p.accent); }
+                        if !preset.is_empty() { pill(ui, &format!("privacy: {preset}"), p.accent2); }
+                        if any_bypass { pill(ui, if b_all { "all layers bypassed" } else { "layer bypass" }, p.warn); }
+                        if app["running"].as_bool().unwrap_or(false) { pill(ui, "running", p.accent2); }
+                    });
+                    ui.add(egui::Label::new(RichText::new(format!("uid {uid} · {} processes · {} conns · {exe}", app["processes"].as_u64().unwrap_or(0), app["conns"].as_u64().unwrap_or(0))).size(11.0).color(p.dim)).wrap());
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if customized && ui.add(danger_button("Reset")).on_hover_text("Remove this app's rule, privacy preset and bypasses").clicked() {
+                        self.send("DELETE", format!("/api/apps/{uid}"), None);
+                    }
+                    let block_btn = egui::Button::new(RichText::new("Block").size(12.0).color(if action == "block" && explicit { p.bad } else { p.dim }))
+                        .fill(if action == "block" && explicit { alpha(p.bad, 24) } else { p.card });
+                    if ui.add(block_btn).on_hover_text("Block all network traffic for this application (firewall)").clicked() {
+                        self.send("POST", "/api/apps", Some(json!({"uid": uid, "action": "block"})));
+                    }
+                    let allow_btn = egui::Button::new(RichText::new("Allow").size(12.0).color(if action == "allow" && explicit { p.good } else { p.dim }))
+                        .fill(if action == "allow" && explicit { alpha(p.good, 24) } else { p.card });
+                    if ui.add(allow_btn).on_hover_text("Allow network traffic for this application (firewall)").clicked() {
+                        self.send("POST", "/api/apps", Some(json!({"uid": uid, "action": "allow"})));
+                    }
+                });
+            });
 
-                            if blocked_queries > 0 || !recent_blocked.is_empty() {
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Blocked so far: {blocked_queries} DNS queries · {dropped_packets} packets dropped"
-                                        ))
-                                        .size(11.0)
-                                        .color(p.bad),
-                                    );
-                                    for q in recent_blocked.iter().take(4) {
-                                        let domain = q["name"].as_str().unwrap_or("");
-                                        if domain.is_empty() {
-                                            continue;
-                                        }
-                                        let reason = q["reason"].as_str().unwrap_or("");
-                                        ui.label(
-                                            RichText::new(if reason.is_empty() {
-                                                domain.to_string()
-                                            } else {
-                                                format!("{domain} ({reason})")
-                                            })
-                                            .monospace()
-                                            .size(10.5)
-                                            .color(p.dim),
-                                        );
-                                        if ui.add(secondary_button("Unblock").compact())
-                                            .on_hover_text(format!("Allow {domain} everywhere (persisted DNS allow rule)"))
-                                            .clicked()
-                                        {
-                                            self.send(
-                                                "POST",
-                                                "/api/dns/unblock",
-                                                Some(json!({"domain": domain})),
-                                            );
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                    ui.add_space(5.0);
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                kv(ui, "Allowed queries", &allowed_queries.to_string());
+                kv(ui, "Blocked queries", &blocked_queries.to_string());
+                kv(ui, "Dropped packets", &dropped_packets.to_string());
+                kv(ui, "Firewall packets", &app["packets"].as_u64().unwrap_or(0).to_string());
+            });
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("Permissions — per-app bypass").strong().size(12.5).color(p.text));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for (layer, on, label, hint) in [
+                    ("dns", b_dns, "DNS filtering", "Allow this app's domains past DNS blocklists and privacy presets"),
+                    ("firewall", b_firewall, "Firewall", "Exempt this UID from per-app filter, QUIC and IP denylist rules"),
+                    ("proxy", b_proxy, "Proxy", "Send this app's TCP traffic direct instead of through the transparent proxy"),
+                    ("hijack", b_hijack, "DNS hijack", "Let this app keep its own port-53 DNS path"),
+                ] {
+                    let btn = egui::Button::new(
+                        RichText::new(format!("{label}: {}", if on { "bypassed" } else { "protected" }))
+                            .size(11.5)
+                            .color(if on { p.warn } else { p.dim }),
+                    )
+                    .fill(if on { alpha(p.warn, 22) } else { p.card })
+                    .stroke(Stroke::new(1.0, if on { alpha(p.warn, 120) } else { p.border }));
+                    if ui.add(btn).on_hover_text(hint).clicked() {
+                        let mut flags = serde_json::Map::new();
+                        flags.insert(layer.to_string(), json!(!on));
+                        self.send("POST", "/api/apps/config", Some(json!({"uid": uid, "bypass": Value::Object(flags)})));
+                    }
                 }
-                if shown == 0 {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("No matching applications.").color(p.dim));
+                let all_btn = egui::Button::new(
+                    RichText::new(if b_all { "Bypass all layers: ON" } else { "Bypass all layers" })
+                        .size(11.5)
+                        .strong()
+                        .color(if b_all { p.bad } else { p.accent }),
+                )
+                .fill(if b_all { alpha(p.bad, 20) } else { alpha(p.accent, 14) })
+                .stroke(Stroke::new(1.0, if b_all { alpha(p.bad, 120) } else { alpha(p.accent, 80) }));
+                if ui.add(all_btn).on_hover_text("Let this app bypass DNS, firewall, proxy and port-53 hijack at once").clicked() {
+                    self.send("POST", "/api/apps/config", Some(json!({"uid": uid, "bypass": {"all": !b_all}})));
                 }
             });
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("Privacy preset").strong().size(12.5).color(p.text));
+            ui.add_space(4.0);
+            let mut preset_choice: Option<Option<&str>> = None;
+            let preset_label = if preset.is_empty() {
+                "Global blocklists only".to_string()
+            } else {
+                presets_catalog
+                    .iter()
+                    .find(|x| x["id"].as_str() == Some(preset.as_str()))
+                    .and_then(|x| x["name"].as_str())
+                    .unwrap_or(preset.as_str())
+                    .to_string()
+            };
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt(("app_preset", uid))
+                    .selected_text(RichText::new(preset_label).size(11.5))
+                    .width(230.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(preset.is_empty(), "Global blocklists only").clicked() {
+                            preset_choice = Some(None);
+                        }
+                        for pre in &presets_catalog {
+                            let id = pre["id"].as_str().unwrap_or("");
+                            let pname = pre["name"].as_str().unwrap_or(id);
+                            let desc = pre["description"].as_str().unwrap_or("");
+                            if ui
+                                .selectable_label(preset == id, pname)
+                                .on_hover_text(format!("{desc}\nSource: {}", pre["source"].as_str().unwrap_or("curated public lists")))
+                                .clicked()
+                            {
+                                preset_choice = Some(Some(id));
+                            }
+                        }
+                    });
+                if let Some(pre) = presets_catalog.iter().find(|x| x["id"].as_str() == Some(preset.as_str())) {
+                    ui.label(RichText::new(pre["source"].as_str().unwrap_or("")).size(10.5).color(p.mute));
+                }
+            });
+            if let Some(choice) = preset_choice {
+                let value = choice.map(|s| json!(s)).unwrap_or(Value::Null);
+                self.send("POST", "/api/apps/config", Some(json!({"uid": uid, "preset": value})));
+            }
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(RichText::new("Recent DNS queries from this application").strong().size(12.5).color(p.text));
+            ui.add_space(4.0);
+            if recent_queries.is_empty() {
+                ui.label(RichText::new("No DNS queries recorded from this application yet.").color(p.dim).size(12.0));
+            } else {
+                ScrollArea::vertical()
+                    .id_salt(("app_queries", uid))
+                    .max_height(260.0)
+                    .min_scrolled_height(120.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for q in recent_queries.iter().take(25) {
+                            let qname = q["name"].as_str().unwrap_or("?");
+                            let blocked = q["blocked"].as_bool().unwrap_or(false);
+                            let reason = q["reason"].as_str().unwrap_or("");
+                            let qtype = q["type"].as_str().unwrap_or("A");
+                            let qcolor = if blocked { p.bad } else { p.good };
+                            ui.horizontal_wrapped(|ui| {
+                                pill(ui, if blocked { "blocked" } else { "allowed" }, qcolor);
+                                ui.label(RichText::new(qname).monospace().size(12.0).color(p.text));
+                                ui.label(RichText::new(format!("{qtype}{}", if reason.is_empty() { String::new() } else { format!(" · {reason}") })).size(10.8).color(p.dim));
+                                if blocked {
+                                    if ui.add(secondary_button("Unblock").compact()).on_hover_text(format!("Allow {qname} everywhere (persisted DNS allow rule)")).clicked() {
+                                        self.send("POST", "/api/dns/unblock", Some(json!({"domain": qname})));
+                                    }
+                                } else if ui.add(secondary_button("Block").compact()).on_hover_text(format!("Block {qname} everywhere (persisted DNS block rule)")).clicked() {
+                                    self.send("POST", "/api/dns/domain", Some(json!({"domain": qname, "action": "block"})));
+                                }
+                            });
+                            ui.add_space(2.0);
+                        }
+                    });
+            }
+
+            let other_events: Vec<Value> = recent_events
+                .iter()
+                .filter(|ev| ev["kind"].as_str().unwrap_or("") != "dns")
+                .cloned()
+                .collect();
+            if !other_events.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Recent proxy / firewall activity").strong().size(12.5).color(p.text));
+                ui.add_space(4.0);
+                ScrollArea::vertical()
+                    .id_salt(("app_events", uid))
+                    .max_height(180.0)
+                    .min_scrolled_height(90.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for ev in other_events.iter().take(12) {
+                            let kind = ev["kind"].as_str().unwrap_or("?");
+                            let target = ev["name"].as_str().unwrap_or("?");
+                            let act = ev["action"].as_str().unwrap_or("");
+                            let reason = ev["reason"].as_str().unwrap_or("");
+                            let blocked = act == "blocked";
+                            let color = if blocked { p.bad } else { p.good };
+                            ui.horizontal_wrapped(|ui| {
+                                pill(ui, &format!("{kind} {}", if blocked { "blocked" } else { "allowed" }), color);
+                                ui.label(RichText::new(target).monospace().size(11.5).color(p.text));
+                                if !reason.is_empty() {
+                                    ui.label(RichText::new(reason).size(10.8).color(p.dim));
+                                }
+                                let host = target.split(" (").next().unwrap_or("").trim();
+                                if blocked && kind == "proxy" && !host.is_empty()
+                                    && ui.add(secondary_button("Unblock").compact()).on_hover_text(format!("Allow {host} everywhere")).clicked()
+                                {
+                                    self.send("POST", "/api/dns/unblock", Some(json!({"domain": host})));
+                                }
+                            });
+                        }
+                    });
+            }
         });
     }
 
@@ -4290,23 +4563,13 @@ impl RethinkApp {
                 });
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    if !busy && ui.add(primary_button("Turn on Unrestricted Network")).clicked() {
+                    let on = active || configured;
+                    if !busy && !on && ui.add(primary_button("Turn on Unrestricted Network")).clicked() {
                         self.bypass_busy = Some(Instant::now());
                         self.send_tagged("POST", "/api/bypass/activate", Some(json!({})), "bypass", Some(120));
                         self.toast("Probing resolvers and turning on Unrestricted Network…", true);
                     }
-                    if !busy && ui.add(secondary_button("Probe & apply")).clicked() {
-                        self.bypass_busy = Some(Instant::now());
-                        let timeout = if self.bypass_full_probe { 180 } else { 90 };
-                        self.send_tagged("POST", "/api/bypass/probe", Some(json!({"apply": true, "full": self.bypass_full_probe})), "bypass", Some(timeout));
-                        self.toast("Probing endpoints… this can take a few seconds", true);
-                    }
-                    if !busy && ui.add(secondary_button("Probe only")).clicked() {
-                        self.bypass_busy = Some(Instant::now());
-                        let timeout = if self.bypass_full_probe { 180 } else { 90 };
-                        self.send_tagged("POST", "/api/bypass/probe", Some(json!({"apply": false, "full": self.bypass_full_probe})), "bypass", Some(timeout));
-                    }
-                    if !busy && (active || configured) && ui.add(danger_button("Turn off")).clicked() {
+                    if !busy && on && ui.add(danger_button("Turn off")).clicked() {
                         self.send("POST", "/api/bypass/disable", Some(json!({})));
                     }
                 });
@@ -5867,6 +6130,25 @@ impl RethinkApp {
                             Some(json!({})),
                             "profiles",
                             Some(30),
+                        );
+                    }
+                    let dedupe_btn = ui.add_enabled(
+                        !probe_busy,
+                        secondary_button("Dedupe WARP → Tor"),
+                    );
+                    if dedupe_btn
+                        .on_hover_text(
+                            "Keep one WARP profile per unique public IP and replace each removed duplicate WARP profile with an extra credential-isolated Tor profile",
+                        )
+                        .clicked()
+                    {
+                        self.proxy_pool_requested_at = Some(Instant::now());
+                        self.send_tagged(
+                            "POST",
+                            "/api/proxy/profiles/dedupe",
+                            Some(json!({"probe_missing": true, "replace_with_tor": true})),
+                            "profiles",
+                            Some(300),
                         );
                     }
                 });

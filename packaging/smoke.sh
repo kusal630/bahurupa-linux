@@ -136,7 +136,7 @@ RETHINK_CONFIG="$TMP/config.json" "$BIN/rethinkctl" app list | grep "policy:" >/
 APP_OUT="$(RETHINK_CONFIG="$TMP/config.json" "$BIN/rethink-app" --selftest 5 2>&1)" || { echo "$APP_OUT"; fail "rethink-app"; }
 echo "$APP_OUT" | grep -q "connected=true" || { echo "$APP_OUT"; fail "rethink-app api"; }
 echo "$APP_OUT" | grep -q "version=$VERSION" || { echo "$APP_OUT"; fail "rethink-app version"; }
-echo "$APP_OUT" | grep -q "pages=about,bypass,configure,dns,firewall,home,logs,proxy,stats" || { echo "$APP_OUT"; fail "rethink-app pages"; }
+echo "$APP_OUT" | grep -q "pages=about,applications,bypass,configure,dns,firewall,home,logs,proxy,stats" || { echo "$APP_OUT"; fail "rethink-app pages"; }
 echo "$APP_OUT" | grep -q "trunc=0" || { echo "$APP_OUT"; fail "rethink-app truncated UI text"; }
 echo "$APP_OUT" | grep -q "keys=true/false" || { echo "$APP_OUT"; fail "rethink-app keyboard shortcuts"; }
 echo "$APP_OUT" | grep -q "errors=0" || { echo "$APP_OUT"; fail "rethink-app page data"; }

@@ -128,6 +128,291 @@ impl AppBypass {
     }
 }
 
+/// User-defined firewall rule, inspired by Rethink Android's custom firewall
+/// rulesets. A rule can combine application scope, domains, destination
+/// IP/CIDR ranges, protocol and ports. Domain criteria are enforced in the DNS
+/// resolver and transparent proxy; network criteria become `RETHINK_APPS`
+/// iptables/ip6tables rules attributed by a `rethink-rule:<id>` comment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FirewallRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    /// `block` drops matching traffic/queries; `allow` lets matching traffic
+    /// bypass firewall rules and enabled blocklists for the targeted apps.
+    pub action: String,
+    /// Empty = all applications (universal rule).
+    pub app_uids: Vec<u32>,
+    /// Plain domain, `*.wildcard` or `re:<regex>` rules.
+    pub domains: Vec<String>,
+    /// Destination IPv4/IPv6 addresses or CIDRs.
+    pub ips: Vec<String>,
+    /// `any`, `tcp` or `udp`.
+    pub protocol: String,
+    /// Destination ports; empty = any port.
+    pub ports: Vec<u16>,
+    pub note: String,
+}
+
+impl Default for FirewallRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            action: "block".into(),
+            app_uids: Vec::new(),
+            domains: Vec::new(),
+            ips: Vec::new(),
+            protocol: "any".into(),
+            ports: Vec::new(),
+            note: String::new(),
+        }
+    }
+}
+
+impl FirewallRule {
+    /// True when the rule targets network traffic and must therefore be
+    /// emitted to iptables/ip6tables. Domain-only rules are enforced in the
+    /// DNS resolver and transparent proxy instead.
+    pub fn has_network_criteria(&self) -> bool {
+        !self.ips.is_empty() || !self.ports.is_empty() || self.protocol != "any"
+    }
+
+    /// True when this rule applies to the given originating application UID.
+    /// An empty `app_uids` list targets every application.
+    pub fn applies_to_uid(&self, uid: Option<u32>) -> bool {
+        self.app_uids.is_empty() || uid.map(|u| self.app_uids.contains(&u)).unwrap_or(false)
+    }
+
+    /// Match a queried hostname against the rule's plain, wildcard
+    /// (`*.example.com`) or regex (`re:...`) domain criteria.
+    pub fn matches_domain(&self, domain: &str) -> bool {
+        self.domains
+            .iter()
+            .any(|rule| crate::blocklists::domain_rule_hit(domain, rule))
+    }
+}
+
+fn sanitise_rule_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// Validate and canonicalise a user firewall rule. `existing` is the current
+/// rule list (used to keep ids unique); `replacing` is `Some(old_id)` when an
+/// existing rule is being edited. Invalid domains, CIDRs, ports or protocols
+/// are rejected with an actionable error.
+pub fn normalise_firewall_rule(
+    mut rule: FirewallRule,
+    existing: &[FirewallRule],
+    replacing: Option<&str>,
+) -> Result<FirewallRule, String> {
+    let supplied_id = rule.id.trim().to_string();
+    rule.name = rule.name.trim().to_string();
+    if rule.name.is_empty() {
+        rule.name = "Rule".into();
+    }
+    if rule.name.chars().count() > 80 {
+        return Err("rule name must be at most 80 characters".into());
+    }
+    rule.action = rule.action.trim().to_ascii_lowercase();
+    if rule.action != "block" && rule.action != "allow" {
+        return Err("rule action must be block or allow".into());
+    }
+    rule.protocol = rule.protocol.trim().to_ascii_lowercase();
+    if rule.protocol.is_empty() {
+        rule.protocol = "any".into();
+    }
+    if !matches!(rule.protocol.as_str(), "any" | "tcp" | "udp") {
+        return Err("rule protocol must be any, tcp or udp".into());
+    }
+    let mut uids = Vec::new();
+    for uid in std::mem::take(&mut rule.app_uids) {
+        if !uids.contains(&uid) {
+            uids.push(uid);
+        }
+    }
+    if uids.len() > 256 {
+        return Err("rule supports at most 256 application UIDs".into());
+    }
+    uids.sort_unstable();
+    rule.app_uids = uids;
+
+    let mut domains = Vec::new();
+    for raw in std::mem::take(&mut rule.domains) {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let norm = crate::blocklists::normalise_domain_rule(raw)
+            .map_err(|e| format!("invalid domain rule '{raw}': {e}"))?;
+        if !domains.contains(&norm) {
+            domains.push(norm);
+        }
+    }
+    if domains.len() > 128 {
+        return Err("rule supports at most 128 domain rules".into());
+    }
+    rule.domains = domains;
+
+    let mut ips = Vec::new();
+    for raw in std::mem::take(&mut rule.ips) {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let (_, norm) = crate::firewall::normalize_cidr(raw)
+            .ok_or_else(|| format!("invalid IP/CIDR '{raw}'"))?;
+        if !ips.contains(&norm) {
+            ips.push(norm);
+        }
+    }
+    if ips.len() > 128 {
+        return Err("rule supports at most 128 IP/CIDR entries".into());
+    }
+    rule.ips = ips;
+
+    let mut ports = Vec::new();
+    for port in std::mem::take(&mut rule.ports) {
+        if port == 0 {
+            return Err("rule ports must be between 1 and 65535".into());
+        }
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    if ports.len() > 128 {
+        return Err("rule supports at most 128 ports".into());
+    }
+    ports.sort_unstable();
+    rule.ports = ports;
+
+    rule.note = rule.note.trim().to_string();
+    if rule.note.chars().count() > 500 {
+        return Err("rule note must be at most 500 characters".into());
+    }
+
+    // A rule with no app scope and no domain/IP/protocol/port criterion would
+    // match every packet and query on the machine. Reject it to avoid an
+    // accidental system-wide blackhole; app-only rules remain valid.
+    if rule.app_uids.is_empty()
+        && rule.domains.is_empty()
+        && rule.ips.is_empty()
+        && rule.ports.is_empty()
+        && rule.protocol == "any"
+    {
+        return Err("rule needs at least one app, domain, IP, port or protocol criterion".into());
+    }
+
+    let base = if supplied_id.is_empty() {
+        if let Some(old) = replacing {
+            old.to_string()
+        } else {
+            let derived = sanitise_rule_id(&rule.name);
+            if derived.is_empty() { "rule".to_string() } else { derived }
+        }
+    } else {
+        let id = sanitise_rule_id(&supplied_id);
+        if id.is_empty() {
+            return Err("rule id must contain letters or digits".into());
+        }
+        id
+    };
+    let mut candidate = if base.is_empty() { "rule".to_string() } else { base };
+    let collides = |id: &str| {
+        existing
+            .iter()
+            .any(|r| r.id == id && Some(r.id.as_str()) != replacing)
+    };
+    if collides(&candidate) {
+        if supplied_id.is_empty() {
+            let stem = candidate.clone();
+            let mut n = 2u32;
+            loop {
+                let next = format!("{stem}-{n}");
+                if !collides(&next) {
+                    candidate = next;
+                    break;
+                }
+                n += 1;
+            }
+        } else {
+            return Err(format!("rule id '{candidate}' already exists"));
+        }
+    }
+    rule.id = candidate;
+    Ok(rule)
+}
+
+/// Find the first matching enabled firewall rule for a hostname and app UID.
+/// Allow rules are checked before block rules and win, matching the global
+/// allow-list precedence ("allow wins").
+pub fn match_domain_firewall_rule<'a>(
+    rules: &'a [FirewallRule],
+    domain: &str,
+    uid: Option<u32>,
+) -> Option<&'a FirewallRule> {
+    let find = |action: &str| {
+        rules.iter().find(|r| {
+            r.enabled
+                && r.action == action
+                && r.applies_to_uid(uid)
+                && r.matches_domain(domain)
+        })
+    };
+    find("allow").or_else(|| find("block"))
+}
+
+/// Validate and canonicalise a full rule list (used on config import).
+pub fn normalise_firewall_rules(rules: &mut Vec<FirewallRule>) -> Result<(), String> {
+    let mut out = Vec::new();
+    for rule in std::mem::take(rules) {
+        let label = if rule.name.trim().is_empty() {
+            rule.id.clone()
+        } else {
+            rule.name.clone()
+        };
+        let norm = normalise_firewall_rule(rule, &out, None)
+            .map_err(|e| format!("firewall rule '{label}': {e}"))?;
+        out.push(norm);
+    }
+    if out.len() > 256 {
+        return Err("at most 256 custom firewall rules are supported".into());
+    }
+    *rules = out;
+    Ok(())
+}
+
+/// Best-effort cleanup when loading an existing config file: keep valid rules
+/// and silently drop malformed entries so an upgrade never prevents startup.
+pub fn sanitise_firewall_rules(rules: &mut Vec<FirewallRule>) {
+    let mut out = Vec::new();
+    for rule in std::mem::take(rules) {
+        if let Ok(norm) = normalise_firewall_rule(rule, &out, None) {
+            out.push(norm);
+        }
+        if out.len() >= 256 {
+            break;
+        }
+    }
+    *rules = out;
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FirewallConfig {
@@ -144,6 +429,8 @@ pub struct FirewallConfig {
     pub block_quic: bool,
     /// Destination IPv4/IPv6 CIDRs dropped in the firewall chain.
     pub ip_denylist: Vec<String>,
+    /// User-defined firewall rules (create/edit/toggle/delete via API/UI/CLI).
+    pub rules: Vec<FirewallRule>,
 }
 
 impl Default for FirewallConfig {
@@ -156,6 +443,7 @@ impl Default for FirewallConfig {
             app_bypass: BTreeMap::new(),
             block_quic: false,
             ip_denylist: Vec::new(),
+            rules: Vec::new(),
         }
     }
 }
@@ -553,6 +841,7 @@ impl ConfigStore {
                 .entry(cat.id.to_string())
                 .or_insert(cat.default);
         }
+        sanitise_firewall_rules(&mut data.firewall.rules);
         *self.lock.lock().unwrap() = data;
     }
 
@@ -660,6 +949,7 @@ impl ConfigStore {
         }
         let mut next: ConfigData = serde_json::from_value(merged).map_err(|e| format!("invalid config: {e}"))?;
         next.settings.listen = guard.settings.listen.clone();
+        normalise_firewall_rules(&mut next.firewall.rules)?;
         if !BLOCK_MODES.contains(&next.dns.block_mode.as_str()) {
             next.dns.block_mode = "sinkhole".into();
         }

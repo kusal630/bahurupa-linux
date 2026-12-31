@@ -7,8 +7,8 @@ use rethink_core::blocklists::{
 };
 use rethink_core::bypass::{ProbeResult, BypassManager};
 use rethink_core::config::{
-    random_token, rotation_cooldown_secs, AppBypass, BypassRollback, ConfigData, ConfigStore,
-    ProxyProfile, RotationRecord, BLOCK_MODES, MODES,
+    normalise_firewall_rule, random_token, rotation_cooldown_secs, AppBypass, BypassRollback,
+    ConfigData, ConfigStore, ProxyProfile, RotationRecord, BLOCK_MODES, MODES,
 };
 use rethink_core::dns::server::{DnsHooks, DnsServer};
 use rethink_core::dns::upstream::{system_nameservers, Upstream};
@@ -59,6 +59,8 @@ pub struct Daemon {
     /// Last observed packet counter per firewall-blocked UID so the daemon can
     /// emit firewall drop events for the Activity feed.
     fw_blocked_seen: Mutex<HashMap<u32, u64>>,
+    /// Last observed iptables packet/byte counters per custom firewall rule.
+    fw_rule_seen: Mutex<HashMap<String, (u64, u64)>>,
     pub started: i64,
     pub dry_run: bool,
     pub verbose: bool,
@@ -162,6 +164,7 @@ impl Daemon {
             rotation_busy: AtomicBool::new(false),
             usage: Mutex::new(usage_monitor),
             fw_blocked_seen: Mutex::new(HashMap::new()),
+            fw_rule_seen: Mutex::new(HashMap::new()),
             started: now_secs(),
             dry_run,
             verbose,
@@ -383,6 +386,16 @@ impl Daemon {
             return None;
         }
         let domain = normalise(name)?;
+        if self.blocklists.is_allowed(&domain) {
+            return None;
+        }
+        let rules = self.cfg.with(|c| c.firewall.rules.clone());
+        if let Some(rule) = rethink_core::config::match_domain_firewall_rule(&rules, &domain, None) {
+            if rule.action == "allow" {
+                return None;
+            }
+            return Some(format!("rule:{}", rule.id));
+        }
         self.blocklists.check(&domain)
     }
 
@@ -422,7 +435,7 @@ impl Daemon {
         let geo = self.geo.clone();
         let matcher: rethink_core::dns::server::Matcher =
             Arc::new(move |name: &str, uid: Option<u32>| {
-                let (protected, dns_bypass, preset) = cfg.with(|c| {
+                let (protected, dns_bypass, preset, rules) = cfg.with(|c| {
                     let key = uid.map(|u| u.to_string());
                     let bypass = key
                         .as_ref()
@@ -433,12 +446,26 @@ impl Daemon {
                         .as_ref()
                         .and_then(|k| c.firewall.app_presets.get(k))
                         .cloned();
-                    (c.protected, bypass, preset)
+                    (c.protected, bypass, preset, c.firewall.rules.clone())
                 });
                 if !protected {
                     return None;
                 }
                 let domain = normalise(name)?;
+                if dns_bypass {
+                    return None;
+                }
+                if blocklists.is_allowed(&domain) {
+                    return None;
+                }
+                if let Some(rule) =
+                    rethink_core::config::match_domain_firewall_rule(&rules, &domain, uid)
+                {
+                    if rule.action == "allow" {
+                        return None;
+                    }
+                    return Some(format!("rule:{}", rule.id));
+                }
                 blocklists.check_for_app(&domain, preset.as_deref(), dns_bypass)
             });
         let on_query_act = activity.clone();
@@ -691,6 +718,9 @@ impl Daemon {
         let counters = self.firewall.counters();
         let blocked_counts = self.activity.blocked_counts_by_uid();
         let recent_blocked = self.activity.recent_blocked_by_uid(4);
+        let recent_queries = self.activity.recent_queries_by_uid(25);
+        let query_counts = self.activity.query_counts_by_uid();
+        let recent_events = self.activity.recent_events_by_uid(12);
         for app in apps.iter_mut() {
             if let Some(obj) = app.as_object_mut() {
                 let uid = obj.get("uid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -720,15 +750,186 @@ impl Daemon {
                     json!(blocked_counts.get(&uid).copied().unwrap_or(0)),
                 );
                 obj.insert("recent_blocked".into(), json!(recent));
+                obj.insert(
+                    "recent_queries".into(),
+                    json!(recent_queries.get(&uid).cloned().unwrap_or_default()),
+                );
+                let (allowed_queries, blocked_queries_log) =
+                    query_counts.get(&uid).copied().unwrap_or((0, 0));
+                obj.insert("allowed_queries".into(), json!(allowed_queries));
+                obj.insert("retained_blocked_queries".into(), json!(blocked_queries_log));
+                obj.insert(
+                    "recent_events".into(),
+                    json!(recent_events.get(&uid).cloned().unwrap_or_default()),
+                );
             }
         }
+        let rule_stats = self.activity.rule_stats();
+        let rule_counters = self.firewall.rule_counters();
+        let rules: Vec<Value> = conf
+            .firewall
+            .rules
+            .iter()
+            .map(|r| firewall_rule_json(r, &rule_stats, &rule_counters))
+            .collect();
         json!({
             "policy": policy,
             "apps": apps,
             "block_quic": conf.firewall.block_quic,
             "ip_denylist": conf.firewall.ip_denylist,
+            "rules": rules,
             "presets": app_preset_catalog()
         })
+    }
+
+    /// List custom firewall rules with their blocked query/traffic counters,
+    /// kernel packet counters and recent blocked items.
+    pub fn firewall_rules_status(&self) -> Value {
+        let conf = self.cfg.snapshot();
+        let rule_stats = self.activity.rule_stats();
+        let rule_counters = self.firewall.rule_counters();
+        let rules: Vec<Value> = conf
+            .firewall
+            .rules
+            .iter()
+            .map(|r| firewall_rule_json(r, &rule_stats, &rule_counters))
+            .collect();
+        json!({
+            "rules": rules,
+            "count": rules.len(),
+            "dry_run": self.dry_run
+        })
+    }
+
+    /// Create a new custom firewall rule or update an existing one.
+    pub fn upsert_firewall_rule(
+        &self,
+        payload: &Map<String, Value>,
+        path_id: Option<&str>,
+    ) -> Result<Value, String> {
+        let current = self.cfg.snapshot().firewall.rules;
+        let replacing = if let Some(pid) = path_id {
+            let pid = pid.trim();
+            if !current.iter().any(|r| r.id == pid) {
+                return Err(format!("not found: firewall rule '{pid}'"));
+            }
+            Some(pid.to_string())
+        } else if let Some(id) = payload.get("id").and_then(|v| v.as_str()) {
+            let id = id.trim();
+            if !id.is_empty() && current.iter().any(|r| r.id == id) {
+                Some(id.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let base = replacing
+            .as_ref()
+            .and_then(|id| current.iter().find(|r| &r.id == id))
+            .cloned()
+            .unwrap_or_default();
+        let mut rule = base;
+        if let Some(v) = payload.get("id") {
+            let id = v
+                .as_str()
+                .ok_or_else(|| "id must be a string".to_string())?;
+            if path_id.is_none() {
+                rule.id = id.trim().to_string();
+            } else {
+                rule.id = path_id.unwrap_or("").to_string();
+            }
+        } else if let Some(pid) = path_id {
+            rule.id = pid.to_string();
+        }
+        if let Some(v) = payload.get("name") {
+            rule.name = v
+                .as_str()
+                .ok_or_else(|| "name must be a string".to_string())?
+                .to_string();
+        }
+        if let Some(v) = payload.get("enabled") {
+            rule.enabled = v
+                .as_bool()
+                .ok_or_else(|| "enabled must be a boolean".to_string())?;
+        }
+        if let Some(v) = payload.get("action") {
+            rule.action = v
+                .as_str()
+                .ok_or_else(|| "action must be a string".to_string())?
+                .to_string();
+        }
+        if let Some(v) = payload.get("protocol") {
+            rule.protocol = v
+                .as_str()
+                .ok_or_else(|| "protocol must be a string".to_string())?
+                .to_string();
+        }
+        if let Some(v) = payload.get("note") {
+            rule.note = v
+                .as_str()
+                .ok_or_else(|| "note must be a string".to_string())?
+                .to_string();
+        }
+        if let Some(v) = payload.get("app_uids") {
+            rule.app_uids = parse_u32_list(v, "app_uids")?;
+        }
+        if let Some(v) = payload.get("domains") {
+            rule.domains = parse_string_list(v, "domains")?;
+        }
+        if let Some(v) = payload.get("ips") {
+            rule.ips = parse_string_list(v, "ips")?;
+        }
+        if let Some(v) = payload.get("ports") {
+            rule.ports = parse_u16_list(v, "ports")?;
+        }
+        if replacing.is_none()
+            && rule.name.trim().is_empty()
+            && payload.get("name").is_none()
+        {
+            rule.name = rule
+                .domains
+                .first()
+                .cloned()
+                .or_else(|| rule.ips.first().cloned())
+                .unwrap_or_else(|| "Rule".to_string());
+        }
+        let normalized = normalise_firewall_rule(rule, &current, replacing.as_deref())?;
+        let target_id = replacing.clone().unwrap_or_else(|| normalized.id.clone());
+        let saved = normalized.clone();
+        self.cfg.update(|c| {
+            if let Some(pos) = c.firewall.rules.iter().position(|r| r.id == target_id) {
+                c.firewall.rules[pos] = saved;
+            } else {
+                c.firewall.rules.push(saved);
+            }
+        })?;
+        let _ = self.firewall.apply();
+        Ok(self.firewall_rules_status())
+    }
+
+    pub fn delete_firewall_rule(&self, id: &str) -> Result<(), String> {
+        let exists = self.cfg.with(|c| c.firewall.rules.iter().any(|r| r.id == id));
+        if !exists {
+            return Err(format!("not found: firewall rule '{id}'"));
+        }
+        self.cfg.update(|c| c.firewall.rules.retain(|r| r.id != id))?;
+        let _ = self.firewall.apply();
+        Ok(())
+    }
+
+    pub fn set_firewall_rule_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let exists = self.cfg.with(|c| c.firewall.rules.iter().any(|r| r.id == id));
+        if !exists {
+            return Err(format!("not found: firewall rule '{id}'"));
+        }
+        self.cfg.update(|c| {
+            if let Some(rule) = c.firewall.rules.iter_mut().find(|r| r.id == id) {
+                rule.enabled = enabled;
+            }
+        })?;
+        let _ = self.firewall.apply();
+        Ok(())
     }
 
     /// Update firewall-wide options (QUIC block, IP denylist).
@@ -849,6 +1050,31 @@ impl Daemon {
                 }
             }
             seen.retain(|uid, _| present.contains(uid));
+        }
+        // Attribute rising custom-rule iptables counters to per-rule Activity.
+        {
+            let counters = self.firewall.rule_counters();
+            let active_ids: Vec<String> = self
+                .cfg
+                .with(|c| c.firewall.rules.iter().map(|r| r.id.clone()).collect());
+            let mut seen = self.fw_rule_seen.lock().unwrap_or_else(|e| e.into_inner());
+            for id in &active_ids {
+                let (packets, bytes) = counters.get(id).copied().unwrap_or((0, 0));
+                let (prev_p, prev_b) = seen.get(id).copied().unwrap_or((0, 0));
+                if packets > prev_p {
+                    self.activity.firewall_rule_event(
+                        id,
+                        packets - prev_p,
+                        bytes.saturating_sub(prev_b),
+                    );
+                }
+                if packets == 0 {
+                    seen.remove(id);
+                } else {
+                    seen.insert(id.clone(), (packets, bytes));
+                }
+            }
+            seen.retain(|id, _| active_ids.contains(id));
         }
         let active: Vec<&Value> = all
             .iter()
@@ -2905,6 +3131,183 @@ impl Daemon {
         Ok(status)
     }
 
+    /// Keep one WARP exit per unique public IP and replace removed WARP
+    /// duplicates with additional Tor SOCKS profiles (credential-isolated).
+    /// Profiles without a known public IP are probed first unless
+    /// `probe_missing` is false.
+    pub fn dedupe_warp_profiles(&self, payload: &Map<String, Value>) -> Result<Value, String> {
+        let probe_missing = payload.get("probe_missing").and_then(|v| v.as_bool()).unwrap_or(true);
+        let replace_with_tor = payload.get("replace_with_tor").and_then(|v| v.as_bool()).unwrap_or(true);
+        let tor_host = payload
+            .get("tor_host")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1")
+            .to_string();
+        let tor_port = payload
+            .get("tor_port")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .unwrap_or(9050);
+        let conf = self.cfg.snapshot();
+        let profiles = conf.proxy.profiles.clone();
+        if profiles.is_empty() {
+            return Ok(json!({"ok": true, "message": "no profiles", "removed": [], "added": []}));
+        }
+
+        let mut ips: HashMap<String, String> = HashMap::new();
+        {
+            let known = self.profile_ips.lock().unwrap_or_else(|e| e.into_inner());
+            for (k, v) in known.iter() {
+                if let Some(ip) = v.get("ip").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    ips.insert(k.clone(), ip.to_string());
+                }
+            }
+        }
+        let is_warp = |p: &ProxyProfile| {
+            let n = p.name.to_ascii_lowercase();
+            !p.wireguard && (n.starts_with("warp") || n.contains("warp-"))
+        };
+        let mut probed: Vec<Value> = Vec::new();
+        if probe_missing {
+            let missing: Vec<ProxyProfile> = profiles
+                .iter()
+                .filter(|p| is_warp(p) && !ips.get(&profile_key(p)).map(|s| !s.is_empty()).unwrap_or(false))
+                .cloned()
+                .collect();
+            for chunk in missing.chunks(6) {
+                let started = now_secs();
+                let results: Vec<(String, String, String, Result<String, String>)> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|p| {
+                                let key = profile_key(p);
+                                let name = p.name.clone();
+                                let host = p.host.trim().to_string();
+                                let port = p.port;
+                                let kind = p.kind.trim().to_ascii_lowercase();
+                                let endpoint = format!("{}://{}:{}", kind, host, port);
+                                let username = p.username.clone();
+                                let password = p.password.clone();
+                                let timeout = if host == "127.0.0.1" || host == "localhost" { 12u64 } else { 8u64 };
+                                scope.spawn(move || {
+                                    let res = fetch_public_ip_via_proxy(
+                                        &kind, &host, port, &username, &password, Duration::from_secs(timeout),
+                                    );
+                                    (key, name, endpoint, res)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect()
+                    });
+                for (key, name, endpoint, res) in results {
+                    match res {
+                        Ok(ip) => {
+                            ips.insert(key.clone(), ip.clone());
+                            let mut known = self.profile_ips.lock().unwrap_or_else(|e| e.into_inner());
+                            known.insert(key.clone(), json!({"ip": ip, "ok": true, "error": Value::Null, "at": started, "name": name, "endpoint": endpoint}));
+                            probed.push(json!({"profile": name, "ip": ip, "ok": true}));
+                        }
+                        Err(err) => {
+                            let mut known = self.profile_ips.lock().unwrap_or_else(|e| e.into_inner());
+                            known.insert(key.clone(), json!({"ip": "", "ok": false, "error": err.to_string(), "at": started, "name": name, "endpoint": endpoint}));
+                            probed.push(json!({"profile": name, "error": err.to_string(), "ok": false}));
+                        }
+                    }
+                }
+            }
+        }
+
+        let active_conf = conf.proxy.clone();
+        let mut keep: Vec<bool> = vec![true; profiles.len()];
+        let mut seen_warp_ip: HashMap<String, usize> = HashMap::new();
+        let mut removed: Vec<Value> = Vec::new();
+        for (idx, p) in profiles.iter().enumerate() {
+            if !is_warp(p) || p.wireguard { continue; }
+            let key = profile_key(p);
+            let ip = ips.get(&key).cloned().unwrap_or_default();
+            if ip.is_empty() { continue; }
+            if let Some(&first_idx) = seen_warp_ip.get(&ip) {
+                let this_active = profile_matches_active(&active_conf, p);
+                let first_active = profile_matches_active(&active_conf, &profiles[first_idx]);
+                if this_active && !first_active {
+                    keep[first_idx] = false;
+                    removed.push(json!({"name": profiles[first_idx].name, "ip": ip, "reason": "duplicate_warp_ip"}));
+                    seen_warp_ip.insert(ip.clone(), idx);
+                } else {
+                    keep[idx] = false;
+                    removed.push(json!({"name": p.name, "ip": ip, "reason": "duplicate_warp_ip"}));
+                }
+            } else {
+                seen_warp_ip.insert(ip, idx);
+            }
+        }
+
+        let mut new_profiles: Vec<ProxyProfile> = Vec::new();
+        for (idx, p) in profiles.into_iter().enumerate() {
+            if keep[idx] { new_profiles.push(p); }
+        }
+
+        let mut added: Vec<Value> = Vec::new();
+        if replace_with_tor && !removed.is_empty() {
+            let mut used_names: std::collections::HashSet<String> = new_profiles.iter().map(|p| p.name.trim().to_ascii_lowercase()).collect();
+            let mut existing_tor_ns: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            let parse_tor_n = |s: &str| -> Option<usize> {
+                let s = s.trim().to_ascii_lowercase();
+                let rest = s.strip_prefix("tor-").or_else(|| s.strip_prefix("tor"))?;
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if digits.is_empty() { None } else { digits.parse().ok() }
+            };
+            for p in &new_profiles {
+                if let Some(n) = parse_tor_n(&p.name) { existing_tor_ns.insert(n); }
+                if let Some(n) = parse_tor_n(&p.username) { existing_tor_ns.insert(n); }
+            }
+            let mut next_n: usize = 1usize;
+            let mut to_add = removed.len();
+            while to_add > 0 {
+                while existing_tor_ns.contains(&next_n) || used_names.contains(&format!("tor-{next_n:02}")) || used_names.contains(&format!("tor-{next_n}")) { next_n += 1; }
+                let name = format!("Tor-{:02}", next_n);
+                let username = format!("tor{next_n}");
+                let profile = ProxyProfile {
+                    name: name.clone(), kind: "socks5".into(), host: tor_host.clone(), port: tor_port,
+                    username: username.clone(), password: "isolate".into(), bypass_lan: true,
+                    bypass_domains: Vec::new(), wireguard: false, wg_id: String::new(), country: String::new(),
+                };
+                used_names.insert(name.to_ascii_lowercase());
+                existing_tor_ns.insert(next_n);
+                added.push(json!({"name": name, "kind": "socks5", "host": tor_host, "port": tor_port, "username": username}));
+                new_profiles.push(profile);
+                next_n += 1;
+                to_add -= 1;
+            }
+        }
+
+        let active_still_present = new_profiles.iter().any(|p| profile_matches_active(&active_conf, p));
+        let active_removed = conf.proxy.enabled && !active_still_present;
+        let removed_count = removed.len();
+        let added_count = added.len();
+        self.cfg.update(|c| {
+            c.proxy.profiles = new_profiles.clone();
+            if active_removed { c.proxy.enabled = false; }
+        })?;
+        if active_removed { let _ = self.apply_proxy(); }
+        let mut status = self.proxy_status();
+        if let Some(obj) = status.as_object_mut() {
+            obj.insert("ok".into(), json!(true));
+            obj.insert("removed".into(), json!(removed));
+            obj.insert("added".into(), json!(added));
+            obj.insert("probed".into(), json!(probed));
+            obj.insert("active_removed".into(), json!(active_removed));
+            obj.insert("message".into(), json!(format!("removed {removed_count} duplicate WARP profile(s), added {added_count} Tor profile(s)")));
+        }
+        Ok(status)
+    }
+
     pub fn remove_proxy_profile(&self, index: usize) -> Result<Value, String> {
         let conf = self.cfg.snapshot();
         let Some(target) = conf.proxy.profiles.get(index).cloned() else {
@@ -4005,6 +4408,99 @@ fn parse_string_list(value: &Value, field: &str) -> Result<Vec<String>, String> 
             .filter(|s| !s.is_empty())
             .collect()),
         _ => Err(format!("{field} must be a string or array of strings")),
+    }
+}
+
+fn firewall_rule_json(
+    rule: &rethink_core::config::FirewallRule,
+    rule_stats: &Value,
+    rule_counters: &HashMap<String, (u64, u64)>,
+) -> Value {
+    let mut value = serde_json::to_value(rule).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        let stat = rule_stats.get(&rule.id);
+        let blocked = stat.and_then(|s| s["blocked"].as_u64()).unwrap_or(0);
+        let events = stat
+            .and_then(|s| s["events"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let (packets, bytes) = rule_counters.get(&rule.id).copied().unwrap_or((0, 0));
+        obj.insert("blocked".into(), json!(blocked));
+        obj.insert("blocked_queries".into(), json!(events.iter().filter(|e| e["kind"] == "dns").count()));
+        obj.insert("recent_blocked".into(), json!(events));
+        obj.insert("packets".into(), json!(packets));
+        obj.insert("bytes".into(), json!(bytes));
+    }
+    value
+}
+
+fn parse_u32_list(value: &Value, field: &str) -> Result<Vec<u32>, String> {
+    let parse_one = |v: &Value| -> Result<u32, String> {
+        match v {
+            Value::Number(n) => n
+                .as_u64()
+                .and_then(|x| u32::try_from(x).ok())
+                .ok_or_else(|| format!("{field} entries must be non-negative integers")),
+            Value::String(s) => s
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("invalid {field} entry: {s}")),
+            _ => Err(format!("{field} entries must be integers")),
+        }
+    };
+    match value {
+        Value::Array(items) => items.iter().map(parse_one).collect(),
+        Value::String(text) => {
+            let mut out = Vec::new();
+            for part in text.split(|c: char| c == ',' || c.is_whitespace()) {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                out.push(
+                    part.parse::<u32>()
+                        .map_err(|_| format!("invalid {field} entry: {part}"))?,
+                );
+            }
+            Ok(out)
+        }
+        Value::Number(_) => Ok(vec![parse_one(value)?]),
+        _ => Err(format!("{field} must be an array or comma-separated string")),
+    }
+}
+
+fn parse_u16_list(value: &Value, field: &str) -> Result<Vec<u16>, String> {
+    let parse_one = |v: &Value| -> Result<u16, String> {
+        let n = match v {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        };
+        match n {
+            Some(x) if (1..=65535).contains(&x) => Ok(x as u16),
+            _ => Err(format!("{field} entries must be ports 1-65535")),
+        }
+    };
+    match value {
+        Value::Array(items) => items.iter().map(parse_one).collect(),
+        Value::String(text) => {
+            let mut out = Vec::new();
+            for part in text.split(|c: char| c == ',' || c.is_whitespace()) {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                out.push(
+                    part.parse::<u16>()
+                        .ok()
+                        .filter(|p| *p > 0)
+                        .ok_or_else(|| format!("invalid {field} port: {part}"))?,
+                );
+            }
+            Ok(out)
+        }
+        Value::Number(_) => Ok(vec![parse_one(value)?]),
+        _ => Err(format!("{field} must be an array or comma-separated string")),
     }
 }
 

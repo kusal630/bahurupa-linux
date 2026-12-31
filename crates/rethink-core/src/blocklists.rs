@@ -539,6 +539,25 @@ pub fn normalise_domain_rule(raw: &str) -> Result<String, String> {
     normalise(rule).ok_or_else(|| "invalid domain rule".to_string())
 }
 
+/// Match a hostname against a single canonical domain rule (plain domain with
+/// suffix walk-up, wildcard subdomain `*.domain`, or `re:<regex>`). Used by
+/// custom firewall rules in the DNS resolver and transparent proxy.
+pub fn domain_rule_hit(domain: &str, rule: &str) -> bool {
+    let Some(d) = normalise(domain) else {
+        return false;
+    };
+    let r = rule.trim();
+    if let Some(expr) = r.strip_prefix("re:") {
+        return Regex::new(expr.trim()).map(|re| re.is_match(&d)).unwrap_or(false);
+    }
+    if let Some(rest) = r.strip_prefix("*.") {
+        return normalise(rest)
+            .map(|suffix| suffix_hit(&d, &format!("*.{suffix}")))
+            .unwrap_or(false);
+    }
+    normalise(r).map(|rule_domain| suffix_hit(&d, &rule_domain)).unwrap_or(false)
+}
+
 /// Validate a rewrite target (single IPv4 or IPv6 address).
 pub fn normalise_rewrite_target(raw: &str) -> Result<String, String> {
     let target = raw.trim();
@@ -1039,6 +1058,16 @@ impl BlocklistManager {
             return None;
         }
         Self::global_reason(&g, &d)
+    }
+
+    /// True when the domain matches a global allow rule (allow rules always
+    /// win over blocklists and firewall block rules).
+    pub fn is_allowed(&self, name: &str) -> bool {
+        let Some(d) = normalise(name) else {
+            return false;
+        };
+        let g = self.inner.lock().unwrap();
+        Self::allowed(&g, &d)
     }
 
     /// Per-application DNS decision.

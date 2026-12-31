@@ -44,7 +44,6 @@
   </description>
   <launchable type="desktop-id">io.github.kusal630.Bahurupa.desktop</launchable>
   <url type="homepage">https://github.com/kusal630/bahurupa-linux</url>
-  <url type="donation">https://buymeacoffee.com/kusal630</url>
   <url type="bugtracker">https://github.com/kusal630/bahurupa-linux/issues</url>
   <url type="vcs-browser">https://github.com/kusal630/bahurupa-linux</url>
   <categories>
@@ -69,6 +68,18 @@
     <binary>rethinkd</binary>
   </provides>
   <releases>
+    <release version="0.11.0" date="2026-12-31">
+      <description>
+        <p>Dedicated Applications page, user-selectable custom firewall rules with attribution, WARP deduplication and UI/data cleanup.</p>
+        <ul>
+          <li>New Applications page: select any running or installed application to inspect its allowed and blocked DNS queries with source attribution, see recent proxy/firewall activity, block or unblock individual domains inline, and manage per-app firewall allow/block plus DNS, firewall, proxy and DNS-hijack bypass permissions in one place. Per-app controls were moved out of the Firewall page instead of being duplicated.</li>
+          <li>Custom firewall rules: create, edit, enable/disable and delete rules combining apps, domains/wildcards/regex, destination IP/CIDRs, ports and protocols; rules are enforced in DNS, the transparent proxy and the per-app iptables chains, with blocked queries and packets attributed back to each rule and one-click higher-privilege allow for blocked queries. CLI and API routes included.</li>
+          <li>New <code>rethinkctl proxy-dedupe</code> / <code>POST /api/proxy/profiles/dedupe</code> keeps one WARP exit per unique public IP, removes duplicate WARP profiles and replaces them with additional credential-isolated Tor profiles.</li>
+          <li>Fixed the Unrestricted Network page so it shows only <em>Turn on</em> when off and only <em>Turn off</em> when on/configured.</li>
+          <li>Removed personal contact/contribution details and replaced real-looking private network test addresses with documentation-safe values.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.10.0" date="2026-12-29">
       <description>
         <p>Tor-default exit pool, explicit WARP opt-in/data disclosure, Tailscale private-network reachability, DNS restart bind-race fix and single canonical launcher.</p>

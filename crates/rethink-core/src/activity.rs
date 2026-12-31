@@ -11,6 +11,53 @@ pub const HOURS: usize = 24;
 /// Blocked events are retained separately so a burst of allowed queries or
 /// proxy relays can never hide recent blocks from the Logs & Activity page.
 pub const BLOCKED_EVENTS: usize = 300;
+/// Recent blocked items retained per custom firewall rule.
+pub const RULE_EVENTS: usize = 60;
+
+/// Extract the firewall rule id from a block reason (`rule:<id>`).
+pub fn rule_id_from_reason(reason: &str) -> Option<&str> {
+    reason
+        .strip_prefix("rule:")
+        .map(|rest| rest.split(':').next().unwrap_or(""))
+        .filter(|id| !id.is_empty())
+}
+
+/// Record one blocked item attributed to a custom firewall rule.
+fn record_rule_event(
+    g: &mut Inner,
+    rule_id: &str,
+    kind: &str,
+    target: &str,
+    app: Option<&str>,
+    uid: Option<u32>,
+    count: u64,
+) {
+    if rule_id.is_empty() || count == 0 {
+        return;
+    }
+    *g.rule_blocked.entry(rule_id.to_string()).or_insert(0) += count;
+    let entry = json!({
+        "t": now_secs(),
+        "kind": kind,
+        "target": target,
+        "action": "blocked",
+        "app": app,
+        "uid": uid,
+        "count": count
+    });
+    let queue = g.rule_events.entry(rule_id.to_string()).or_default();
+    queue.push_front(entry);
+    while queue.len() > RULE_EVENTS {
+        queue.pop_back();
+    }
+    if g.rule_events.len() > 256 {
+        let mut keys: Vec<String> = g.rule_events.keys().cloned().collect();
+        keys.sort();
+        for old in keys.into_iter().take(g.rule_events.len().saturating_sub(200)) {
+            g.rule_events.remove(&old);
+        }
+    }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -42,6 +89,10 @@ struct Inner {
     blocked: u64,
     dropped_packets: u64,
     relayed: u64,
+    /// Lifetime blocked counts keyed by custom firewall rule id.
+    rule_blocked: HashMap<String, u64>,
+    /// Rolling list of recent blocks per custom firewall rule (newest first).
+    rule_events: HashMap<String, VecDeque<Value>>,
     #[serde(skip)]
     dirty: bool,
 }
@@ -132,6 +183,10 @@ impl Activity {
             while g.blocked_log.len() > self.log_size {
                 g.blocked_log.pop_back();
             }
+            if let Some(rid) = reason.and_then(rule_id_from_reason) {
+                let rid = rid.to_string();
+                record_rule_event(&mut g, &rid, "dns", name, app, uid, 1);
+            }
         }
         let event = json!({
             "t": now, "kind": "dns", "name": name,
@@ -172,6 +227,42 @@ impl Activity {
         }
     }
 
+    /// Record packet drops attributed to a custom firewall rule's iptables
+    /// counter, exposing the rule's blocked traffic in Activity and per-rule
+    /// statistics.
+    pub fn firewall_rule_event(&self, rule_id: &str, packets: u64, bytes: u64) {
+        if packets == 0 || rule_id.is_empty() {
+            return;
+        }
+        let now = now_secs();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.dirty = true;
+        g.dropped_packets += packets;
+        record_rule_event(
+            &mut g,
+            rule_id,
+            "firewall",
+            &format!("{packets} packets / {bytes} bytes dropped"),
+            None,
+            None,
+            packets,
+        );
+        let event = json!({
+            "t": now, "kind": "firewall", "name": format!("firewall rule {rule_id}"),
+            "action": "blocked",
+            "reason": format!("rule:{rule_id}: {packets} packets dropped"),
+            "uid": Value::Null, "app": Value::Null
+        });
+        g.events.push_front(event.clone());
+        while g.events.len() > 600 {
+            g.events.pop_back();
+        }
+        g.blocked_events.push_front(event);
+        while g.blocked_events.len() > BLOCKED_EVENTS {
+            g.blocked_events.pop_back();
+        }
+    }
+
     pub fn proxy_event(&self, endpoint: &str, action: &str) {
         self.proxy_event_with_app(endpoint, action, None, None);
     }
@@ -182,6 +273,19 @@ impl Activity {
         action: &str,
         app: Option<&str>,
         uid: Option<u32>,
+    ) {
+        self.proxy_event_with_reason(endpoint, action, app, uid, None);
+    }
+
+    /// Proxy block with an explicit reason (`blocklist` or `rule:<id>`) so a
+    /// custom firewall rule block is attributed to that rule.
+    pub fn proxy_event_with_reason(
+        &self,
+        endpoint: &str,
+        action: &str,
+        app: Option<&str>,
+        uid: Option<u32>,
+        reason: Option<&str>,
     ) {
         let now = now_secs();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -202,10 +306,19 @@ impl Activity {
                 record_domain(&mut g, host, true, app);
                 record_blocked_domain(&mut g, host, app);
             }
+            if let Some(rid) = reason.and_then(rule_id_from_reason) {
+                let rid = rid.to_string();
+                record_rule_event(&mut g, &rid, "proxy", host, app, uid, 1);
+            }
         }
+        let reason_value = if action == "blocked" {
+            Some(reason.unwrap_or("blocklist").to_string())
+        } else {
+            None
+        };
         let event = json!({
             "t": now, "kind": "proxy", "name": endpoint, "action": action,
-            "reason": if action == "blocked" { Some("blocklist") } else { None },
+            "reason": reason_value,
             "uid": uid, "app": app
         });
         if action == "blocked" {
@@ -349,6 +462,80 @@ impl Activity {
         self.log(limit.min(self.log_size))
     }
 
+    /// Recent DNS queries grouped by originating UID (allowed and blocked),
+    /// newest first. Used by the Applications page so it can show what each
+    /// application requested and whether it was allowed or blocked.
+    pub fn recent_queries_by_uid(&self, per_uid: usize) -> HashMap<u32, Vec<Value>> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: HashMap<u32, Vec<Value>> = HashMap::new();
+        for entry in g.log.iter() {
+            let Some(uid) = entry.get("uid").and_then(|v| v.as_u64()) else { continue; };
+            let list = out.entry(uid as u32).or_default();
+            if list.len() < per_uid {
+                list.push(entry.clone());
+            }
+        }
+        out
+    }
+
+    /// Counts of allowed and blocked DNS queries by UID across the retained
+    /// query log.
+    pub fn query_counts_by_uid(&self) -> HashMap<u32, (u64, u64)> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: HashMap<u32, (u64, u64)> = HashMap::new();
+        for entry in g.log.iter() {
+            let Some(uid) = entry.get("uid").and_then(|v| v.as_u64()) else { continue; };
+            let slot = out.entry(uid as u32).or_insert((0, 0));
+            if entry.get("blocked").and_then(|v| v.as_bool()).unwrap_or(false) {
+                slot.1 += 1;
+            } else {
+                slot.0 += 1;
+            }
+        }
+        out
+    }
+
+    /// Recent activity events (DNS, proxy, firewall) grouped by UID.
+    pub fn recent_events_by_uid(&self, per_uid: usize) -> HashMap<u32, Vec<Value>> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: HashMap<u32, Vec<Value>> = HashMap::new();
+        for entry in g.events.iter() {
+            let Some(uid) = entry.get("uid").and_then(|v| v.as_u64()) else { continue; };
+            let list = out.entry(uid as u32).or_default();
+            if list.len() < per_uid {
+                list.push(entry.clone());
+            }
+        }
+        out
+    }
+
+    /// Per-rule blocked counts and recent blocked items for API/UI visibility.
+    pub fn rule_stats(&self) -> Value {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keys: Vec<String> = g
+            .rule_blocked
+            .keys()
+            .chain(g.rule_events.keys())
+            .cloned()
+            .collect();
+        keys.sort();
+        keys.dedup();
+        let mut out = serde_json::Map::new();
+        for id in keys {
+            let blocked = g.rule_blocked.get(&id).copied().unwrap_or(0);
+            let events: Vec<Value> = g
+                .rule_events
+                .get(&id)
+                .map(|q| q.iter().cloned().collect())
+                .unwrap_or_default();
+            out.insert(
+                id,
+                json!({"blocked": blocked, "events": events}),
+            );
+        }
+        Value::Object(out)
+    }
+
     pub fn counters(&self) -> Value {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         json!({"dropped_packets": g.dropped_packets, "relayed": g.relayed})
@@ -430,7 +617,8 @@ impl Activity {
             "queries": total, "blocked": blocked, "block_rate": rate,
             "series": series, "hourly": hourly, "top_blocked": top_blocked,
             "top_domains": top_domains,
-            "by_type": Value::Object(by_type), "last_hour": last_hour
+            "by_type": Value::Object(by_type), "last_hour": last_hour,
+            "rule_blocks": g.rule_blocked.clone()
         })
     }
 }

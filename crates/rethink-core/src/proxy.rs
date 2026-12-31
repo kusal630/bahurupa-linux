@@ -1306,15 +1306,42 @@ fn serve(
         // fetch blocklisted adult/ads/malware domains while bypass/proxy is on.
         if conf.protected {
             if let Some(host) = sni.clone().or_else(|| peek_http_host(&head)) {
-                if let Some(reason) = blocklists.check(&host) {
-                    let source = peer
-                        .as_deref()
-                        .and_then(crate::procfs::app_for_tcp_client);
+                let source = peer
+                    .as_deref()
+                    .and_then(crate::procfs::app_for_tcp_client);
+                let app = source.as_ref().map(|a| a.name.as_str());
+                let uid = source.as_ref().and_then(|a| a.uid);
+                // Global allow rules always win over blocklists and firewall
+                // block rules. Otherwise custom allow/block domain rules are
+                // evaluated before the shared blocklists.
+                let rule = if blocklists.is_allowed(&host) {
+                    None
+                } else {
+                    crate::config::match_domain_firewall_rule(&conf.firewall.rules, &host, uid)
+                };
+                if let Some(rule) = rule {
+                    if rule.action == "allow" {
+                        // Explicit allow rule: skip blocklist enforcement.
+                    } else {
+                        let reason = format!("rule:{}", rule.id);
+                        activity.proxy_event_with_reason(
+                            &format!("{host} ({reason})"),
+                            "blocked",
+                            app,
+                            uid,
+                            Some(&reason),
+                        );
+                        return Err(format!(
+                            "blocked by firewall rule '{}': {host}",
+                            rule.name
+                        ));
+                    }
+                } else if let Some(reason) = blocklists.check(&host) {
                     activity.proxy_event_with_app(
                         &format!("{host} ({reason})"),
                         "blocked",
-                        source.as_ref().map(|a| a.name.as_str()),
-                        source.as_ref().and_then(|a| a.uid),
+                        app,
+                        uid,
                     );
                     return Err(format!("blocked by DNS-list policy: {host} ({reason})"));
                 }
